@@ -4,7 +4,7 @@
 
 <p align="center">一种全新的人与 Agent 交互范式。</p>
 
-<p align="center">macOS · <a href="https://github.com/CLaSLoVe/Calm-Agent/releases/download/v1.14.4/Ferrila-WebKit-1.14.4-55.zip">下载 Mac 版</a> · <a href="https://claslove.github.io/Orvlet/">观看演示 · 2:05</a> · <a href="#开始使用">开始使用</a> · <a href="README.md">English</a></p>
+<p align="center">macOS · <a href="https://github.com/CLaSLoVe/Calm-Agent/releases/download/v1.14.4/Ferrila-WebKit-1.14.4-55.zip">下载 Mac 版</a> · <a href="https://claslove.github.io/Calm-Agent/?lang=zh">产品介绍</a> · <a href="#开始使用">开始使用</a> · <a href="README.md">English</a></p>
 
 ## 一句话，把需求变成可交互的桌面卡片。
 
