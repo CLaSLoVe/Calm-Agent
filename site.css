@@ -31,12 +31,7 @@ button { border: 0; padding: 0; background: none }
 .wrap { width: min(87%, 1260px); margin-inline: auto }
 .cover {
   position: relative; isolation: isolate; overflow: hidden;
-  background: radial-gradient(ellipse at 80% 62%, #ffddc785, transparent 50%), linear-gradient(#fff9f4, #fdf0e8);
-}
-.cover::before {
-  content: ""; position: absolute; inset: auto 0 0; height: min(9.4vw, 154px); z-index: -1;
-  background: url("media/ferrila.png") left bottom -14px / max(198%, 1350px) auto no-repeat;
-  mask-image: linear-gradient(transparent, #000 30%); opacity: .72;
+  background: linear-gradient(#fff9f4, #fdf0e8 34%, #fef1e9 80%);
 }
 header, nav, nav a, .wordmark, .actions, .actions a, footer, summary, figcaption, .toggle span, .expand, .close, .chapters {
   display: flex; align-items: center;
@@ -57,7 +52,8 @@ nav a { gap: 8px; padding-block: 10px }
 .story + .story { border-top: 1px solid var(--line) }
 .story.reverse { grid-template-columns: 56% 38% }
 .reverse .copy { grid-column: 2; grid-row: 1 }
-.hero { padding-block: clamp(52px, 4.8vw, 75px) clamp(100px, 9.4vw, 152px) }
+.hero { padding-block: clamp(44px, 3.8vw, 60px) clamp(100px, 8.4vw, 130px) }
+.hero .copy { width: 52% }
 h1, h2 { font-family: var(--display); font-weight: 500; line-height: 1.06; letter-spacing: -.044em; text-wrap: balance }
 h1 { font-size: clamp(54px, 5.55vw, 80px); line-height: 1.01; letter-spacing: -.058em }
 h2 { font-size: clamp(36px, 3.35vw, 49px) }
@@ -94,7 +90,6 @@ kbd {
   min-width: 0; background: #fffdfb; padding: 0 9px 9px; position: relative;
   border-radius: 20px; border: 1px solid #e9d8c8; box-shadow: 0 16px 36px -19px #703c243b, 0 3px 5px #59321b06;
 }
-.hero .clip { border-color: #fff; box-shadow: 0 24px 60px -15px #7d3f2033, 0 3px 8px #703c2410, 0 0 0 1px #82492719 }
 figcaption { padding: 9px 2px 9px 11px; gap: 10px; min-height: 60px }
 .prompt { font-size: clamp(15px, 1.22vw, 17px); font-weight: 550; line-height: 1.35; margin-right: auto }
 .toggle, .expand, .close { color: var(--soft); border-radius: 9px; font-size: 13px; font-weight: 500; flex: none }
@@ -105,13 +100,15 @@ figcaption { padding: 9px 2px 9px 11px; gap: 10px; min-height: 60px }
 [data-still] .result, .clip:not([data-still]) .replay, #enlarged:not([data-still]) .replay { display: none }
 .scene { display: block; cursor: zoom-in; border-radius: 12px; overflow: hidden; background: #f4eee8 }
 .scene img, #enlarged img { display: block; width: 100%; height: auto; aspect-ratio: 2 }
-.film {
-  position: relative; isolation: isolate; overflow: hidden;
-  background: linear-gradient(#fdf0e8, #fef1e9 76%);
+.film { background: #fdf0e8 }
+#film-title [lang="zh"] { word-break: keep-all }
+.film .wrap {
+  display: flex; justify-content: space-between; align-items: center;
+  gap: 6%; padding-block: clamp(50px, 5vw, 75px);
 }
-.film .wrap { padding-block: clamp(53px, 5.2vw, 88px) clamp(95px, 8vw, 135px) }
-.film .copy { width: 51% }
-.film .copy > p:not([class]) { max-width: 26em }
+.film .copy > p:not([class]) { max-width: 35em; margin-top: 16px }
+.film-link { flex: none; text-align: center }
+.film-link .actions { justify-content: center; margin-top: 0 }
 /* The supplied panorama has a baked-in wordmark on the left. The mask keeps the
    landscape and the full character, leaving the heading selectable in both languages. */
 .landscape {
@@ -199,7 +196,7 @@ video { display: block; width: 100%; aspect-ratio: 16/9; background: #18140f }
   .clip .toggle .icon { display: none }
   .prompt { font-size: 14px }
   .landscape { width: 108%; left: 47% }
-  .film .copy { width: 49% }
+  .hero .copy { width: 49% }
 }
 @media (max-width: 840px) {
   .wrap { width: min(90%, 660px) }
@@ -210,18 +207,18 @@ video { display: block; width: 100%; aspect-ratio: 16/9; background: #18140f }
   #language { padding-left: 18px; font-size: 14px }
   .story, .story.reverse { grid-template-columns: minmax(0, 1fr); gap: 30px; padding-block: 58px }
   .reverse .copy { grid-column: 1 }
-  .hero.story { padding-block: 34px 78px }
+  .hero { padding-block: 34px min(73vw, 406px) }
+  .hero .copy { width: auto }
   .copy { text-align: center }
   .copy > p:not([class]), .film .copy > p:not([class]) { margin: 18px auto 0; max-width: 29em; text-wrap: balance }
   h1 { font-size: clamp(45px, 12vw, 66px); line-height: 1.03 }
   h2 { font-size: clamp(32px, 7.9vw, 44px) }
   html[lang="zh-Hans"] h1 { font-size: clamp(38px, 10vw, 50px) }
   html[lang="zh-Hans"] h2 { font-size: clamp(32px, 7.5vw, 38px) }
-  .cover::before { height: 65px; background-position: left bottom; background-size: max(200%, 1200px) auto }
   .actions { justify-content: center; gap: 23px; margin-top: 24px }
   .compat, .note { margin-top: 12px; font-size: 12px }
-  .film .wrap { padding-block: 52px min(73vw, 406px) }
-  .film .copy { width: auto }
+  .film .wrap { display: block; padding-block: 52px }
+  .film-link .actions { margin-top: 24px }
   .landscape { width: min(196%, 1080px); left: auto; right: max(0%, calc(50% - 250px)); transform: none }
   .glints { left: 56%; top: 18%; width: 5.5% }
   .guide { grid-template-columns: minmax(0, 1fr); gap: 14px; padding-block: 48px 30px }
@@ -237,7 +234,7 @@ video { display: block; width: 100%; aspect-ratio: 16/9; background: #18140f }
   .github span, .clip .toggle .icon { display: none }
   #language { padding-left: 0; margin-left: 0 }
   #language::before { display: none }
-  .hero.story { padding-top: 23px }
+  .hero { padding-top: 23px }
   .story, .story.reverse { gap: 25px }
   .story .clip { border-radius: 14px; padding: 0 5px 5px }
   figcaption { min-height: 51px; gap: 1px; padding: 6px 1px 6px 5px }

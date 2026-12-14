@@ -23,6 +23,7 @@
       document.documentElement.lang = 'zh-Hans';
     }
   </script>
+  <link rel="preload" as="image" href="media/ferrila.png">
   <link rel="stylesheet" href="site.css">
   <script defer src="site.js"></script>
 </head>
@@ -50,11 +51,11 @@
       </nav>
     </header>
 
-    <section class="hero story wrap" aria-labelledby="intro">
+    <section class="hero wrap" aria-labelledby="intro">
       <div class="copy">
         <h1 id="intro"><span lang="en">Make the tool<br><em>you need.</em></span><span lang="zh">一句话，做个<br><em>趁手的工具。</em></span></h1>
-        <p lang="en">Press <kbd>⌥</kbd> <kbd>Space</kbd> on your Mac and describe what you need. Ferrila builds a tool right beside your work, like this formula converter for PowerPoint.</p>
-        <p lang="zh">在 Mac 上按 <kbd>⌥</kbd> <kbd>空格</kbd>，告诉 AI 助手菲莉拉你需要什么。比如做幻灯片时，让它在 PowerPoint 旁生成一个公式转换器。</p>
+        <p lang="en">Ferrila is an AI assistant for Mac. Describe a tool and it appears in a floating card. Refine it with a reply and use it again tomorrow.</p>
+        <p lang="zh">菲莉拉是 Mac 上的 AI 助手。它把你需要的工具做成悬浮卡片，点开就能用，想改就接着说。</p>
         <div class="actions">
           <a class="cta" href="https://github.com/CLaSLoVe/Calm-Agent/releases/download/v1.14.4/Ferrila-WebKit-1.14.4-55.zip">
             <svg class="icon" aria-hidden="true"><use href="#download"/></svg>
@@ -64,29 +65,44 @@
         </div>
         <p class="compat"><a href="https://github.com/CLaSLoVe/Calm-Agent/releases/tag/v1.14.4">v1.14.4</a> · macOS 14+ · <span lang="en">Apple silicon &amp; Intel</span><span lang="zh">Apple 芯片和 Intel</span></p>
       </div>
-      <figure class="clip" id="create">
-        <figcaption>
-          <span class="prompt"><span lang="en">“Make a LaTeX to SVG tool.”</span><span lang="zh">「做个 LaTeX 转 SVG 的工具。」</span></span>
-          <button type="button" class="toggle" aria-controls="create-image">
-            <span class="result"><svg class="icon" aria-hidden="true"><use href="#last"/></svg><span lang="en">Result</span><span lang="zh">看结果</span></span>
-            <span class="replay"><svg class="icon" aria-hidden="true"><use href="#refresh"/></svg><span lang="en">Replay</span><span lang="zh">重播</span></span>
-          </button>
-          <a class="expand" href="media/ferrila-create.gif" aria-label="Enlarge" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#zoom"/></svg></a>
-        </figcaption>
-        <a class="scene" href="media/ferrila-create.gif" aria-haspopup="dialog" tabindex="-1">
-          <picture>
-            <source media="(prefers-reduced-motion: reduce)" srcset="media/create-result.png">
-            <img id="create-image" src="media/ferrila-create.gif" width="960" height="480" fetchpriority="high"
-              alt="A TeX to SVG converter appears beside a PowerPoint slide after a single request." data-zh="输入一句话，幻灯片旁出现了带输入框和预览区的公式转换器。">
-          </picture>
-        </a>
-      </figure>
+      <div class="landscape" aria-hidden="true">
+        <img src="media/ferrila.png" alt="" width="2172" height="724" fetchpriority="high">
+        <svg class="glints" viewBox="0 0 87 76" fill="currentColor">
+          <path d="M35 14C36 28 39 32 50 34C39 36 36 41 35 55C33 41 30 36 19 34C30 32 33 28 35 14Z"/>
+          <path d="M65 0Q66 12 74 13Q66 14 65 26Q63 14 55 13Q63 12 65 0M10 54Q11 64 18 65Q11 66 10 76Q9 66 2 65Q9 64 10 54"/>
+        </svg>
+      </div>
     </section>
   </div>
 
   <main>
     <div class="wrap" id="cards">
-      <section class="story reverse" aria-labelledby="refine-title">
+      <section class="story reverse" aria-labelledby="create-title">
+        <div class="copy">
+          <h2 id="create-title"><span lang="en">From LaTeX<br><em>to a slide.</em></span><span lang="zh">把 LaTeX 公式<br><em>放进幻灯片。</em></span></h2>
+          <p lang="en">In PowerPoint, press <kbd>⌥</kbd> <kbd>Space</kbd> and ask for a converter. Ferrila builds one beside your slide so you can turn LaTeX into an SVG that stays sharp at any size.</p>
+          <p lang="zh">在 PowerPoint 里按下 <kbd>⌥</kbd> <kbd>空格</kbd>，让菲莉拉做个转换器。把公式粘进去，就能得到放大也清晰的矢量图。</p>
+        </div>
+        <figure class="clip" id="create">
+          <figcaption>
+            <span class="prompt"><span lang="en">“Make a LaTeX to SVG tool.”</span><span lang="zh">「做个 LaTeX 转 SVG 的工具。」</span></span>
+            <button type="button" class="toggle" aria-controls="create-image">
+              <span class="result"><svg class="icon" aria-hidden="true"><use href="#last"/></svg><span lang="en">Result</span><span lang="zh">看结果</span></span>
+              <span class="replay"><svg class="icon" aria-hidden="true"><use href="#refresh"/></svg><span lang="en">Replay</span><span lang="zh">重播</span></span>
+            </button>
+            <a class="expand" href="media/ferrila-create.gif" aria-label="Enlarge" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#zoom"/></svg></a>
+          </figcaption>
+          <a class="scene" href="media/ferrila-create.gif" aria-haspopup="dialog" tabindex="-1">
+            <picture>
+              <source media="(prefers-reduced-motion: reduce)" srcset="media/create-result.png">
+              <img id="create-image" src="media/ferrila-create.gif" width="960" height="480" loading="lazy"
+                alt="A TeX to SVG converter appears beside a PowerPoint slide after a single request." data-zh="输入一句话，幻灯片旁出现了带输入框和预览区的公式转换器。">
+            </picture>
+          </a>
+        </figure>
+      </section>
+
+      <section class="story" aria-labelledby="refine-title">
         <div class="copy">
           <h2 id="refine-title"><span lang="en">Refine it with a reply.<br><em>Use it again.</em></span><span lang="zh">想改哪里，<br><em>接着说就好。</em></span></h2>
           <p lang="en">Reply to the same card. The editor gets a larger input and a live preview. Paste the first formula into your slide, then use the same tool for the next one.</p>
@@ -111,7 +127,7 @@
         </figure>
       </section>
 
-      <section class="story" aria-labelledby="source-title">
+      <section class="story reverse" aria-labelledby="source-title">
         <div class="copy">
           <h2 id="source-title"><span lang="en">Keep writing.<br><em>Let Ferrila look it up.</em></span><span lang="zh">你继续排版，<br><em>它去找出处。</em></span></h2>
           <p lang="en">Paste a claim into Ferrila and go back to your slides. While you adjust the layout, Ferrila finds the paper and brings back a citation and a link to the original.</p>
@@ -138,18 +154,13 @@
     </div>
 
     <section class="film" id="film" aria-labelledby="film-title">
-      <div class="landscape" aria-hidden="true">
-        <img src="media/ferrila.png" alt="" width="2172" height="724" loading="lazy">
-        <svg class="glints" viewBox="0 0 87 76" fill="currentColor">
-          <path d="M35 14C36 28 39 32 50 34C39 36 36 41 35 55C33 41 30 36 19 34C30 32 33 28 35 14Z"/>
-          <path d="M65 0Q66 12 74 13Q66 14 65 26Q63 14 55 13Q63 12 65 0M10 54Q11 64 18 65Q11 66 10 76Q9 66 2 65Q9 64 10 54"/>
-        </svg>
-      </div>
       <div class="wrap">
         <div class="copy">
-          <h2 id="film-title"><span lang="en">One deck, from the<br>first slide to the last.</span><span lang="zh">从第一页，<br>到放映那一刻。</span></h2>
+          <h2 id="film-title"><span lang="en">From first slide to showtime.</span><span lang="zh">从第一页，<wbr>到放映那一刻。</span></h2>
           <p lang="en">See how the pieces fit together. Music and a focus timer keep running as you find a citation, typeset equations and drag screenshots from a shelf you just made.</p>
           <p lang="zh">音乐和专注计时在后台继续。查完文献、排好公式，再让菲莉拉做个图片架，把刚截好的图拖进幻灯片。</p>
+        </div>
+        <div class="film-link">
           <div class="actions"><a class="watch" href="media/ferrila-film.mp4" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#play"/></svg><span lang="en">Watch demo</span><span lang="zh">完整演示</span><time datetime="PT2M10S">2:10</time></a></div>
           <p class="note"><span lang="en">Simulated desktop demo by Dian Jin. GIFs are sped up.</span><span lang="zh">Dian Jin 制作的模拟桌面演示，动图已加速。</span></p>
         </div>
