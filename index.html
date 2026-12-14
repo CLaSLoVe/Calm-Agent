@@ -3,92 +3,174 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#faf9ff">
-  <title>orvlet: a calm agent</title>
-  <meta name="description" content="See how Orvlet helps build a PowerPoint deck with a focus timer, research, a formula converter and an image shelf.">
-  <meta property="og:title" content="orvlet: a calm agent">
-  <meta property="og:description" content="Build a presentation with Orvlet in two minutes.">
-  <meta property="og:image" content="https://claslove.github.io/Orvlet/media/orvlet-calm-deck-v12.jpg">
-  <style>
-    :root{color-scheme:light;--ink:#302e3f;--muted:#6c687a;--line:#e3dfea;--paper:#faf9ff}
-    *{box-sizing:border-box}
-    body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
-    .wrap{width:min(1000px,calc(100% - 64px));margin:auto}
-    a{color:inherit;text-underline-offset:4px}a:hover{color:#6b568a}
-    :focus-visible{outline:2px solid #786293;outline-offset:5px}
-    header{display:flex;justify-content:space-between;align-items:center;padding:25px 0}
-    .brand{font-size:22px;font-weight:650;letter-spacing:-.8px;text-decoration:none}
-    .github-link{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:var(--muted);text-decoration:none}.github-link svg{flex:none}
-    h1{font-size:clamp(28px,4vw,42px);font-weight:600;line-height:1.2;letter-spacing:-1.5px;margin:16px 0 28px}
-    .films{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
-    .films[hidden]{display:none}
-    button{font:inherit;font-size:13px;color:var(--muted);padding:8px 15px;background:transparent;border:1px solid transparent;border-radius:24px;cursor:pointer}
-    button:hover{background:#f0edf6}button[aria-pressed=true]{color:var(--ink);background:#ece8f3;border-color:#e2dceb}
-    figure{margin:0}video{display:block;width:100%;aspect-ratio:16/9;border-radius:12px;border:1px solid var(--line);background:white}
-    figcaption{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:12px;color:var(--muted);font-size:12px}
-    footer{display:flex;align-items:baseline;justify-content:space-between;gap:20px;margin:30px 0;font-size:12px;color:var(--muted)}
-    details{max-width:690px}summary{cursor:pointer;width:fit-content}details p{margin:14px 0}ul{padding-left:20px}
-    @media(max-width:600px){.wrap{width:calc(100% - 32px)}header{padding:18px 0}h1{margin:14px 0 24px;letter-spacing:-1px}.films{gap:4px}button{font-size:12px;padding:8px 6px;flex:auto}video{border-radius:8px}footer{flex-wrap:wrap}}
-  </style>
+  <meta name="theme-color" content="#fff6ef">
+  <title>Ferrila — A calm agent for your Mac</title>
+  <meta name="description" content="Turn a request into a working desktop card. Keep your tools beside your work, change them with a sentence and use them again on your Mac.">
+  <link rel="canonical" href="https://claslove.github.io/Calm-Agent/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://claslove.github.io/Calm-Agent/?lang=zh">
+  <link rel="alternate" hreflang="en" href="https://claslove.github.io/Calm-Agent/?lang=en">
+  <meta property="og:title" content="Ferrila — A calm agent for your Mac">
+  <meta property="og:description" content="Tell Ferrila what you need and get an interactive card you can keep on your desktop.">
+  <meta property="og:image" content="https://claslove.github.io/Calm-Agent/media/ferrila.png">
+  <meta property="og:image:alt" content="Ferrila sitting at a laptop with a cup of tea">
+  <meta property="og:url" content="https://claslove.github.io/Calm-Agent/">
+  <meta property="og:type" content="website">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="media/mark.svg" type="image/svg+xml">
+  <link rel="preload" as="image" href="media/ferrila.png">
+  <script>
+    const language = new URLSearchParams(location.search).get('lang');
+    if (language === 'zh' || (language !== 'en' && /^zh/i.test(navigator.language))) {
+      document.documentElement.lang = 'zh-Hans';
+    }
+    document.documentElement.classList.add('js');
+  </script>
+  <link rel="stylesheet" href="site.css">
+  <script defer src="site.js"></script>
 </head>
 <body>
-  <div class="wrap">
-    <!-- GitHub mark: primer/octicons (MIT); see media/github-mark-LICENSE.txt. -->
-    <header><a class="brand" href="./">orvlet</a><a class="github-link" href="https://github.com/CLaSLoVe/Orvlet"><svg aria-hidden="true" focusable="false" fill="currentColor" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"/></svg><span>GitHub</span></a></header>
-    <main>
-      <h1>orvlet: a calm agent</h1>
-      <figure>
-        <video id="film" controls playsinline preload="metadata" poster="media/orvlet-calm-deck-v12.jpg" src="media/orvlet-calm-deck-v12.mp4" aria-label="Making a Deck film" aria-describedby="film-caption">Your browser does not support embedded video. <a href="media/orvlet-calm-deck-v12.mp4">Open the MP4.</a></video>
-        <figcaption id="film-caption"><span id="film-title" aria-live="polite">Making a Deck · 2:02</span></figcaption>
-      </figure>
-      <div class="films" hidden role="group" aria-label="Choose a film">
-        <button type="button" data-film="deck" aria-pressed="true" aria-controls="film">Making a Deck</button>
-        <button type="button" data-film="calm-agent" aria-pressed="false" aria-controls="film">Calm Agent</button>
-        <button type="button" data-film="workday" aria-pressed="false" aria-controls="film">Calm Workday</button>
+  <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" width="0" height="0" class="symbols">
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V15"/></symbol>
+    <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.3"/><ellipse cx="12" cy="12" rx="4.3" ry="9.3"/><path d="M3 12h18"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+    <symbol id="palette" viewBox="0 0 24 24"><path d="M21.5 12c0 3-2.1 4.5-5.1 4.5h-1.8a1.9 1.9 0 0 0-1.7 2.8c.9 1.7-.7 2.3-1.9 2.2A9.5 9.5 0 1 1 21.5 12Z"/><path stroke-width="2.7" d="M7 13h.01M9 8.4h.01M14 7.5h.01M17 11.5h.01"/></symbol>
+    <symbol id="timer" viewBox="0 0 24 24"><circle cx="12" cy="14" r="8"/><path d="M12 14l3-4M10 2h4m-2 0v3m6 3 2-2"/></symbol>
+    <symbol id="list" viewBox="0 0 24 24"><path d="m3 6 1.5 1.5L7 4.8M11 6h10M3 12l1.5 1.5L7 10.8M11 12h10M11 18h10"/><circle cx="5" cy="18.3" r="1.9"/></symbol>
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M3.5 10a8.5 8.5 0 1 1 .8 6M3.5 4.5V10H9"/></symbol>
+    <symbol id="add" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  </svg>
+
+  <div class="cover" id="top">
+    <header class="wrap">
+      <a class="wordmark" href="#top"><img src="media/mark.svg" width="34" height="34" alt="">Ferrila</a>
+      <nav>
+        <a href="#cards" class="wide"><span lang="en">How it works</span><span lang="zh">卡片体验</span></a>
+        <a href="#start"><span lang="en">Get started</span><span lang="zh">开始使用</span></a>
+        <!-- GitHub mark by GitHub, Inc. See media/github-mark-LICENSE.txt -->
+        <a class="github" href="https://github.com/CLaSLoVe/Calm-Agent" aria-label="GitHub"><svg aria-hidden="true" focusable="false" fill="currentColor" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"/></svg><span>GitHub</span></a>
+        <a id="language" href="?lang=zh"><svg class="icon" aria-hidden="true"><use href="#globe"/></svg><span class="language-name" lang="zh-Hans">中文</span></a>
+      </nav>
+    </header>
+
+    <section class="hero wrap" aria-labelledby="intro">
+      <div class="landscape" aria-hidden="true">
+        <img src="media/ferrila.png" alt="" width="2172" height="724" fetchpriority="high">
+        <svg class="glints" viewBox="0 0 87 76" fill="currentColor">
+          <path d="M35 14C36 28 39 32 50 34C39 36 36 41 35 55C33 41 30 36 19 34C30 32 33 28 35 14Z"/>
+          <path d="M65 0Q66 12 74 13Q66 14 65 26Q63 14 55 13Q63 12 65 0M10 54Q11 64 18 65Q11 66 10 76Q9 66 2 65Q9 64 10 54"/>
+        </svg>
       </div>
-      <noscript><p><a href="media/orvlet-calm-agent.mp4">Watch Calm Agent</a> · <a href="media/calm-workday.mp4">Watch Calm Workday</a></p></noscript>
-    </main>
-    <footer>
-        <details>
-          <summary>Film notes &amp; credits</summary>
-          <p><cite>Making a Deck</cite> by Dian Jin simulates a PowerPoint session with Orvlet. The interface and timing are staged. <cite>Calm Agent</cite> uses prototype captures. <cite>Calm Workday</cite> includes illustrative sequences.</p>
-          <p>Music for <cite>Making a Deck</cite> and <cite>Calm Workday</cite>: <cite>Cloud</cite> — original music by clas233; lofi and jazz hiphop adaptations created with Suno and used with permission. Calm Agent music and shared sound effects:</p>
-          <ul class="credits">
-            <li><a href="https://freesound.org/people/CrushedLoops/sounds/690682/">Full Chill Lofi Beat.wav</a> — CrushedLoops</li>
-            <li><a href="https://freesound.org/people/Doctor_Dreamchip/sounds/460358/">Circuit Synthwave Alt</a> — Doctor_Dreamchip</li>
-            <li><a href="https://freesound.org/people/Vtrmrll/sounds/700412/">Typing on a computer keyboard</a> — Vtrmrll</li>
-            <li><a href="https://freesound.org/people/aphom000/sounds/687107/">Mouse 2 Button Fast Click</a> — aphom000</li>
-          </ul>
-          <p>All four recordings are listed as <a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0 1.0</a> in the production credits. Audio is trimmed, mixed, and faded for the film; the lofi track is looped.</p>
-        </details>
-    </footer>
+      <div class="intro">
+        <h1 id="intro"><span lang="en">A <em>calm</em> agent<br>for your Mac.</span><span lang="zh">在 Mac 上，<br><em>一句话</em>做个工具</span></h1>
+        <p class="lede" lang="en">Ask Ferrila to find a source or build a tool. It works in the background and turns the result into a desktop card you can use and refine.</p>
+        <p class="lede" lang="zh">AI 助手菲莉拉在后台查资料、做工具。结果收在屏幕边缘的卡片里，点开就能用，想改就接着说。</p>
+        <div class="actions">
+          <a class="cta" href="https://github.com/CLaSLoVe/Calm-Agent/releases/download/v1.14.4/Ferrila-WebKit-1.14.4-55.zip">
+            <svg class="icon" aria-hidden="true"><use href="#download"/></svg>
+            <span lang="en">Download for Mac</span><span lang="zh">下载 Mac 版</span>
+          </a>
+          <a class="try" href="#cards"><span lang="en">Try a card</span><span lang="zh">试试卡片</span><svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+        </div>
+        <p class="compat"><a href="https://github.com/CLaSLoVe/Calm-Agent/releases/tag/v1.14.4">v1.14.4</a> · macOS 14+ · <span lang="en">Apple silicon &amp; Intel</span><span lang="zh">Apple 芯片和 Intel</span></p>
+      </div>
+    </section>
   </div>
-  <script>
-    const films = {
-      deck: {title:'Making a Deck',duration:'2:02',file:'orvlet-calm-deck-v12.mp4',poster:'orvlet-calm-deck-v12.jpg'},
-      'calm-agent': {title:'Calm Agent',duration:'1:18',file:'orvlet-calm-agent.mp4',poster:'poster.jpg'},
-      workday: {title:'Calm Workday',duration:'1:21',file:'calm-workday.mp4',poster:'calm-workday.jpg'},
-    };
-    const player = document.getElementById('film');
-    function selectFilm(id) {
-      if (!Object.hasOwn(films,id)) id = 'deck';
-      const film = films[id];
-      player.pause();
-      player.poster = 'media/' + film.poster;
-      player.src = 'media/' + film.file;
-      player.setAttribute('aria-label',film.title + ' film');
-      player.load();
-      document.getElementById('film-title').textContent = film.title + ' · ' + film.duration;
-      document.querySelectorAll('[data-film]').forEach(button => button.setAttribute('aria-pressed',String(button.dataset.film === id)));
-    }
-    document.querySelectorAll('[data-film]').forEach(button => button.addEventListener('click',() => {
-      if (button.getAttribute('aria-pressed') === 'true') return;
-      selectFilm(button.dataset.film);
-      history.replaceState(null,'','#' + button.dataset.film);
-    }));
-    addEventListener('hashchange',() => selectFilm(location.hash.slice(1) || 'deck'));
-    document.querySelector('.films').hidden = false;
-    if(location.hash) selectFilm(location.hash.slice(1));
-  </script>
+
+  <main>
+    <section class="examples wrap" id="cards" aria-labelledby="cards-title">
+      <div class="prompts">
+        <h2 id="cards-title"><span lang="en">What would you like<br>to make?</span><span lang="zh">你想做个什么工具？</span></h2>
+        <p lang="en">Press <kbd>⌥</kbd> <kbd>Space</kbd> on your Mac and describe a tool. Try a few sample cards right here.</p>
+        <p lang="zh">在 Mac 上按 <kbd>⌥</kbd> <kbd>空格</kbd>，说说想要的工具。也可以先在这里试试这几张示例卡片。</p>
+        <div class="requests" role="group" aria-labelledby="cards-title">
+          <button aria-pressed="true" aria-controls="colors"><svg class="icon" aria-hidden="true"><use href="#palette"/></svg><span lang="en">Make a sunset color palette</span><span lang="zh">配一组日落的颜色</span><svg class="icon hint" aria-hidden="true"><use href="#arrow"/></svg></button>
+          <button aria-pressed="false" aria-controls="focus"><svg class="icon" aria-hidden="true"><use href="#timer"/></svg><span lang="en">Help me focus for 25 minutes</span><span lang="zh">帮我专注 25 分钟</span><svg class="icon hint" aria-hidden="true"><use href="#arrow"/></svg></button>
+          <button aria-pressed="false" aria-controls="packing"><svg class="icon" aria-hidden="true"><use href="#list"/></svg><span lang="en">Make a weekend packing list</span><span lang="zh">列一份周末出行清单</span><svg class="icon hint" aria-hidden="true"><use href="#arrow"/></svg></button>
+        </div>
+      </div>
+
+      <div class="desktop">
+        <div class="sun"></div>
+        <svg class="hills" preserveAspectRatio="none" viewBox="0 0 600 260" aria-hidden="true">
+          <path fill="#e5ab86" d="M0 14Q60 46 111 92T216 126C289 112 309 166 384 128S533 55 600 55V260H0Z"/>
+          <path fill="#c77b5a" d="M0 133Q78 70 151 95C264 130 241 214 399 158Q534 109 600 38V260H0Z"/>
+          <path fill="#9d6456" d="M0 78C89 104 87 153 247 162S478 240 600 112V260H0Z"/>
+          <path fill="#693f3d" d="M0 206Q37 158 107 172C195 183 210 244 342 208S501 165 600 181V260H0Z"/>
+        </svg>
+        <section class="sample" id="colors" aria-labelledby="colors-label">
+          <div class="bar">
+            <h3 id="colors-label"><svg class="icon" aria-hidden="true"><use href="#palette"/></svg><span lang="en">Sunset palette</span><span lang="zh">日落色板</span></h3>
+            <button id="shuffle"><svg class="icon" aria-hidden="true"><use href="#refresh"/></svg><span lang="en">New colors</span><span lang="zh">换一组</span></button>
+          </div>
+          <div class="swatches"></div>
+          <p class="help" role="status" id="copy-status"><span lang="en">Select a color to copy its hex code.</span><span lang="zh">点击颜色，复制色值。</span></p>
+        </section>
+        <section class="sample" id="focus" aria-labelledby="timer-label" hidden>
+          <div class="bar">
+            <h3 id="timer-label"><svg class="icon" aria-hidden="true"><use href="#timer"/></svg><span lang="en">Focus timer</span><span lang="zh">专注计时</span></h3>
+            <button id="reset-time"><svg class="icon" aria-hidden="true"><use href="#refresh"/></svg><span lang="en">Reset</span><span lang="zh">重置</span></button>
+          </div>
+          <div class="countdown" role="timer">25:00</div>
+          <div class="meter"><span></span></div>
+          <button id="run-timer" class="small-cta"><span lang="en">Start</span><span lang="zh">开始</span></button>
+        </section>
+        <section class="sample" id="packing" aria-labelledby="packing-label" hidden>
+          <div class="bar">
+            <h3 id="packing-label"><svg class="icon" aria-hidden="true"><use href="#list"/></svg><span lang="en">Weekend trip</span><span lang="zh">周末出行</span></h3>
+            <button id="reset-list"><svg class="icon" aria-hidden="true"><use href="#refresh"/></svg><span lang="en">Reset</span><span lang="zh">重置</span></button>
+          </div>
+          <div class="tasks">
+            <label><input type="checkbox"><span lang="en">Phone charger</span><span lang="zh">手机充电器</span></label>
+            <label><input type="checkbox"><span lang="en">Toothbrush</span><span lang="zh">牙刷</span></label>
+            <label><input type="checkbox"><span lang="en">A change of clothes</span><span lang="zh">换洗衣物</span></label>
+          </div>
+          <form class="entry">
+            <input type="text" id="item" maxlength="72" autocomplete="off" required aria-label="Add an item" placeholder="Add an item">
+            <button type="submit" aria-label="Add"><svg class="icon" aria-hidden="true"><use href="#add"/></svg></button>
+          </form>
+        </section>
+      </div>
+    </section>
+
+    <section class="guide wrap" id="start" aria-labelledby="guide-title">
+      <h2 id="guide-title"><span lang="en">Get started</span><span lang="zh">开始使用</span></h2>
+      <div class="questions">
+        <details open>
+          <summary><span lang="en">How do I set up Ferrila?</span><span lang="zh">如何在 Mac 上开始使用？</span><svg class="icon" aria-hidden="true"><use href="#add"/></svg></summary>
+          <div lang="en">
+            <ol>
+              <li>Unzip the <a href="https://github.com/CLaSLoVe/Calm-Agent/releases/download/v1.14.4/Ferrila-WebKit-1.14.4-55.zip">Mac download</a> and drag <strong>Ferrila-WebKit.app</strong> to Applications. This build is signed locally and has not been notarized by Apple.</li>
+              <li>Open <strong>Settings → Models</strong> and enter your API key. For OpenAI, hold <kbd>⌥</kbd> and select <strong>GPT</strong> to reveal the key field. Choose <strong>Custom</strong> for another provider.</li>
+              <li>Click <strong>Test connection</strong>, then <strong>Save changes</strong>. Press <kbd>⌥</kbd> <kbd>Space</kbd>, type your request and press <kbd>Return</kbd>. Hold the shortcut to dictate.</li>
+            </ol>
+          </div>
+          <div lang="zh">
+            <ol>
+              <li>解压<a href="https://github.com/CLaSLoVe/Calm-Agent/releases/download/v1.14.4/Ferrila-WebKit-1.14.4-55.zip">安装包</a>，把 <strong>Ferrila-WebKit.app</strong> 拖进「应用程序」。该版本采用本地签名，尚未经过 Apple 公证。</li>
+              <li>在 <strong>Settings → Models</strong> 填入 API 密钥。使用 OpenAI 时，按住 <kbd>⌥</kbd> 选择 <strong>GPT</strong> 可显示密钥框。其他服务商请选择 <strong>Custom</strong>。</li>
+              <li>点击 <strong>Test connection</strong>，成功后点 <strong>Save changes</strong>。按 <kbd>⌥</kbd> <kbd>空格</kbd> 输入需求，按回车执行。长按快捷键也能用语音输入。</li>
+            </ol>
+          </div>
+        </details>
+        <details>
+          <summary><span lang="en">How do I use and change a card?</span><span lang="zh">如何操作和修改卡片？</span><svg class="icon" aria-hidden="true"><use href="#add"/></svg></summary>
+          <p lang="en">Click a capsule at the edge of the screen to open it. Drag the card out to keep it beside your work. Reply to that card to change it, for example, “Add a break after each session.” The title bar shows when the edit is ready.</p>
+          <p lang="zh">点击屏幕边缘的胶囊展开卡片，拖出来就能独立悬浮。想修改时，直接在原卡片下追问，比如「每次专注结束，提醒我休息一下」。标题栏会显示修改进度和完成状态。</p>
+        </details>
+        <details>
+          <summary><span lang="en">Where does my data go? What costs money?</span><span lang="zh">数据存在哪里？使用时会产生费用吗？</span><svg class="icon" aria-hidden="true"><use href="#add"/></svg></summary>
+          <p lang="en">The examples on this page run in your browser. The Mac app saves cards and conversations on your Mac and sends relevant context to your chosen model provider. Background suggestions and memory updates can also incur API fees. Your API key is stored locally in a plain-text file accessible to your user account. Read the <a href="https://github.com/CLaSLoVe/Calm-Agent/blob/main/PRIVACY.md">privacy notes</a>.</p>
+          <p lang="zh">网页示例在浏览器中运行。Mac 版把卡片和对话保存在本机，处理任务时会把相关内容发送给你配置的模型服务。后台预判和记忆整理也可能产生 API 费用。密钥以明文保存在仅当前用户可读写的本地文件中。<a href="https://github.com/CLaSLoVe/Calm-Agent/blob/main/PRIVACY.md">查看隐私说明</a></p>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <a class="wordmark" href="#top"><img src="media/mark.svg" alt="" width="24" height="24">Ferrila</a>
+    <a href="https://github.com/CLaSLoVe/Calm-Agent/releases"><span lang="en">Releases</span><span lang="zh">版本记录</span></a>
+    <a href="https://github.com/CLaSLoVe/Calm-Agent/blob/main/PRIVACY.md"><span lang="en">Privacy</span><span lang="zh">隐私说明</span></a>
+    <a href="https://github.com/CLaSLoVe/Calm-Agent">GitHub</a>
+  </footer>
 </body>
 </html>
