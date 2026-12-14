@@ -86,16 +86,25 @@ enum FloatingTaskWindowsCheck {
         try verify(finalFrame.width >= 300 && finalFrame.maxX == -10008 &&
                    !finalFrame.intersects(model.shellLayout.frame) && !model.commandPanelVisible,
                    "A fast response opens at card size on a clear edge as the composer dismisses")
-        var opacity = panel.alphaValue
+        let initialOpacity = panel.alphaValue
+        var opacity = initialOpacity
         var fixedFade = model.motionReduced || opacity < 1
+        var drift: String?
         for _ in 0..<20 {
             try await Task.sleep(for: .milliseconds(12))
-            if panel.frame != finalFrame || panel.alphaValue < opacity || input.frame != origin ||
-                newPanels().contains(where: { $0 !== panel }) { fixedFade = false }
+            let extraPanel = newPanels().contains(where: { $0 !== panel })
+            if panel.frame != finalFrame || panel.alphaValue < opacity || input.frame != origin || extraPanel {
+                fixedFade = false
+                if drift == nil {
+                    drift = "frame \(finalFrame) -> \(panel.frame), opacity \(opacity) -> \(panel.alphaValue), input moved \(input.frame != origin), extra panel \(extraPanel)"
+                }
+            }
             opacity = panel.alphaValue
         }
-        try verify(fixedFade && panel.isVisible && opacity == 1 && !panel.ignoresMouseEvents && !input.isVisible,
-                   "Only the final card fades in, without moving, resizing or leaving a loading window")
+        let landed = fixedFade && panel.isVisible && opacity == 1 && !panel.ignoresMouseEvents && !input.isVisible
+        let detail = drift ?? "opacity \(initialOpacity) -> \(opacity), visible \(panel.isVisible), ignores clicks \(panel.ignoresMouseEvents), input visible \(input.isVisible)"
+        try verify(landed, "Only the final card fades in, without moving, resizing or leaving a loading window" +
+                   (landed ? "" : " (\(detail))"))
         try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-delivered-note.png")
 
         model.settings.reduceMotion = true
@@ -276,6 +285,129 @@ enum FloatingTaskWindowsCheck {
         try await Task.sleep(for: .milliseconds(100))
     }
 
+    private static func modifiers(_ flags: NSEvent.ModifierFlags, in panel: NSPanel) async throws {
+        let event = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: flags,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber, context: nil,
+            characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: flags.contains(.shift) ? 56 : 55)!
+        NSApp.postEvent(event, atStart: false)
+        try await Task.sleep(for: .milliseconds(160))
+        panel.contentView?.layoutSubtreeIfNeeded()
+    }
+
+    private static func clickCorner(_ panel: NSPanel, _ name: String, flags: NSEvent.ModifierFlags) async throws {
+        guard let frame = rect(panel, name), panel.frame.contains(frame) else { throw AppError.message("Missing corner " + name) }
+        let point = panel.convertPoint(fromScreen: NSPoint(x: frame.midX, y: frame.midY))
+        func event(_ type: NSEvent.EventType) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: point, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+        }
+        NSApp.postEvent(event(.leftMouseUp), atStart: true)
+        panel.sendEvent(event(.leftMouseDown))
+        try await Task.sleep(for: .milliseconds(180))
+    }
+
+    private static func checkCardShortcuts(_ panel: NSPanel, web: WKWebView, model: AppModel, id: UUID,
+                                           checks: inout [String]) async throws {
+        // Keep copy and paste entirely inside the test card. Never use the desktop pasteboard.
+        _ = try await web.evaluateJavaScript("""
+            (() => {
+              const field = document.createElement('input');
+              field.id = 'shortcut-field'; field.value = 'Violet ';
+              document.querySelector('main').prepend(field);
+              let clipboard = '';
+              field.addEventListener('keydown', e => {
+                if (!e.metaKey) return;
+                e.preventDefault();
+                if (e.key.toLowerCase() === 'c') {
+                  clipboard = field.value.substring(field.selectionStart, field.selectionEnd);
+                  field.setSelectionRange(field.value.length, field.value.length);
+                }
+                if (e.key.toLowerCase() === 'v') field.setRangeText(clipboard, field.selectionStart, field.selectionEnd, 'end');
+                if (e.shiftKey && e.key.toLowerCase() === 'k') field.dataset.shift = 'yes';
+              });
+              field.focus(); field.setSelectionRange(0, 6);
+            })()
+            """)
+        panel.makeFirstResponder(web)
+        let responder = panel.firstResponder
+        let original = rect(panel, "floating-return")
+        try await modifiers(.command, in: panel)
+        try StateMachineCheck.require(original != nil && rect(panel, "floating-close") == original
+            && panel.firstResponder === responder, "Command changes only the floating corner and keeps focus in the card", &checks)
+        try await GenerativeLatencyCheck.capture(panel, to: URL(fileURLWithPath: "/tmp/orvlet-card-close.png"))
+        try CardAppProbe.press(web, key: "c", code: 8, flags: .command)
+        try CardAppProbe.press(web, key: "v", code: 9, flags: .command)
+        try await modifiers([.command, .shift], in: panel)
+        try StateMachineCheck.require(rect(panel, "floating-trash") == original && panel.firstResponder === responder,
+            "Command-Shift changes the same button to Trash without changing first responder", &checks)
+        try CardAppProbe.press(web, key: "k", code: 40, flags: [.command, .shift])
+        try await GoalProtocolCheck.waitFor {
+            try await web.evaluateJavaScript("""
+                document.activeElement.id === 'shortcut-field' && document.activeElement.value === 'Violet Violet'
+                    && document.activeElement.dataset.shift === 'yes'
+                """) as? Bool == true
+        }
+        try StateMachineCheck.require(model.pendingCardTrash.isEmpty && model.detachedIDs.contains(id)
+            && model.work.view(id)?.closed != true, "WebKit receives Command-C, Command-V and Command-Shift-K without closing or deleting", &checks)
+        try await GenerativeLatencyCheck.capture(panel, to: URL(fileURLWithPath: "/tmp/orvlet-card-trash.png"))
+        let placement = panel.frame
+        let minimum = panel.contentMinSize
+        let previous = model.shellLayout
+        let resize = model.onResize
+        let origin = NSPoint(x: -17200, y: -15800)
+        let strip = NSPanel(contentRect: NSRect(origin: origin, size: model.fullCompactSize),
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        func layout() {
+            let frame = NSRect(origin: origin, size: model.fullCompactSize)
+            model.shellLayout = ShellLayout(frame: frame, compact: frame, content: .zero, edge: nil)
+            strip.setFrame(frame, display: true)
+        }
+        let host = NSHostingView(rootView: ContentView(model: model))
+        host.sizingOptions = []
+        strip.contentView = host
+        layout()
+        strip.orderBack(nil)
+        model.onResize = { _ in layout() }
+        model.settings.reduceMotion = false
+        defer {
+            strip.orderOut(nil)
+            strip.contentView = nil
+            model.settings.reduceMotion = true
+            model.onResize = resize
+            model.shellLayout = previous
+        }
+        let undo = "capsule-trash-undo-" + id.uuidString
+        try await clickCorner(panel, "floating-trash", flags: [.command, .shift])
+        if !model.motionReduced {
+            let mid = panel.frame
+            try StateMachineCheck.require(panel.ignoresMouseEvents && panel.isVisible && mid.width < placement.width
+                && mid.height < placement.height && mid.midX < placement.midX && mid.midX > strip.frame.midX
+                && model.pendingCardTrash[id]?.deadline == nil && model.ambientTasks.contains(where: { $0.id == id }),
+                "The live card shrinks toward Ferrila's strip before the three-second clock starts", &checks)
+            try await GenerativeLatencyCheck.capture(panel, to: URL(fileURLWithPath: "/tmp/orvlet-card-fold.png"))
+        }
+        try await GoalProtocolCheck.waitFor { model.pendingCardTrash[id]?.deadline != nil }
+        guard let button = rect(strip, undo), let deadline = model.pendingCardTrash[id]?.deadline else {
+            throw AppError.message("Missing Undo in Ferrila's strip")
+        }
+        let target = model.capsuleTarget(for: id)
+        try StateMachineCheck.require(!panel.isVisible && strip.frame.contains(button) && !placement.intersects(button)
+            && abs(button.midX - target.midX) < 2 && abs(button.midY - target.midY) < 2
+            && deadline.timeIntervalSinceNow > 2.65 && model.pendingCardTrash[id]?.owner == id,
+            "The original task row in the main strip is the landing point and gives a full undo interval", &checks)
+        try await modifiers([], in: strip)
+        try await GenerativeLatencyCheck.capture(strip, to: URL(fileURLWithPath: "/tmp/orvlet-card-undo.png"))
+        try await press(strip, undo)
+        let value = try await web.evaluateJavaScript("document.querySelector('#shortcut-field').value") as? String
+        try StateMachineCheck.require(model.pendingCardTrash.isEmpty && !model.ambientTasks.contains(where: { $0.id == id }) && panel.isVisible
+            && model.floatingWindows.panel(for: id) === panel && placement == panel.frame && value == "Violet Violet"
+            && minimum != .zero && panel.contentMinSize == minimum,
+            "Undo brings back the same window, placement and live WebKit input", &checks)
+        try StateMachineCheck.require(rect(panel, "floating-return") != nil && !panel.ignoresMouseEvents,
+            "Releasing the modifiers restores Collapse after undo", &checks)
+    }
+
     private static func checkTimerDrag(_ model: AppModel, shell: ShellPanel, entries: [UUID],
                                        checks: inout [String]) async throws {
         guard let tool = model.timerTool else { throw AppError.message("Missing Timer capsule") }
@@ -390,6 +522,8 @@ enum FloatingTaskWindowsCheck {
             try await GenerativeLatencyCheck.capture(panel,to:URL(fileURLWithPath:"/tmp/orvlet-adaptive-\(name).png"))
         }
         let (panel,web) = try await open()
+        await windows.waitForInitialLayout(id)
+        let firstSize = panel.frame
         let run = RequestRun(model:model)
         run.context = TaskRequestContext(input:"Change the display",receivedAt:.now,startPolicy:.interfaceFirst,
                                          submittedTaskID:id,owner:.workspace(id))
@@ -399,6 +533,8 @@ enum FloatingTaskWindowsCheck {
         model.transitionRequest(to:.executing)
         try await capture(panel,"editing")
         let small = panel.frame
+        try StateMachineCheck.require(firstSize == small && !panel.ignoresMouseEvents,
+            "The first measured frame of a generated document remains fixed through its reveal", &checks)
         try StateMachineCheck.require(small.width <= 370 && small.height <= 212 && model.cardEditStatus(id) == .editing
             && model.cardEditStatus(UUID()) == nil && rect(panel,"card-edit-status").map { panel.frame.contains($0) } == true,
             "Sparse content fits a compact window and shows progress only on the edited card (\(small.size))", &checks)
@@ -462,6 +598,7 @@ enum FloatingTaskWindowsCheck {
         try StateMachineCheck.require(fitsWidth == true && again.frame == wide && wide.width <= 520,
             "An intrinsic minimum width fits with both margins and settles at \(wide.size), observed \(again.frame.size)", &checks)
         try await capture(again,"wide")
+        try await checkCardShortcuts(again, web: doc, model: model, id: id, checks: &checks)
         windows.dismiss(id,returning:false)
         model.detachedIDs.remove(id)
         model.selectedTaskID = id
@@ -472,17 +609,59 @@ enum FloatingTaskWindowsCheck {
         model.recordTaskOutcome(id,.succeeded,edit:true)
         let side = NSPanel(contentRect:NSRect(x:-16000,y:-16000,width:328,height:220),
                            styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
-        let host = NSHostingView(rootView:DetailContentView(model:model).background(CalmVisualStyle.windowFill(.light)))
+        let cardFrame = side.frame
+        func layoutSide() {
+            let frame = model.collapsed ? NSRect(origin: cardFrame.origin, size: model.fullCompactSize) : cardFrame
+            model.shellLayout = ShellLayout(frame: frame, compact: model.collapsed ? frame : .zero,
+                                            content: model.collapsed ? .zero : frame, edge: nil)
+            side.setFrame(frame, display: true)
+        }
+        layoutSide()
+        let host = NSHostingView(rootView: ContentView(model: model))
         host.sizingOptions = []
         side.contentView = host
         side.orderBack(nil)
-        defer { side.orderOut(nil); side.contentView = nil }
+        defer { model.onResize = nil; side.orderOut(nil); side.contentView = nil }
         try await capture(side,"pinned")
         try StateMachineCheck.require(model.detailControlsVisible && rect(side,"card-edit-status").map { side.frame.contains($0) } == true,
             "A pinned side card keeps the verified edit visible after the pointer leaves", &checks)
         model.recordTaskOutcome(id,.succeeded)
         try StateMachineCheck.require(model.cardEditStatus(id) == nil && !model.detailControlsVisible,
             "Ordinary results do not reveal edit controls on a tucked side card", &checks)
+        model.pointerInside = true
+        model.onResize = { _ in layoutSide() }
+        try await modifiers([.command, .shift], in: side)
+        try await capture(side, "attached-trash")
+        try await press(side, "attached-trash")
+        let undoID = "capsule-trash-undo-" + id.uuidString
+        try StateMachineCheck.require(model.collapsed && side.frame.size == model.fullCompactSize
+            && rect(side, undoID) != nil && model.work.snapshot.trash?[id] == nil,
+            "An attached card immediately folds to a countdown in the strip before deletion", &checks)
+        try await modifiers([], in: side)
+        try await capture(side, "attached-undo")
+        try await press(side, undoID)
+        try StateMachineCheck.require(model.pendingCardTrash.isEmpty && !model.collapsed && model.pinned
+            && side.frame == cardFrame && rect(side, "attached-return") != nil,
+            "Undo restores the same expanded and pinned side card", &checks)
+        try await modifiers(.command, in: side)
+        try await capture(side, "attached-close")
+        let selected = model.work.view(id)?.selected
+        try await clickCorner(side, "attached-close", flags: .command)
+        try await modifiers([], in: side)
+        try StateMachineCheck.require(model.work.view(id)?.closed == true && model.work.view(id)?.selected == selected
+            && model.work.snapshot.trash?[id] == nil && model.pendingCardTrash.isEmpty,
+            "Clicking the attached Command cross closes the card and keeps the same saved project", &checks)
+        _ = model.openLibraryCard(id, at: NSPoint(x: -16000, y: -16000))
+        await windows.waitForInitialLayout(id)
+        guard let last = windows.panel(for: id) else { throw AppError.message("Missing reopened card") }
+        CardCommands(model: model, id: id).delete.perform()
+        try await Task.sleep(for: .milliseconds(120))
+        try StateMachineCheck.require(!last.isVisible && side.frame.size == model.fullCompactSize && rect(side, undoID) != nil,
+            "With Reduce Motion, menu deletion goes straight into the main strip", &checks)
+        try await Task.sleep(for: .milliseconds(3300))
+        try StateMachineCheck.require(rect(side, undoID) == nil && windows.panel(for: id) == nil
+            && model.work.snapshot.trash?[id]?.view?.selected == selected && model.pendingCardTrash.isEmpty,
+            "After expiry only the task row disappears and the project is recoverable in Trash", &checks)
     }
 
     static func run() async throws -> [String] {
@@ -595,13 +774,17 @@ enum FloatingTaskWindowsCheck {
               let otherMenu = otherTitle.menu(for: click), otherMenu.items.last?.title == model.deleteTaskLabel,
               otherMenu.items.dropLast().last?.isSeparatorItem == true,
               DebugHarness.accessibleElement("floating-trash", in: other) == nil
-        else { throw AppError.message("Delete belongs only below the title menu separator") }
+        else { throw AppError.message("The unmodified title must keep Delete in the menu") }
         otherMenu.performActionForItem(at: otherMenu.numberOfItems - 1)
+        try StateMachineCheck.require(!second.isVisible && model.ambientTasks.contains(where: { $0.id == coffee.id }) && reopened.isVisible
+            && model.pendingCardTrash[coffee.id]?.owner == coffee.id && model.pendingCardTrash[tea.id] == nil,
+            "Deleting one timer gives only that timer a row in the main strip", &checks)
+        try await Task.sleep(for: .milliseconds(3000))
         for _ in 0..<50 {
             if !model.sideTasks.contains(where: { $0.id == coffee.id }) { break }
             try await Task.sleep(for: .milliseconds(20))
         }
-        try StateMachineCheck.require(windows.panel(for: coffee.id) == nil && windows.panel(for: tea.id) === reopened &&
+        try StateMachineCheck.require(!model.ambientTasks.contains(where: { $0.id == coffee.id }) && windows.panel(for: coffee.id) == nil && windows.panel(for: tea.id) === reopened &&
             !model.sideTasks.contains(where: { $0.id == coffee.id }) &&
             model.sideTasks.contains(where: { $0.id == tea.id }),
             "Deleting one detached timer leaves the other running", &checks)

@@ -3,12 +3,14 @@ import Foundation
 
 enum CardCheckFailure: String {
     case script, library, interaction, clipboard, result, layout, download, coverage, timeout
+    case noVisualChange = "no_visual_change"
     var message:String {
         switch self {
         case .timeout: "The card took too long to load or respond."
         case .script: "The card’s script couldn’t run."
         case .library: "A required library couldn’t load in the card."
         case .interaction: "A control didn’t respond as expected."
+        case .noVisualChange: "The checked area of the card stayed still during the preview."
         case .clipboard: "The copy test couldn’t verify the clipboard contents."
         case .result: "The card’s result didn’t match its test."
         case .layout: "A control couldn’t be reached in the card."
@@ -24,6 +26,7 @@ struct ToolArgumentError: LocalizedError {
     var observationUnavailable = false
     var checkFailure: CardCheckFailure?
     var checkStep: Int?
+    var rejectedDraft: DraftScope?
     var reasonCode:String? = nil
     var errorDescription: String? {
         "Invalid tool arguments at \(path): \(issue). Correct the arguments using the tool schema."

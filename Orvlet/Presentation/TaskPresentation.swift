@@ -115,9 +115,10 @@ final class PresentationMemory {
 extension AppModel {
     var deleteTaskLabel: String { settings.commandBarLanguage.usesChinese() ? "移入回收站" : "Move to Trash" }
 
-    func capsuleTarget(for id: UUID) -> NSRect {
-        let anchor = capsuleFrame
-        let key = sideTasks.first(where: { $0.id == id })?.kind == .timer ? timerTool?.id : id
+    func capsuleTarget(for id: UUID, in frame: NSRect? = nil) -> NSRect {
+        let anchor = frame ?? capsuleFrame
+        let grouped = pendingCardTrash[id] == nil && sideTasks.first(where: { $0.id == id })?.kind == .timer
+        let key = grouped ? timerTool?.id : id
         if let rect = compactSourceFrames[key] {
             return NSRect(x: anchor.minX + rect.minX, y: anchor.maxY - rect.maxY, width: rect.width, height: rect.height)
         }

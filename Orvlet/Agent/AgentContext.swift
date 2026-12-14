@@ -81,10 +81,11 @@ enum AgentContext {
         if let surface = task.taskSurface {
             if var app = surface.markup.program {
                 result["resourceNames"] = app.resources?.keys.sorted()
+                result["testStateKeys"] = app.testState?.keys.sorted()
                 app.resources = nil
                 app.testState = nil
                 result["stateKeys"] = surface.state.keys.sorted()
-                result["renderer"] = "Local app. Live values are private and preserved on edits. Use present_ui with appEdit for targeted changes or supply the full revised app including interaction checks."
+                result["renderer"] = "Current local app with its checks. Live values and test fixtures are private. Omitted code, state and checks carry over in appEdit."
                 if let bytes = try? JSONEncoder().encode(app) { result["app"] = try? JSONSerialization.jsonObject(with:bytes) }
             }
             result["inputs"] = surface.fields

@@ -131,24 +131,46 @@
                 && !model.restoreHistoryTask(tea) && model.timerEntries.first?.deadline != nil,
                 "Deleting a timer's original view preserves the other view's live countdown", &checks)
             model.closeTask(other)
+            var keep = SideTask(kind: .calendar, title: "Design review")
+            keep.liveValues = ["location": "Studio 3"]
+            model.sideTasks.append(keep)
+            model.commitTaskChanges()
+            model.appendMessage("Keep the time", isUser: true, taskID: other)
+            model.appendMessage("Where is it?", isUser: true, taskID: keep.id)
+            model.appendMessage("Studio 3", isUser: false, taskID: keep.id)
+            model.appendMessage("A conversation without a card", isUser: true)
             model.openTaskHistory()
+            model.conversationDrafts[keep.id] = "Unsent change"
             model.settings.appearance = .light
             try await settle()
             try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-history-task-list.png")
-            try await pressButton("delete-history-tasks")
-            let keep = SideTask(kind: .calendar, title: "Design review")
-            model.sideTasks.append(keep)
-            model.commitTaskChanges()
+            try await pressButton("clear-history-chats")
+            try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-clear-history-chats.png")
+            try StateMachineCheck.require(displays("Clear all chats?", in: host) && displays("Cards", in: host),
+                "The bulk confirmation names chats and explains that cards are kept", &checks)
+            try await pressButton("cancel-history-deletion")
+            try StateMachineCheck.require(model.messages.count == 4 && model.work.view(other)?.closed == true,
+                "Cancelling chat deletion preserves the transcripts and the closed card", &checks)
+            try await pressButton("clear-history-chats")
+            let later = model.appendMessage("New since confirmation", isUser: true)
+            try await pressButton("confirm-history-deletion")
+            try StateMachineCheck.require(model.messages.map(\.id) == [later] && model.work.view(other)?.selected == artifact
+                && model.conversationDrafts[keep.id] == "Unsent change",
+                "Clearing only affects confirmed chats, keeping drafts and later conversations", &checks)
+            try await pressButton("clear-history-chats")
             try await pressButton("confirm-history-deletion")
             let readback = AppModel(defaults: defaults)
             readback.loadSideTasks()
             defer { readback.taskClock?.invalidate(); readback.taskRuntime.stopAll() }
-            try StateMachineCheck.require(readback.taskHistoryItems.map(\.id) == [keep.id] && readback.listedTasks.map(\.id) == [keep.id]
-                && readback.work.artifact(artifact) == nil && readback.work.view(other) == nil && readback.work.view(tea) == nil
-                && readback.messages.isEmpty && !readback.restoreHistoryTask(item.id),
-                "Bulk deletion includes a closed, message-free task, survives restart and keeps a task added after confirmation opened", &checks)
-            try StateMachineCheck.require(Set(readback.trashedTasks.map(\.id)) == [tea,other,item.id],
-                "Trash survives relaunch for a shared pair and a standalone thread", &checks)
+            try StateMachineCheck.require(Set(readback.taskHistoryItems.map(\.id)) == [keep.id, other]
+                && readback.listedTasks.map(\.id) == [keep.id] && readback.listedTasks.first?.liveValues?["location"] == "Studio 3"
+                && readback.work.view(other)?.closed == true && readback.work.view(other)?.selected == artifact
+                && readback.work.artifact(artifact) != nil && readback.messages.isEmpty,
+                "Cleared chats stay gone after restart while open and closed cards keep their data and identities", &checks)
+            try StateMachineCheck.require(Set(readback.trashedTasks.map(\.id)) == [tea,item.id]
+                && readback.work.snapshot.trash?[item.id]?.messages.count == 6,
+                "Clearing history leaves existing Trash entries and their transcripts untouched", &checks)
+            await model.deleteHistoryTasks([other])
             let copySuite = "orvlet-trash-shared-" + UUID().uuidString
             let copy = UserDefaults(suiteName:copySuite)!
             defer { copy.removePersistentDomain(forName:copySuite) }

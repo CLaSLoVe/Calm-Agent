@@ -176,7 +176,7 @@ enum AgentToolRegistry {
                 }
                 if var checks = parts["checks"] as? [String:Any], var step = checks["items"] as? [String:Any] {
                     step["description"] = field == "appEdit" ? "Same checks as app. Omit to keep existing checks." :
-                        "CSS selector. Initially assert visibleResource (binding) or visibleText (exact). Otherwise click, drag (normalized x,y to toX,toY), set value or press key. To test a picker, target its visible trigger with sampleFile (fictional name) and value (text or base64 data URL). Assert changed state in expect, new text in text, pixels via visual or autonomous change via waitForChange seconds. Check download filename or copiedType (default text/plain) with copied literal or copiedFrom separate visible selector. copiedAs source for image URLs."
+                        "Target a visible CSS selector. Use visibleResource (binding) or visibleText (exact) for initial content. For autonomous changes use waitForChange in seconds alone on the region that changes. For interaction click, drag (normalized x,y to toX,toY), set value or press key. Assert changed state in expect, new text in text or changed pixels via visual. For a picker target its trigger with sampleFile (fictional name) and value (text or base64 data URL). Check download filename or copiedType (default text/plain) with copied literal or copiedFrom separate visible selector. copiedAs source for image URLs."
                     if var props = step["properties"] as? [String:Any] {
                         for key in ["action","submitted","sampleProgress"] { props[key] = nil }
                         step["properties"] = props.mapValues { field in

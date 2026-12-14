@@ -149,6 +149,30 @@ extension AppModel {
         return cleared
     }
 
+    // History clears only the confirmed transcripts. Keep unsent drafts, live cards and Trash intact.
+    func clearHistoryChats(_ selection: [UUID: Set<UUID>]) {
+        guard canClearChatMessages else { return }
+        let current = historyChatSelection
+        let confirmed = selection.filter { current[$0.key] == $0.value }
+        guard !confirmed.isEmpty else { return }
+        let keys = confirmed.keys.map(\.uuidString)
+        let removed = Set(confirmed.values.joined())
+        setClearPhase(true, for: keys)
+        removeReminders { removed.contains($0.id) }
+        for (id, ids) in confirmed {
+            invalidateConversation(id, removed: ids)
+        }
+        messages.removeAll { removed.contains($0.id) }
+        persistClearedConversation()
+        setClearPhase(false, for: keys)
+        var cleared = [String]()
+        for id in confirmed.keys {
+            if clearConversationMemory(id) { cleared.append(id.uuidString) }
+        }
+        setClearPhase(nil, for: cleared)
+        onCommandResize?(commandWindowHeight)
+    }
+
     private var pendingConversationClears: [String: Bool] {
         preferences.dictionary(forKey: "pendingConversationClear.v1") as? [String: Bool] ?? [:]
     }
@@ -158,9 +182,9 @@ extension AppModel {
         return journal["all"] != nil || journal[taskID.uuidString] != nil
     }
 
-    private func setClearPhase(_ phase: Bool?, for key: String) {
+    private func setClearPhase(_ phase: Bool?, for keys: [String]) {
         var journal = pendingConversationClears
-        journal[key] = phase
+        for key in keys { journal[key] = phase }
         if journal.isEmpty { preferences.removeObject(forKey: "pendingConversationClear.v1") }
         else { preferences.set(journal, forKey: "pendingConversationClear.v1") }
         preferences.synchronize()
@@ -168,7 +192,7 @@ extension AppModel {
 
     @discardableResult func eraseConversationData(_ taskID: UUID?) -> Bool {
         let key = taskID?.uuidString ?? "all"
-        setClearPhase(true, for: key)
+        setClearPhase(true, for: [key])
         return finishConversationClear(taskID, eraseText: true)
     }
 
@@ -176,17 +200,20 @@ extension AppModel {
         let key = taskID?.uuidString ?? "all"
         if eraseText {
             eraseConversationText(taskID)
-            setClearPhase(false, for: key)
+            setClearPhase(false, for: [key])
         }
-        let tasksCleared = forgetTaskMemory(taskID)
-        let sitesCleared = forgetSiteMemory(taskID: taskID)
-        guard tasksCleared && sitesCleared else { return false }
-        setClearPhase(nil, for: key)
+        guard clearConversationMemory(taskID) else { return false }
+        setClearPhase(nil, for: [key])
         return true
     }
 
-    private func invalidateConversation(_ taskID: UUID?) {
-        let removed = Set(messages.lazy.filter { taskID == nil || $0.taskID == taskID }.map(\.id))
+    private func clearConversationMemory(_ taskID: UUID?) -> Bool {
+        let tasksCleared = forgetTaskMemory(taskID)
+        let sitesCleared = forgetSiteMemory(taskID: taskID)
+        return tasksCleared && sitesCleared
+    }
+
+    private func invalidateConversation(_ taskID: UUID?, removed: Set<UUID>) {
         goalConversations.invalidate(taskID, messages: removed)
         for key in Array(retryHints.keys) where taskID == nil || key == taskID || retrySources[key].map(removed.contains) == true {
             retryHints[key] = nil
@@ -207,11 +234,12 @@ extension AppModel {
         } else {
             dialogueTurns.removeAll { $0.messageID.map(removed.contains) == true }
         }
-        readingRequests.invalidateConversations(taskID)
     }
 
     private func eraseConversationText(_ taskID: UUID?) {
-        invalidateConversation(taskID)
+        let removed = Set(messages.lazy.filter { taskID == nil || $0.taskID == taskID }.map(\.id))
+        invalidateConversation(taskID, removed: removed)
+        readingRequests.invalidateConversations(taskID)
         if let taskID {
             messages.removeAll { $0.taskID == taskID }
             conversationDrafts[taskID] = nil
@@ -222,6 +250,10 @@ extension AppModel {
             conversationDrafts.removeAll()
             alternateDrafts.removeAll()
         }
+        persistClearedConversation()
+    }
+
+    private func persistClearedConversation() {
         if messages.isEmpty {
             preferences.removeObject(forKey: "conversation.v1")
         } else if let data = try? JSONEncoder().encode(messages) {

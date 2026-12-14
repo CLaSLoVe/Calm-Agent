@@ -69,6 +69,20 @@ extension AgentController {
                 input = try previous.repaired(input)
             }
             inspecting(name, input)
+            if let draft = failedStep, let revision = draft.draftOnly, name != "finish" {
+                // A revision may replace or patch the definition, never redirect the write.
+                guard calls.count == 1, name == draft.name, input["preview"] as? Bool != true,
+                      executionLedger.deliveries.count == 1 || input["goal"] as? Int == draft.arguments["goal"] as? Int,
+                      (input["additionalGoals"] as? [Int] ?? []) == (draft.arguments["additionalGoals"] as? [Int] ?? []) else {
+                    throw ToolArgumentError(path:"$.goal",issue:"Revise the same draft for the same delivery.")
+                }
+                if case .field(let field) = revision {
+                    let fixed = draft.arguments.filter { $0.key != field }
+                    guard JSONText.encode(fixed) == JSONText.encode(input.filter { $0.key != field }) else {
+                        throw ToolArgumentError(path:"$." + field,issue:"Change only the rejected field. Other inputs and authorization must remain unchanged.")
+                    }
+                }
+            }
             guard let spec = offered.first(where:{ $0["name"] as? String == name }) else { throw AppError.message("Load this capability before using its tools.") }
             if recovery.exhausted(name, input) {
                 let source = input["source"] as? [String: Any] ?? input

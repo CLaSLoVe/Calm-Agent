@@ -64,6 +64,7 @@ enum TaskDismissalCheck {
         let timer = try target(tool.id)
         let origin = timer.convert(NSPoint(x: timer.bounds.midX, y: timer.bounds.midY), to: nil)
         let outside = NSPoint(x: panel.frame.width + 90, y: origin.y)
+        let trashKeys: NSEvent.ModifierFlags = [.command, .shift]
         send(.leftMouseDown, origin, .command)
         send(.leftMouseDragged, outside, .command)
         try await settle()
@@ -74,19 +75,27 @@ enum TaskDismissalCheck {
         try check(!timer.closeArmed && timer.outsideDropArmed, "Releasing Command restores window preview in place")
         key(.flagsChanged, 55, .command)
         try check(timer.closeArmed, "Pressing Command changes the preview without moving")
-        send(.leftMouseDragged, origin, .command)
-        send(.leftMouseUp, origin, .command)
+        key(.flagsChanged, 56, trashKeys)
         try await settle()
-        try check(!timer.closeArmed && model.timerTool?.hidden == false && model.sideTasks.contains { $0.id == owner },
-                  "Returning to the capsule cancels closing")
+        try check(timer.outsideDropArmed && !timer.closeArmed && model.pendingCardTrash.isEmpty,
+                  "Adding Shift changes the close preview without starting deletion")
+        try await SideScreenCheck.snapshot(preview, path: folder.appendingPathComponent("trash.png").path)
+        send(.leftMouseDragged, origin, trashKeys)
+        send(.leftMouseUp, origin, trashKeys)
+        try await settle()
+        try check(!timer.closeArmed && model.pendingCardTrash.isEmpty && model.timerTool?.hidden == false
+            && model.sideTasks.contains { $0.id == owner }, "Returning to the capsule cancels trash")
         send(.leftMouseDown, origin)
-        send(.leftMouseDragged, outside, .command)
+        send(.leftMouseDragged, outside, trashKeys)
         key(.keyDown, 53)
-        send(.leftMouseUp, outside, .command)
+        send(.leftMouseUp, outside, trashKeys)
         try await settle()
-        try check(model.draggingTaskID == nil && model.timerTool?.hidden == false && model.sideTasks.contains { $0.id == owner }, "Escape cancels Command drag")
-        send(.leftMouseDown, origin, .command)
-        send(.leftMouseDragged, outside, .command)
+        try check(model.draggingTaskID == nil && model.pendingCardTrash.isEmpty && model.timerTool?.hidden == false
+            && model.sideTasks.contains { $0.id == owner }, "Escape cancels Command-Shift drag")
+        send(.leftMouseDown, origin, trashKeys)
+        send(.leftMouseDragged, outside, trashKeys)
+        key(.flagsChanged, 56, .command)
+        try check(timer.closeArmed, "Releasing Shift switches back to close")
         send(.leftMouseUp, outside, .command)
         try await settle()
         try check(model.timerEntries.isEmpty && model.visibleTasks.contains { $0.id == calendar.id }
@@ -135,6 +144,41 @@ enum TaskDismissalCheck {
             && !restored.ambientTasks.contains { $0.id == project }, "Reload retains the closed project and its data")
         restored.openLibraryCard(project, inCapsule: true)
         try check(restored.visibleTasks.contains { $0.id == project }, "Opening a saved task preserves its identity")
+        model.openLibraryCard(project, inCapsule: true)
+        panel.setContentSize(model.fullCompactSize)
+        try await settle()
+        func dragToTrash() throws {
+            let row = try target(project)
+            let start = row.convert(NSPoint(x: row.bounds.midX, y: row.bounds.midY), to: nil)
+            let end = NSPoint(x: panel.frame.width + 90, y: start.y)
+            send(.leftMouseDown, start, trashKeys)
+            send(.leftMouseDragged, end, trashKeys)
+            send(.leftMouseUp, end, trashKeys)
+        }
+        try dragToTrash()
+        guard let pending = model.pendingCardTrash[project] else { throw AppError.message("Missing drag undo countdown") }
+        try check(pending.owner == project && (2.8...3.0).contains(pending.deadline?.timeIntervalSinceNow ?? 0)
+            && model.work.view(project)?.closed != true, "Command-Shift drop gives the original card three seconds to undo")
+        try await settle()
+        let press = #selector(NSAccessibilityProtocol.accessibilityPerformPress)
+        guard let undo = DebugHarness.accessibleElement("capsule-trash-undo-" + project.uuidString, in: host),
+              undo.responds(to: press) else { throw AppError.message("Missing drag undo button") }
+        _ = undo.perform(press)
+        try await settle()
+        try check(model.pendingCardTrash.isEmpty && model.visibleTasks.contains { $0.id == project }
+            && model.work.artifact(artifact)?.values["pattern"] == "twill" && model.messages.contains { $0.id == message },
+            "Undo on the rendered row keeps the same open card, data and conversation")
+        try dragToTrash()
+        try await Task.sleep(for: .milliseconds(2700))
+        try check(model.pendingCardTrash[project] != nil && model.work.view(project) != nil,
+                  "The cancelled countdown cannot delete the card on a second drag")
+        try await Task.sleep(for: .milliseconds(600))
+        try check(model.pendingCardTrash.isEmpty && model.work.view(project) == nil
+            && model.trashedTasks.first { $0.id == project }?.messages.first?.id == message
+            && model.visibleTasks.contains { $0.id == calendar.id }, "Only the dropped card enters Trash on expiry")
+        model.restoreFromTrash(project, openConversation: false)
+        try check(model.work.view(project)?.selected == artifact && model.work.artifact(artifact)?.values["pattern"] == "twill"
+            && model.messages.contains { $0.id == message }, "Restoring a dragged card recovers its identity, data and chat")
         model.deletePresentedTask(project)
         try await settle()
         try check(model.work.view(project) == nil && model.work.artifact(artifact) == nil

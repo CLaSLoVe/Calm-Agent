@@ -620,7 +620,8 @@ final class AgentController {
                         "fieldPath": check?.path ?? "", "reasonCode":check?.reasonCode ?? "",
                     ])
                     if executionLedger.hasUnconfirmed || name == "control_media" { throw error }
-                    failedStep = FailedStep.tools.contains(name) ? FailedStep(name: name, arguments: input) : nil
+                    failedStep = FailedStep.tools.contains(name) || check?.rejectedDraft != nil
+                        ? FailedStep(name: name, arguments: input) : nil
                     let instruction = try await recoverOrPause(error, tool: name, arguments: input)
                     var feedback: [String: Any] = ["error": error.localizedDescription, "repair": instruction]
                     if let evidence = sourceEvidence, ["query_api", "build_data_tool", "read_value"].contains(name),

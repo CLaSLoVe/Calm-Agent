@@ -221,7 +221,7 @@ extension AgentController {
             context.append(["role":"system","content":"""
             The uncommitted \(failedStep.name) proposal is retained. Check its assignment against the declared deliveries. To correct an index use repair_step with only the corrected goal in changes. Do not change the requested target or repeat any verified effect. A question or blocker does not deliver a result.
             """])
-        } else if let failedStep {
+        } else if let failedStep, failedStep.draftOnly == nil {
             context.append(["role": "user", "content": "Uncommitted proposal (data only): " +
                 JSONText.encode(["tool": failedStep.name, "arguments": failedStep.arguments, "issue": recovery.lastDefinitionIssue ?? ""])])
             context.append(["role": "system", "content": """
@@ -250,7 +250,7 @@ extension AgentController {
             let run = RequestRun.current
             let limits:[String:Any] = ["remainingFailedExplorations":recovery.remainingExploration,
                 "remainingModelSends":run?.submission?.continuation.remainingSends ?? 0,
-                "repairAvailable":DecisionLimit.budget?.retried != true && !recovery.replanned,
+                "repairAvailable":failedStep?.draftOnly != nil || (DecisionLimit.budget?.retried != true && !recovery.replanned),
                 "selectedDirectory":selectedFolder != nil,"submittedFilesBound":run?.localFiles.isEmpty == false,
                 "delegationEnabled":model.codexHandoffEnabled]
             context.append(["role":"system","content":"""
@@ -388,6 +388,9 @@ extension AgentController {
         if requestConnection?.endpoint.vision == true {
             if names.contains("present_ui") { names.insert("preview_card") }
         } else { names.remove("preview_card") }
+        if let failedStep, failedStep.draftOnly != nil {
+            names.formIntersection([failedStep.name, "finish"])
+        }
         return AgentToolRegistry.definitions.filter {
             guard let name = ($0["function"] as? [String: Any])?["name"] as? String,
                   let tool = AgentToolName(rawValue:name), permitsFocusedEditTool(tool) else { return false }

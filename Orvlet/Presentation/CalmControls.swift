@@ -168,6 +168,59 @@ struct TrashUndoLabel: View {
     }
 }
 
+struct TaskTrashUndoButton: View {
+    let model: AppModel
+    let task: SideTask
+    let countdown: CardTrashCountdown
+    @Environment(\.colorScheme) private var scheme
+
+    private var title: String {
+        task.kind == .timer ? task.timerSubject : task.title
+    }
+
+    var body: some View {
+        let tint = CalmVisualStyle.tint(model.accent, scheme: scheme)
+        Button {
+            model.undoCardTrash(task.id, countdown: countdown)
+        } label: {
+            HStack(spacing: 7) {
+                if let deadline = countdown.deadline {
+                    TimelineView(.periodic(from: deadline.addingTimeInterval(-3), by: model.motionReduced ? 1 : 1.0 / 24)) { tick in
+                        let remaining = min(3, max(0, deadline.timeIntervalSince(tick.date)))
+                        ZStack {
+                            Circle().stroke(tint.opacity(0.14), lineWidth: 1.6)
+                            Circle().trim(from: 0, to: remaining / 3)
+                                .stroke(tint, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                            Text(String(max(1, Int(ceil(remaining))))).monospacedDigit()
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        }
+                    }
+                    .frame(width: 22, height: 22)
+                } else {
+                    Image(systemName: task.symbol).foregroundStyle(tint).frame(width: 22, height: 22)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).lineLimit(1).font(.system(size: 9.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.uturn.backward").font(.system(size: 9, weight: .semibold))
+                        Text(model.userText("撤销", "Undo")).font(.system(size: 11, weight: .semibold, design: .rounded))
+                    }
+                    .foregroundStyle(tint)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .animation(CalmMotion.response(reduced: model.motionReduced), value: countdown.deadline != nil)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(model.userText("撤销移入回收站", "Undo Move to Trash") + " " + title)
+    }
+}
+
 struct CalmTaskControl: View {
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
@@ -179,18 +232,10 @@ struct CalmTaskControl: View {
     }
     var body: some View {
         Group {
-            if let countdown = model.pendingCapsuleTrash[task.id] {
-                Button {
-                    guard model.pendingCapsuleTrash[task.id] == countdown, Date() < countdown.deadline else { return }
-                    model.pendingCapsuleTrash[task.id] = nil
-                } label: {
-                    TrashUndoLabel(undo: model.userText("撤销", "Undo"), deadline: countdown.deadline)
-                        .frame(width: CalmVisualStyle.rowWidth, height: CalmVisualStyle.rowHeight)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(model.userText("撤销移入回收站", "Undo Move to Trash") + " " + task.title)
-                .accessibilityIdentifier("capsule-trash-undo-" + task.id.uuidString)
+            if let countdown = model.pendingCardTrash[task.id] {
+                TaskTrashUndoButton(model: model, task: task, countdown: countdown)
+                    .frame(width: CalmVisualStyle.rowWidth, height: CalmVisualStyle.rowHeight)
+                    .accessibilityIdentifier("capsule-trash-undo-" + task.id.uuidString)
             } else if task.kind == .timer {
                 CalmTimerControl(model: model, task: task)
             } else if let label = task.terminalLabel {
@@ -329,7 +374,7 @@ struct CalmTaskControl: View {
                 .shadow(color: Color.black.opacity(scheme == .dark ? 0.08 : 0.035), radius: 2, y: 1)
             }
             .overlay {
-                if model.pendingCapsuleTrash[task.id] == nil, let event = model.compactAttention(for: task) {
+                if model.pendingCardTrash[task.id] == nil, let event = model.compactAttention(for: task) {
                     CapsuleAttentionEdge(event: event, reducedMotion: model.motionReduced, accent: model.accent)
                         .allowsHitTesting(false).accessibilityHidden(true)
                 }
@@ -337,7 +382,7 @@ struct CalmTaskControl: View {
             .overlay(alignment:.leading) {
                 if task.runtimeState?.phase == .running, task.taskSurface?.runtime != nil,
                    model.projectActivities[task.id] == nil, task.terminalLabel == nil,
-                   model.pendingCapsuleTrash[task.id] == nil {
+                   model.pendingCardTrash[task.id] == nil {
                     Capsule().fill(CalmVisualStyle.tint(model.accent,scheme:scheme))
                         .frame(width:3,height:13).padding(.leading,2)
                         .accessibilityLabel(model.userText("运行中", "Running")).allowsHitTesting(false)
@@ -349,8 +394,8 @@ struct CalmTaskControl: View {
             .onHover { hovering = $0 }
             .animation(CalmMotion.response(reduced: model.motionReduced), value: hovering)
             .contextMenu {
-                if model.pendingCapsuleTrash[task.id] == nil {
-                    CardCommands(model: model, id: task.id, fromCapsule: true)
+                if model.pendingCardTrash[task.id] == nil {
+                    CardCommands(model: model, id: task.id)
                 }
             }
     }
@@ -380,7 +425,7 @@ struct CalmStrip: View {
     private var tasks: some View {
         ForEach(model.ambientTasks) { task in
             CalmTaskControl(model: model, task: task).modifier(StripSourceBounds(task: task.id))
-                .transition(.opacity)
+                .transition(model.pendingCardTrash[task.id] == nil ? .opacity : .opacity.combined(with: .scale(scale: 0.86)))
         }
     }
 
@@ -564,8 +609,21 @@ extension AppModel {
                   let id = request.owner?.id ?? request.placeholderID, !request.previousTasks.contains(id) else { return nil }
             return id
         })
-        return Array(orderedTasks.filter { !$0.hidden && !pending.contains($0.id) && !readingRequests.awaitingContent.contains($0.id) }
-            .prefix(min(6, max(1, settings.compactTaskLimit))))
+        let limit = min(6, max(1, settings.compactTaskLimit))
+        var rows = Array(orderedTasks.filter { !$0.hidden && !pending.contains($0.id) && !readingRequests.awaitingContent.contains($0.id) }
+            .prefix(limit))
+        // Reserve a destination even for detached cards or cards opened from overflow.
+        // Keep window ownership intact so Undo can restore the original document.
+        for (id, countdown) in pendingCardTrash.sorted(by: { $0.value.requested < $1.value.requested }) {
+            guard countdown.presentation != .row, !rows.contains(where: { $0.id == id }),
+                  let task = listedTasks.first(where: { $0.id == id && !$0.hidden }) else { continue }
+            if rows.count >= limit, let slot = rows.lastIndex(where: { pendingCardTrash[$0.id] == nil }) {
+                rows[slot] = task
+            } else {
+                rows.append(task)
+            }
+        }
+        return rows
     }
     func reorderCapsule(_ id: UUID, dropPoint: CGPoint) -> Bool {
         let tasks = orderedTasks

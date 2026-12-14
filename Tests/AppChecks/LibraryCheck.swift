@@ -71,9 +71,9 @@ enum LibraryCheck {
         try await Task.sleep(for: .milliseconds(250))
         try await SideScreenCheck.snapshot(shell, path: folder.appendingPathComponent("shelf.png").path)
         let originalOrder = model.quickTasks.map(\.id)
-        func rowDrag(_ from: NSPoint, _ to: NSPoint) {
+        func rowDrag(_ from: NSPoint, _ to: NSPoint, flags: NSEvent.ModifierFlags = []) {
             for (type, location) in [(NSEvent.EventType.leftMouseDown, from), (.leftMouseDragged, to), (.leftMouseUp, to)] {
-                shell.sendEvent(NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                shell.sendEvent(NSEvent.mouseEvent(with: type, location: location, modifierFlags: flags,
                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: shell.windowNumber,
                     context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!)
             }
@@ -83,6 +83,29 @@ enum LibraryCheck {
         try await Task.sleep(for: .milliseconds(180))
         try check(model.quickTasks.map(\.id) == Array(originalOrder.reversed()) && shell.frame.origin == origin,
                   "Dragging a quick row reorders the list without moving the panel")
+        let limit = model.settings.compactTaskLimit
+        model.settings.compactTaskLimit = 1
+        try await Task.sleep(for: .milliseconds(150))
+        try await SideScreenCheck.snapshot(shell, path: folder.appendingPathComponent("shelf-reordered.png").path)
+        guard let overflow = model.quickTasks.first(where: { task in !model.ambientTasks.contains { $0.id == task.id } })?.id
+        else { throw AppError.message("The limited strip must leave a second row on the shelf") }
+        func handle(_ view: NSView) -> WindowDragArea.DragView? {
+            if let drag = view as? WindowDragArea.DragView, drag.identifier?.rawValue == overflow.uuidString,
+               drag.onOutsideDrop != nil, drag.dragPosition != nil { return drag }
+            return view.subviews.lazy.compactMap { handle($0) }.first
+        }
+        guard let drag = handle(strip) else { throw AppError.message("Missing drag area for the overflow row") }
+        let start = drag.convert(NSPoint(x: drag.bounds.midX, y: drag.bounds.midY), to: nil)
+        rowDrag(start, NSPoint(x: shell.frame.width + 90, y: start.y), flags: [.command, .shift])
+        try await Task.sleep(for: .milliseconds(200))
+        try await SideScreenCheck.snapshot(shell, path: folder.appendingPathComponent("shelf-undo.png").path)
+        try check(model.pendingCardTrash[overflow]?.owner == model.capsuleOwner(overflow),
+                  "Command-Shift drag reaches the visible shelf row beyond the capsule limit")
+        try pressControl("shelf-trash-undo-" + overflow.uuidString, in: strip)
+        model.settings.compactTaskLimit = limit
+        try await Task.sleep(for: .milliseconds(150))
+        try check(model.pendingCardTrash.isEmpty && model.quickTasks.map(\.id) == Array(originalOrder.reversed()),
+                  "Undo in the task list keeps the open cards in order")
         try pressControl("shelf-toggle-" + focus.uuidString, in: strip)
         try await Task.sleep(for: .milliseconds(120))
         try check(model.taskShelfVisible && model.timerEntries.first?.deadline == nil && model.cardLibraryWindow == nil,
@@ -192,39 +215,93 @@ enum LibraryCheck {
         let folded = try await model.agent.execute("card_library",["operation":"fold","bindings":targets,"authorization":"requested"])
         try check(targets.count == 2 && folded["confirmed"] as? Int == 2 && folded["verified"] as? Bool == true,
             "A batch confirms both rendered capsules with independent identities")
-        CardCommands(model: model, id: focus, fromCapsule: true).delete.perform()
+        CardCommands(model: model, id: focus).delete.perform()
         try await Task.sleep(for: .milliseconds(200))
         try await SideScreenCheck.snapshot(shell, path: folder.appendingPathComponent("capsule-undo.png").path)
         try pressControl("capsule-trash-undo-" + focus.uuidString, in: strip)
         try await Task.sleep(for: .milliseconds(100))
-        try check(model.pendingCapsuleTrash[focus] == nil && model.timerEntries.first?.deadline == timerDeadline
+        try check(model.pendingCardTrash[focus] == nil && model.timerEntries.first?.deadline == timerDeadline
             && model.compactSourceFrames == frames, "Undo keeps the running timer and its original position")
         let previousDeletion = model.libraryDeletion
-        CardCommands(model: model, id: loom, fromCapsule: true).delete.perform()
+        CardCommands(model: model, id: loom).delete.perform()
         model.pointerInside = false
         model.refreshStackAttention()
         for number in [3, 2, 1] {
             try await Task.sleep(for: .milliseconds(number == 3 ? 200 : 1000))
-            try check(model.pendingCapsuleTrash[loom] != nil && model.work.view(loom) != nil
+            try check(model.pendingCardTrash[loom] != nil && model.work.view(loom) != nil
                 && model.compactSize == originalSize && model.compactSourceFrames == frames,
                 "All rows stay in place during the inline trash countdown (\(number))")
             try await SideScreenCheck.snapshot(shell, path: folder.appendingPathComponent("capsule-trash-\(number).png").path)
         }
         try await Task.sleep(for: .milliseconds(1050))
-        try check(model.pendingCapsuleTrash.isEmpty && model.work.snapshot.trash?[loom] != nil
+        try check(model.pendingCardTrash.isEmpty && model.work.snapshot.trash?[loom] != nil
             && !model.ambientTasks.contains { $0.id == loom }, "The expired project leaves the strip and enters Trash")
         try check(model.libraryDeletion == previousDeletion && model.libraryUndoPanel == nil
             && model.timerEntries.first?.deadline == timerDeadline, "No second undo prompt or interruption to the timer")
         try check(model.ambientTasks.contains { $0.id == model.requestCardID } && model.fullCompactSize == originalSize,
                   "The overflow row fills the slot only after expiry")
         model.settings.compactTaskLimit = 6
-        CardCommands(model: model, id: calendar.id, fromCapsule: true).delete.perform()
+        CardCommands(model: model, id: calendar.id).delete.perform()
         try await Task.sleep(for: .milliseconds(3300))
         try check(model.work.snapshot.trash?[calendar.id] != nil && model.fullCompactSize.height < originalSize.height,
                   "With no overflow the strip shrinks after the calendar countdown")
         shell.setContentSize(model.fullCompactSize)
         try await Task.sleep(for: .milliseconds(150))
         try await SideScreenCheck.snapshot(shell, path: folder.appendingPathComponent("capsule-after.png").path)
+
+        window.setContentSize(window.contentMinSize)
+        window.orderBack(nil)
+        try await Task.sleep(for: .milliseconds(200))
+        try check(DebugHarness.accessibleElement("library-empty-trash", in: host) == nil,
+                  "Empty Trash stays out of ordinary library sections")
+        try press("library-trash")
+        try await render("trash-list")
+        let originals = Set(model.trashedTasks.map(\.id))
+        try check(originals == [loom, calendar.id] && DebugHarness.accessibleElement("library-search", in: host) == nil,
+                  "A short Trash list has two different saved cards and no redundant search field")
+        try press("library-empty-trash")
+        try await render("trash-confirm")
+        try press("library-cancel-empty-trash")
+        try await Task.sleep(for: .milliseconds(200))
+        try check(Set(model.trashedTasks.map(\.id)) == originals, "Cancelling Empty Trash keeps all entries")
+        model.settings.appearance = .light
+        try press("library-grid")
+        try await render("trash-grid")
+        try press("library-empty-trash")
+        try await render("trash-confirm-light")
+        let late = await model.trashLibraryCards([tea], offerUndo: false)
+        try await Task.sleep(for: .milliseconds(160))
+        try press("library-confirm-empty-trash")
+        try await render("trash-late")
+        try check(late == [tea] && model.trashedTasks.map(\.id) == [tea] && model.work.artifact(notes) == nil
+            && model.libraryMetadata[loom] == nil && model.timerEntries.first?.deadline == timerDeadline,
+            "Empty Trash permanently removes exactly the confirmed entries, preserving new arrivals and a running card")
+        let archived = Set((1...8).map { index in
+            let id = UUID()
+            model.appendMessage("Archived note \(index)", isUser: true, taskID: id)
+            return id
+        })
+        await model.deleteHistoryTasks(archived)
+        try await render("trash-with-search")
+        guard let field = DebugHarness.accessibleElement("library-search", in: host),
+              field.responds(to: NSSelectorFromString("accessibilityFrame")),
+              let searchFrame = (field.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue else {
+            throw AppError.message("Missing search in a longer Trash list")
+        }
+        try check(model.trashedTasks.count == 9, "Trash includes the newer card and all eight archived conversations")
+        try check(searchFrame.width >= 70 && window.frame.contains(searchFrame)
+            && host.bounds.width >= CardLibraryView.minimumSize.width,
+            "The minimum width keeps search usable beside Empty Trash (field \(searchFrame), window \(window.frame))")
+        try press("library-empty-trash")
+        try await Task.sleep(for: .milliseconds(200))
+        try press("library-confirm-empty-trash")
+        try await render("trash-empty")
+        let saved = AppModel(defaults: defaults)
+        defer { saved.taskClock?.invalidate(); saved.taskRuntime.stopAll(); saved.browser.dispose() }
+        try check(model.trashedTasks.isEmpty && saved.trashedTasks.isEmpty
+            && saved.work.view(focus) != nil && saved.work.snapshot.recycledResults?.isEmpty != false
+            && DebugHarness.accessibleElement("library-empty-trash", in: host) == nil,
+            "An empty Trash has no destructive shortcut and stays empty after reload")
         return checks
     }
 }

@@ -99,7 +99,7 @@ struct CardProgram: Codable, Hashable {
             "find":["type":"string"], "replace":["type":"string"]
         ] as [String:Any]]
         props["edits"] = ["type":"array","items":edit,"minItems":1] as [String:Any]
-        return ["type":"object","properties":props,"description":"Edit the resolved app in place. Replace whole sections or use edits for unique literal fragments in order. Omitted sections, checks and state are preserved."]
+        return ["type":"object","properties":props,"description":"Use the supplied current app directly when sufficient. Prefer the smallest change that satisfies the request. Use edits for unique literal fragments in order or replace affected sections. Preserve working behavior and state. Omit unchanged checks. Update checks when their selectors or expected behavior change. A full app is available for a redesign."]
     }
 
     func markup() throws -> CardMarkup {

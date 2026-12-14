@@ -119,7 +119,7 @@ enum GoalCompletionCheck {
     }
 
     /// The model decisions are fixtures. The composer, worker, file store and receipts are real.
-    static func offlineFileDelivery() async throws -> String {
+    static func offlineFileDelivery(correctOn: Int = 1) async throws -> String {
         let trial = FreshExperiment(), model = trial.model
         let launcher = GoalProtocolCheck.launcher(model)
         let previous = ModelClient.checkOutgoingBody
@@ -141,14 +141,23 @@ enum GoalCompletionCheck {
         }
         model.agent.completionOverride = { _ in
             decisions += 1
-            guard decisions == 1 else { throw PipelineFailure.execution }
-            let code = """
+            guard decisions <= correctOn else { throw PipelineFailure.execution }
+            let code = decisions < correctOn ? "throw new Error('bad total \(decisions)')" : """
             const totals = {};
             for (const [batch, delta] of [['K2',32],['J9',17],['K2',-8],['J9',9],['J9',-5]]) {
               totals[batch] = (totals[batch] || 0) + delta;
             }
             return {content:JSON.stringify(totals)};
             """
+            if decisions > 2 {
+                guard let agent = RequestRun.current?.agent else { throw PipelineFailure.execution }
+                let redirect = RequestStep(tool:"repair_step",arguments:#"{"changes":{"filename":"different.json"}}"#).call
+                guard (try? agent.prepareBatch([redirect],tools:AgentToolRegistry.definitions + [FailedStep.schema])) == nil else {
+                    throw AppError.message("A code-only revision changed the file destination")
+                }
+                let changes = ["changes":["$.code":code]]
+                return ["tool_calls":[RequestStep(tool:"repair_step",arguments:JSONText.encode(changes)).call]]
+            }
             let args:[String:Any] = ["filename":"reeds.json","code":code,"goal":0,"complete":true]
             return ["tool_calls":[RequestStep(tool:"write_document",arguments:JSONText.encode(args)).call]]
         }
@@ -156,11 +165,13 @@ enum GoalCompletionCheck {
         for run in model.commandRuns { await run.job?.value }
         let saved = WorkRepository(defaults:model.preferences).snapshot
         let files = saved.artifacts.values.compactMap(\.file)
-        guard transmissions == 0, decisions == 1, files.count == 1, let file = files.first,
+        guard transmissions == 0, decisions == correctOn, files.count == 1, let file = files.first,
+              model.messages.filter({ !$0.isUser }).count == 1,
               file.name == "reeds.json", let receipt = model.messages.last?.receipt,
               saved.goals[receipt.goal]?.status == .completed,
               try JSONDecoder().decode([String:Int].self, from:Data(contentsOf:file.existingURL())) == ["K2":24,"J9":21]
-        else { throw AppError.message("Offline file replay failed to confirm the contents and durable receipt") }
+        else { throw AppError.message("Offline file replay after \(decisions) decisions and \(files.count) files failed to confirm the contents and durable receipt") }
+        if correctOn > 1 { return "Isolated calculation failures recover in \(decisions) drafts, publish one file and read the exact totals back from disk" }
         return "Scripted decisions, no API: command entry saved reeds.json, read back K2=24 and J9=21 and confirmed completion"
     }
 
@@ -435,7 +446,123 @@ enum GoalCompletionCheck {
         checks.append("Rejected project assignments include a request, project and reason code without the proposal or private values")
     }
 
+    private static func animatedEdit(_ checks: inout [String], succeedsOn: Int?) async throws {
+        let trial = FreshExperiment(), model = trial.model
+        let launcher = GoalProtocolCheck.launcher(model)
+        defer {
+            launcher.commandPanel?.orderOut(nil)
+            launcher.panel.orderOut(nil)
+            for id in model.detachedIDs { model.removePresentation(id) }
+            trial.finish()
+        }
+        model.settings.main = Endpoint(baseURL:"https://example.invalid/v1",model:"fixture")
+        model.settings.useFast = false
+        let id = UUID()
+        let repair = succeedsOn != 1
+        let title = repair ? "Timeline" : "Reef"
+        let label = repair ? "00:00" : "🐟"
+        let app = CardProgram(html:"<p>\(label)</p>",script:"",checks:[.init(selector:"p",visibleText:label)])
+        try model.commitTaskSurface(TaskSurface(title:title,markup:try app.markup(),fields:[],actions:[],state:["position":"8"]),
+                                    id:id,ticket:nil)
+        guard let key = model.work.view(id)?.selected, let before = model.work.artifact(key)?.revision else {
+            throw PipelineFailure.presentation
+        }
+        // Edits preserve the project's window and leave the conversation open.
+        try await model.revealProject(id)
+        model.openTaskConversation(id)
+        model.commandUnderstandingCheck = { _ in
+            #"{"action":"task","location":"attached","target":"t0","deliveries":[{"result":"Update the animation","evidence":"project","target":"t0"}]}"#
+        }
+        let cursor = """
+        const cursor = document.querySelector('b');
+        function tick(t) {
+          cursor.style.left = (t / 10 % 180) + 'px';
+          requestAnimationFrame(tick);
+        }
+        tick(0);
+        """
+        var calls = 0
+        model.agent.completionOverride = { _ in
+            calls += 1
+            guard calls <= 5 else { throw PipelineFailure.execution }
+            if repair {
+                // Each static position is a different program, but none proves movement.
+                let script = calls == succeedsOn ? cursor : "document.querySelector('b').style.left='\(calls * 10)px'"
+                if calls > 1 && calls != 4 {
+                    let patch = ["changes":["$.appEdit.script":script]]
+                    return ["tool_calls":[RequestStep(tool:"repair_step",arguments:JSONText.encode(patch)).call]]
+                }
+                let timeline:[String:Any] = [
+                    "html":"<p>00:00 – 00:12</p><div style='height:30px;position:relative'><b style='position:absolute;width:4px;height:30px;background:black'></b></div>",
+                    "script":script, "checks":[["selector":"div","waitForChange":0.35] as [String:Any]]
+                ]
+                let args:[String:Any] = ["appEdit":timeline,"complete":true]
+                return ["tool_calls":[RequestStep(tool:"present_ui",arguments:JSONText.encode(args)).call]]
+            }
+            let edit:[String:Any] = [
+                "html":"<p>🐟 🌿</p><canvas width='230' height='60'></canvas>",
+                "script":"""
+                const ctx=document.querySelector('canvas').getContext('2d');
+                function draw(t){
+                  ctx.clearRect(0,0,230,60);
+                  ctx.font='30px sans-serif';
+                  ctx.fillText('🦀',(t/10)%180,40);
+                  requestAnimationFrame(draw);
+                }
+                draw(0);
+                """,
+                "checks":[["selector":"canvas","waitForChange":0.6] as [String:Any]]
+            ]
+            let args:[String:Any] = ["appEdit":edit,"complete":true]
+            return ["tool_calls":[RequestStep(tool:"present_ui",arguments:JSONText.encode(args)).call]]
+        }
+        let request = repair ? "让时间轴上的游标自动向右移动" : "加点螃蟹、海草之类的"
+        try await GoalProtocolCheck.enter(request,model:model,launcher:launcher)
+        let run = model.commandRuns.first
+        await run?.job?.value
+        let disk = WorkRepository(defaults:model.preferences)
+        let events = model.preferences.array(forKey:"diagnostics.v1") as? [[String:Any]] ?? []
+        let failures = events.filter { $0["event"] as? String == "card_check_failed" }
+        let retries = events.filter { $0["event"] as? String == "decision_retry" }
+        let revisions = events.filter { $0["event"] as? String == "draft_revision" }.compactMap { $0["budget"] as? Int }
+        guard calls == (succeedsOn ?? 5), retries.count == (repair ? 1 : 0),
+              revisions == (repair ? [3, 2, 1] : []),
+              failures.count == (succeedsOn == nil ? calls : calls - 1),
+              failures.allSatisfy({ $0["reasonCode"] as? String == "no_visual_change" }),
+              model.messages.filter(\.isUser).map(\.text) == [request], model.messages.filter({ !$0.isUser }).count == 1,
+              disk.view(id)?.selected == key, disk.artifact(key)?.values["position"] == "8"
+        else {
+            throw AppError.message("\(title) after \(calls) proposals and \(retries.count) retries: \(run?.agent.recovery.lastDefinitionIssue ?? "-") / \(model.messages.last?.text ?? "-")")
+        }
+        if succeedsOn == nil {
+            guard model.messages.last?.receipt == nil, model.messages.last?.text.contains(CardCheckFailure.noVisualChange.message) == true,
+                  disk.artifact(key)?.revision == before, disk.design(key)?.markup?.program?.html == app.html else {
+                throw AppError.message("Exhausted revisions changed the original project or lost the final failure")
+            }
+            checks.append("Five rejected programs stop with one final message and leave the saved project intact")
+            return
+        }
+        guard model.messages.last?.receipt.flatMap({ disk.snapshot.goals[$0.goal]?.status }) == .completed,
+              disk.artifact(key)?.revision == before + 1 else { throw PipelineFailure.presentation }
+        model.hideCommandPanel(restoreFocus:false)
+        let web = try await GoalProtocolCheck.deliveredWeb(id,model:model,launcher:launcher,containing:[label,repair ? "00:12" : "🌿"])
+        if repair {
+            guard disk.design(key)?.markup?.program?.script == cursor,
+                  try await web.evaluateJavaScript("document.querySelector('b').getBoundingClientRect().height") as? Double == 30
+            else { throw PipelineFailure.presentation }
+            checks.append("Four frozen timelines fail in isolation and the fifth version publishes once from a single command")
+            return
+        }
+        guard try await web.evaluateJavaScript("""
+            document.querySelector('canvas').getContext('2d').getImageData(0,0,230,60).data.some(n=>n>0)
+            """) as? Bool == true else { throw PipelineFailure.presentation }
+        checks.append("One composer edit delivers an animated canvas on the original card without a second proposal")
+    }
+
     static func editingWhileInUse(_ checks: inout [String]) async throws {
+        try await animatedEdit(&checks,succeedsOn:1)
+        try await animatedEdit(&checks,succeedsOn:5)
+        try await animatedEdit(&checks,succeedsOn:nil)
         let trial = FreshExperiment(), model = trial.model
         let launcher = GoalProtocolCheck.launcher(model)
         defer {
@@ -483,9 +610,21 @@ enum GoalCompletionCheck {
                 "script":script, "testState":["x":"0"],
                 "checks":[["selector":"#back","expect":["x":String(-stride)]],["selector":"#forward","expect":["x":"0"]]]
             ]
-            model.agent.completionOverride = { _ in
+            let priorProgram = model.work.design(key)?.markup?.program
+            model.agent.completionOverride = { context in
                 calls += 1
                 if model.cardEditStatus(id) == .editing { sawEditing = true }
+                if index == 3 {
+                    let inputs = context.compactMap { $0["content"] as? String }
+                    guard calls == 1, let priorProgram,
+                          inputs.filter({ $0.contains(JSONText.encode(priorProgram.script)) && $0.contains("#back") && $0.contains("#forward") }).count == 1 else {
+                        throw AppError.message("The first edit decision needs one current definition with its original controls and checks")
+                    }
+                    let change = ["part":"script","find":"Number(b.value)*3","replace":"Number(b.value)*4"]
+                    let patch:[String:Any] = ["edits":[change],"checks":edit["checks"]!]
+                    let args:[String:Any] = ["appEdit":patch,"complete":true]
+                    return ["tool_calls":[RequestStep(tool:"present_ui",arguments:JSONText.encode(args)).call]]
+                }
                 let name:String, args:[String:Any]
                 switch calls {
                 case 1:
@@ -511,7 +650,7 @@ enum GoalCompletionCheck {
             let installed = disk.design(key)?.markup?.program?.script == script
             check(sawEditing && model.cardEditStatus(id) == .updated,
                   "Composer edit \(stride) shows progress on its own card and an update receipt after delivery")
-            check(resolutions == (index == 1 ? 2 : 1) && calls == 2 && saved && installed &&
+            check(resolutions == (index == 1 ? 2 : 1) && calls == (index == 3 ? 1 : 2) && saved && installed &&
                   disk.view(id)?.selected == key && disk.artifact(key)?.values["x"] == String(expected),
                   "Composer edit \(stride) preserves the original project and current position (resolutions \(resolutions), calls \(calls), saved \(saved), installed \(installed))")
             if installed, let view = model.work.view(id) {
@@ -739,6 +878,15 @@ enum GoalCompletionCheck {
             ], invalidFirst:#"{"action":"task"}"#)
         check(answers == 1 && completed() && model.messages.last?.text == "6",
               "A calculation delivers its checked value as the only requested answer. Reply \(model.messages.last?.text ?? "")")
+
+        let distance = try await submit("How many metres are left after walking 345 m of a 2 km route? Give the number.",
+            [["result":"Remaining metres","evidence":"answer"]], [
+                ("run_code",["code":"return {state:{m:String(km*1000-345)}}","replyKey":"m"]),
+                ("run_code",["code":"return {state:{m:String(2000-walked)}}","replyKey":"m"]),
+                ("run_code",["code":"return {state:{m:String(2*1000-345)}}","replyKey":"m"])
+            ])
+        check(distance == 3 && completed() && model.messages.last?.text == "1655",
+              "A standalone calculation can repair its code and return one checked answer without a card")
 
         var directCalls = 0
         model.commandUnderstandingCheck = { _ in #"{"action":"answer","message":"East"}"# }

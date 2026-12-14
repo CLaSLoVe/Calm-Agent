@@ -18,7 +18,7 @@ final class AppModel: ObservableObject {
     var compactSourceFrames: [UUID?: CGRect] = [:]
     weak var activityStrip: UserActivityStrip?
     @Published var showsRequestProgress = false { didSet { refreshStackAttention() } }
-    @Published var pendingCapsuleTrash: [UUID: CapsuleTrashCountdown] = [:] { didSet { refreshStackAttention() } }
+    @Published var pendingCardTrash: [UUID: CardTrashCountdown] = [:] { didSet { refreshStackAttention() } }
     var libraryUndoPanel: NSPanel?
     var cardLibraryWindow: NSWindow?
     @Published var libraryDeletion: [UUID] = []
@@ -515,7 +515,9 @@ final class AppModel: ObservableObject {
             if oldValue != pinned { onResize?(windowSize) }
         }
     }
-    var compactRailTucked: Bool { pinned && !collapsed }
+    var compactRailTucked: Bool {
+        pinned && !collapsed && !pendingCardTrash.values.contains { $0.presentation == .floating }
+    }
     @Published var activeWindowPlayer: WindowPlayer?
     @Published var addressFocusRequest = 0
     @Published var editingWebAddress = false
@@ -563,7 +565,7 @@ final class AppModel: ObservableObject {
     var stackNeedsAttention: Bool {
         taskActivityReceipts.values.contains { Date().timeIntervalSince($0.created) < 8 } || feedbackWakesStack
             || pointerInside || shellExpanded || commandPanelVisible || showsRequestProgress || menuTracking || activeInteractions > 0
-            || stackHasKeyboardFocus || !capsuleAttention.isEmpty || !pendingCapsuleTrash.isEmpty
+            || stackHasKeyboardFocus || !capsuleAttention.isEmpty || !pendingCardTrash.isEmpty
     }
     func refreshStackAttention() {
         stackAttentionTask?.cancel()

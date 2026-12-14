@@ -93,6 +93,11 @@ enum CalmMotion {
     static func response(reduced: Bool, pressed: Bool = false) -> Animation? {
         reduced ? nil : .easeOut(duration: pressed ? 0.09 : 0.18)
     }
+    // Keep the document's layout and aspect ratio intact as its outline becomes a row.
+    static func cardScale(from content: NSSize, into bounds: NSSize) -> CGFloat {
+        guard content.width > 0, content.height > 0 else { return 1 }
+        return min(1, bounds.width / content.width, bounds.height / content.height)
+    }
     static func blend(_ a: NSRect, _ b: NSRect, _ t: Double) -> NSRect {
         NSRect(
             x: a.minX + (b.minX - a.minX) * t, y: a.minY + (b.minY - a.minY) * t,

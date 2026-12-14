@@ -19,14 +19,21 @@ struct CalmTaskShelf: View {
                 ScrollView {
                     LazyVStack(spacing: 4) {
                         ForEach(rows) { task in
-                            row(task)
-                                .opacity(dragged == task.id ? 0.45 : 1)
-                                .overlay(alignment: insertion?.after == true ? .bottom : .top) {
-                                    if insertion?.id == task.id {
-                                        Capsule().fill(model.accent).frame(height: 2).padding(.horizontal, 6)
-                                            .allowsHitTesting(false)
+                            if let countdown = model.pendingCardTrash[task.id] {
+                                TaskTrashUndoButton(model: model, task: task, countdown: countdown)
+                                    .frame(height: 42)
+                                    .background(.primary.opacity(0.026), in: RoundedRectangle(cornerRadius: 10))
+                                    .accessibilityIdentifier("shelf-trash-undo-" + task.id.uuidString)
+                            } else {
+                                row(task)
+                                    .opacity(dragged == task.id ? 0.45 : 1)
+                                    .overlay(alignment: insertion?.after == true ? .bottom : .top) {
+                                        if insertion?.id == task.id {
+                                            Capsule().fill(model.accent).frame(height: 2).padding(.horizontal, 6)
+                                                .allowsHitTesting(false)
+                                        }
                                     }
-                                }
+                            }
                         }
                     }
                 }

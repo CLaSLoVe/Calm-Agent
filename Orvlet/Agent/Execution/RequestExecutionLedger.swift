@@ -111,8 +111,32 @@ final class ToolExecutionContext {
     var closesGoal = false
 }
 
+// Only the validator knows which part of a proposal was evaluated in isolation.
+// A field-scoped correction must leave its inputs and delivery parameters intact.
+enum DraftScope {
+    case definition
+    case field(String)
+}
+
 enum ToolExecutionScope {
     @TaskLocal static var current: ToolExecutionContext?
+
+    @MainActor static func checkingDraft<T>(_ draft: DraftScope?, _ validate: @MainActor () async throws -> T) async throws -> T {
+        do { return try await validate() }
+        catch {
+            try Task.checkCancellation()
+            guard let draft, let scope = current, !scope.effectStarted, scope.outcomes.isEmpty,
+                  scope.verification == nil, scope.readBackViews.isEmpty else { throw error }
+            var issue: ToolArgumentError
+            if let failure = error as? ToolArgumentError { issue = failure }
+            else if let script = error as? TaskCodeError {
+                let path = if case .field(let key) = draft { "$." + key } else { "$.actions" }
+                issue = ToolArgumentError(path:path,issue:script.localizedDescription)
+            } else { throw error }
+            issue.rejectedDraft = draft
+            throw issue
+        }
+    }
 }
 
 @MainActor

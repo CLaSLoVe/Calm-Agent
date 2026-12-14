@@ -4,14 +4,14 @@
 
 <p align="center">A new paradigm for human–agent interaction.</p>
 
-<p align="center">macOS · <a href="https://github.com/CLaSLoVe/Calm-Agent/releases/download/v1.14.4/Ferrila-WebKit-1.14.4-55.zip">Download for Mac</a> · <a href="https://claslove.github.io/Calm-Agent/?lang=en">Explore Ferrila</a> · <a href="#get-started">Get started</a> · <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center">macOS · <a href="https://github.com/CLaSLoVe/Calm-Agent/releases/download/v1.14.5/Ferrila-WebKit-1.14.5-59.zip">Download for Mac</a> · <a href="https://claslove.github.io/Calm-Agent/?lang=en">Explore Ferrila</a> · <a href="#get-started">Get started</a> · <a href="README.zh-CN.md">简体中文</a></p>
 
 ## Turn one sentence into an interactive desktop card
 
 Tasks keep running in the background. Cards sit quietly at the edge of your screen, ready for a quick glance or adjustment.
 
 - **Enter a request**　Press <kbd>⌥</kbd> + <kbd>Space</kbd> to type or hold to speak. Use <kbd>→</kbd> to autocomplete, <kbd>↓</kbd> to select, and <kbd>Return</kbd> to run.
-- **Use a card**　Click a capsule to expand it. Drag it out to float the card, or hold <kbd>⌘</kbd> while dragging it out to close it.
+- **Use a card**　Click a capsule to expand it or drag it out to float it. Hold <kbd>⌘</kbd> to close or <kbd>⌘</kbd> + <kbd>Shift</kbd> to move to Trash while dragging it out or clicking the card’s top-left button. You have 3 seconds to undo a move to Trash.
 
 ---
 

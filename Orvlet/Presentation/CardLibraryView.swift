@@ -61,10 +61,12 @@ private extension View {
 }
 
 struct CardLibraryView: View {
+    static let minimumSize = NSSize(width: 628, height: 394)
     @ObservedObject var model: AppModel
 
     var body: some View {
         CardLibraryContent(model: model, items: model.libraryItems)
+            .frame(minWidth: Self.minimumSize.width, minHeight: Self.minimumSize.height)
             .preferredColorScheme(model.settings.appearance.scheme)
     }
 }
@@ -88,6 +90,7 @@ private struct CardLibraryContent: View {
     @StateObject private var preview = CardLibraryDragPreview()
     @State private var undoStack = [[UUID: Date]]()
     @State private var purge = [UUID: Date]()
+    @State private var emptyTrashRequest: [UUID: Date]?
     @State private var pendingDeletion = Set<UUID>()
     @State private var toastID: UUID?
     @State private var countdown = 3
@@ -125,7 +128,11 @@ private struct CardLibraryContent: View {
             sidebar
             Divider().opacity(0.55)
             VStack(spacing: 0) {
-                toolbar
+                if let entries = emptyTrashRequest {
+                    emptyTrashConfirmation(entries)
+                } else {
+                    toolbar
+                }
                 if let error = model.lastActionError {
                     Text(verbatim: error).font(.callout).foregroundStyle(.red)
                         .padding(.horizontal, 16).padding(.bottom, 6)
@@ -134,13 +141,17 @@ private struct CardLibraryContent: View {
                     emptyState
                 } else {
                     collection(cards, order: order, selected: selected)
+                        .disabled(emptyTrashRequest != nil)
+                        .allowsHitTesting(emptyTrashRequest == nil)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(CalmVisualStyle.windowFill(scheme))
             .overlay(alignment: .bottom) {
-                if toastID != nil, let last = undoStack.last { toast(count: last.count) }
-                else if selected.count > 1 { batch(selected) }
+                if emptyTrashRequest == nil {
+                    if toastID != nil, let last = undoStack.last { toast(count: last.count) }
+                    else if selected.count > 1 { batch(selected) }
+                }
             }
         }
         .coordinateSpace(name: "library")
@@ -154,6 +165,7 @@ private struct CardLibraryContent: View {
         }
         .onChange(of: order) { _, ids in selection.ids.formIntersection(ids) }
         .onReceive(windowCommands) { key in
+            guard emptyTrashRequest == nil else { return }
             if key == "a" { selection = CardLibrarySelection(ids: Set(order), anchor: order.first) }
             if key == "z" { undo() }
         }
@@ -208,6 +220,7 @@ private struct CardLibraryContent: View {
         let active = tab == section
         let target = tab == .trash && overTrash
         return Button {
+            emptyTrashRequest = nil
             section = tab
             selection = CardLibrarySelection()
             search = ""
@@ -235,7 +248,17 @@ private struct CardLibraryContent: View {
             Text(section.title(model)).font(.system(size: 17, weight: .semibold, design: .rounded))
                 .lineLimit(1).fixedSize()
             Spacer(minLength: 4)
-            if items.count > 8 || !search.isEmpty {
+            if section == .trash && items.contains(where: \.trashed) {
+                Button(model.userText("清空回收站…", "Empty Trash…")) {
+                    // Empty the whole Trash, independent of the current selection or search.
+                    let entries = stamps(for: Set(items.filter(\.trashed).map(\.id)))
+                    guard !entries.isEmpty else { return }
+                    searching = false
+                    emptyTrashRequest = entries
+                }
+                .controlSize(.small).fixedSize().accessibilityIdentifier("library-empty-trash")
+            }
+            if items.filter(section.includes).count > 8 || !search.isEmpty {
                 HStack(spacing: 5) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     TextField(model.userText("搜索", "Search"), text: $search)
@@ -245,7 +268,7 @@ private struct CardLibraryContent: View {
                             .buttonStyle(.plain).foregroundStyle(.secondary).help(model.userText("清除", "Clear"))
                     }
                 }
-                .font(.system(size: 12)).padding(.horizontal, 9).frame(maxWidth: 180).frame(height: 28)
+                .font(.system(size: 12)).padding(.horizontal, 9).frame(minWidth: 104, maxWidth: 180).frame(height: 28)
                 .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
             }
             Menu {
@@ -266,6 +289,31 @@ private struct CardLibraryContent: View {
             .padding(2).background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
         }
         .padding(.horizontal, 22).frame(height: 61)
+    }
+
+    private func emptyTrashConfirmation(_ entries: [UUID: Date]) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(model.userText("清空回收站中的全部 \(entries.count) 项？", "Empty Trash (\(entries.count))?"))
+                    .font(.system(size: 13, weight: .semibold))
+                Text(model.userText("卡片、对话和专属附件将永久删除，无法恢复。",
+                                    "Cards, chats and their attachments will be permanently deleted."))
+                    .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            Button(model.userText("取消", "Cancel")) { emptyTrashRequest = nil }
+                .keyboardShortcut(.cancelAction).accessibilityIdentifier("library-cancel-empty-trash")
+            Button(model.userText("清空回收站", "Empty Trash"), role: .destructive) {
+                emptyTrashRequest = nil
+                model.permanentlyDelete(entries)
+                guard model.lastActionError == nil else { return }
+                search = ""
+                selection = CardLibrarySelection()
+                if let last = undoStack.last, last.keys.allSatisfy({ entries[$0] == last[$0] }) { toastID = nil }
+            }
+            .accessibilityIdentifier("library-confirm-empty-trash")
+        }
+        .controlSize(.small).padding(.horizontal, 22).padding(.vertical, 10).frame(minHeight: 61)
     }
 
     private func modeButton(_ useGrid: Bool, icon: String, name: String) -> some View {

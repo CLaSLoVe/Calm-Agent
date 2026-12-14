@@ -534,14 +534,23 @@ enum GoalProtocolCheck {
         var checks = [String](), failures = [String]()
         let report = URL(fileURLWithPath:"/tmp/orvlet-project-live.json")
         var trace = [[String:Any]]()
+        var measurements = [[String:Any]]()
         func record(finished: Bool = false) {
             try? JSONSerialization.data(withJSONObject:["ok":finished && failures.isEmpty,"trace":trace,"checks":checks,"failures":failures,
-                "model":AcceptanceModel.name,"service_tier":AcceptanceModel.tier]).write(to:report,options:.atomic)
+                "events":measurements,"model":AcceptanceModel.name,"service_tier":AcceptanceModel.tier]).write(to:report,options:.atomic)
         }
         func send(_ request:String, to id: UUID? = nil) async throws {
             let previous = Diagnostics.benchmarkEvents
             Diagnostics.benchmarkEvents = []
-            defer { Diagnostics.benchmarkEvents = previous }
+            defer {
+                Diagnostics.benchmarkEvents = previous
+                let events = model.preferences.array(forKey:"diagnostics.v1") as? [[String:Any]] ?? []
+                measurements = events.filter {
+                    ["tool","tool_error","effect_receipt","request_finished","draft_revision"].contains($0["event"] as? String ?? "")
+                }.map { event in
+                    event.filter { ["event","name","requestID","status","seconds","verified","fieldPath","stage"].contains($0.key) }
+                }
+            }
             if let id {
                 let actions = CardCommands(model:model, id:id).actions
                 guard actions.count == 1, let chat = actions.first else { throw PipelineFailure.presentation }

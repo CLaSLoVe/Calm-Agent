@@ -29,6 +29,8 @@ struct FloatingTaskCard: View {
     @ObservedObject var model: AppModel
     let id: UUID
     @State var pinned: Bool
+    var minimumSize = NSSize.zero
+    @State private var pointerOverCard = false
     @State private var sourceError: String?
     @State private var handoff: HandoffSource?
     @Environment(\.colorScheme) private var systemScheme
@@ -42,8 +44,10 @@ struct FloatingTaskCard: View {
 
     var body: some View {
         let outline = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let folding = model.pendingCardTrash[id]?.presentation == .floating && model.pendingCardTrash[id]?.deadline == nil
         GeometryReader { space in
             if let task = model.sideTasks.first(where: { $0.id == id }) {
+                let size = model.floatingWindows.foldingSize(for: id) ?? space.size
                 VStack(spacing: 0) {
                     titlebar(task)
                     if let handoff {
@@ -69,10 +73,12 @@ struct FloatingTaskCard: View {
                         }
                     }
                 }
-                .frame(width: space.size.width, height: space.size.height, alignment: .top)
+                .frame(width: size.width, height: size.height, alignment: .top)
                 .background {
                     if handoff == nil { ProjectSurface(model:model, id:id) }
                 }
+                .scaleEffect(CalmMotion.cardScale(from: size, into: space.size))
+                .frame(width: space.size.width, height: space.size.height)
             }
         }
         .background { WindowDragArea() }
@@ -87,9 +93,11 @@ struct FloatingTaskCard: View {
         }
         .overlay { outline.strokeBorder(scheme == .dark ? .white.opacity(0.13) : .white.opacity(0.9), lineWidth: 1).allowsHitTesting(false) }
         .clipShape(outline)
+        .frame(minWidth: folding ? 1 : minimumSize.width, minHeight: folding ? 1 : minimumSize.height)
         .environment(\.calmReducedMotion, model.motionReduced)
         .environment(\.colorScheme, scheme)
         .preferredColorScheme(model.settings.appearance.scheme)
+        .onHover { pointerOverCard = $0 }
         .onDisappear { handoff?.close() }
     }
 
@@ -103,7 +111,7 @@ struct FloatingTaskCard: View {
     private func titlebar(_ task: SideTask) -> some View {
         let edit = model.cardEditStatus(id)
         return HStack(spacing: 4) {
-            icon("chevron.down", label("折叠", "Collapse"), "return") { model.foldLibraryCard(id) }
+            CardCornerButton(model: model, task: task, floating: true, pointerOverCard: pointerOverCard)
             if task.kind != .timer && (!model.usesMusicCard(task) || task.opensSourceByDefault) {
                 Text(task.title)
                     .font(.system(size: 11, weight: .medium, design: .rounded))

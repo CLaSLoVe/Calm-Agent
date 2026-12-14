@@ -91,6 +91,44 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
     }
 
     func panel(for id: UUID) -> NSPanel? { panels[id] }
+    func foldingSize(for id: UUID) -> NSSize? { panels[id]?.foldOrigin?.frame.size }
+
+    func foldForTrash(_ id: UUID, completion: @escaping () -> Void) {
+        guard let panel = panels[id] else { completion(); return }
+        let origin = panel.frame
+        panel.pendingFit?.cancel()
+        panel.pendingSave?.cancel()
+        panel.initialLayout?.cancel()
+        panel.initialLayout = nil
+        panel.foldOrigin = (origin, panel.contentMinSize)
+        panel.ignoresMouseEvents = true
+        panel.contentMinSize = NSSize(width: 1, height: 1)
+        let target = model.capsuleTarget(for: id)
+        let animated = !model.motionReduced && !target.isEmpty
+            && (!panel.isProbe || Self.probeBounds.contains(target))
+        // The strip itself can be expanding. Follow its actual row until both settle.
+        panel.motion.run(duration: animated ? CalmMotion.expand : 0, window: panel, update: { [weak self, weak panel] t in
+            guard animated, let self, let panel else { return }
+            let row = model.capsuleTarget(for: id)
+            guard !row.isEmpty, !panel.isProbe || Self.probeBounds.contains(row) else { return }
+            panel.setFrame(CalmMotion.blend(origin, row, t), display: true)
+            panel.alphaValue = 1 - t * t * t * t
+        }, completion: { [weak panel] in
+            // Leave the same WebKit document mounted until Undo or expiry.
+            panel?.orderOut(nil)
+            panel?.restoreFoldGeometry()
+            completion()
+        })
+    }
+
+    func restoreAfterTrash(_ id: UUID) {
+        guard let panel = panels[id] else { return }
+        panel.motion.cancel()
+        panel.restoreFoldGeometry()
+        panel.ignoresMouseEvents = false
+        panel.alphaValue = 1
+        if panel.isProbe { panel.orderBack(nil) } else { panel.orderFrontRegardless() }
+    }
 
     var activeSourceID: UUID? {
         guard let id = lastInteractedID, panels[id]?.isVisible == true,
@@ -109,6 +147,10 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
     @discardableResult
     func focus(_ id: UUID, expand: Bool = false) -> Bool {
         guard let panel = panels[id] else { return false }
+        if let countdown = model.pendingCardTrash[id] {
+            model.undoCardTrash(id, countdown: countdown)
+            guard model.pendingCardTrash[id] == nil else { return false }
+        }
         noteInteraction(id)
         if panel.isMiniaturized { panel.deminiaturize(nil) }
         if !panel.isProbe {
@@ -237,8 +279,7 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
         let pinned = placement?.pinned ?? true
         panel.level = pinned ? .floating : .normal
         panel.onReturn = { [weak model] in model?.foldLibraryCard(id) }
-        let host = NSHostingView(rootView: FloatingTaskCard(model: model, id: id, pinned: pinned)
-            .frame(minWidth: minimum.width, minHeight: minimum.height))
+        let host = NSHostingView(rootView: FloatingTaskCard(model: model, id: id, pinned: pinned, minimumSize: minimum))
         host.sizingOptions = [.minSize]
         host.autoresizingMask = [.width, .height]
         host.frame = NSRect(origin: .zero, size: panel.frame.size)
@@ -246,23 +287,53 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
         panel.contentMinSize = minimum
         panels[id] = panel
         panel.delegate = self
-        let animate = !model.motionReduced
-        if animate { panel.alphaValue = 0 }
-        if offscreen { panel.orderBack(nil) } else { panel.orderFrontRegardless() }
-        if animate {
-            panel.motion.run(duration: 0.14, window: panel) { [weak panel] t in panel?.alphaValue = t }
+        // A saved document height is an estimate. Size from the first layout of
+        // the actual view before revealing it. Never run a second copy to measure.
+        let measureFirst = auto && task.kind == .workspace && !task.opensSourceByDefault
+        if measureFirst || !model.motionReduced { panel.alphaValue = 0 }
+        if measureFirst {
+            panel.ignoresMouseEvents = true
+            panel.initialLayout = Task { @MainActor [weak self, weak panel] in
+                // Absolute-positioned or empty documents may have no intrinsic size.
+                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                guard let self, let panel, panels[id] === panel else { return }
+                reveal(panel)
+            }
         }
+        if offscreen { panel.orderBack(nil) } else { panel.orderFrontRegardless() }
+        if !measureFirst { reveal(panel) }
         remember(panel)
         return true
     }
 
+    func waitForInitialLayout(_ id: UUID) async {
+        await panels[id]?.initialLayout?.value
+    }
+
+    private func reveal(_ panel: FloatingPanel) {
+        panel.initialLayout?.cancel()
+        panel.initialLayout = nil
+        panel.ignoresMouseEvents = false
+        if model.motionReduced { panel.alphaValue = 1 }
+        else { panel.motion.run(duration: 0.14, window: panel) { [weak panel] t in panel?.alphaValue = t } }
+    }
+
     // Fit the window, never write its measurements back into the saved project.
     func fitDocument(_ id: UUID, height: CGFloat, requiredWidth: CGFloat = 0) {
-        guard let panel = panels[id], height.isFinite, height > 0, requiredWidth.isFinite else { return }
+        guard let panel = panels[id], model.pendingCardTrash[id] == nil,
+              height.isFinite, height > 0, requiredWidth.isFinite else { return }
         let finishingReflow = (panel.measurement?.width ?? 0) > 0 && requiredWidth == 0
         panel.measurement = NSSize(width: requiredWidth, height: ceil(height))
         panel.pendingFit?.cancel()
         guard panel.automaticSize, !panel.inLiveResize else { return }
+        if panel.initialLayout != nil, let measurement = panel.measurement,
+           let task = model.sideTasks.first(where: { $0.id == id }), !task.opensSourceByDefault {
+            let width = panel.frame.width
+            resizeDocument(panel, task: task, measurement: measurement)
+            // When wrapping changes, the next measurement supplies the final height.
+            if panel.frame.width == width { reveal(panel) }
+            return
+        }
         panel.pendingFit = Task { @MainActor [weak self, weak panel] in
             // Finish a width change in the next layout pass. Debounce independent
             // content changes so an expanding list only resizes its window once.
@@ -306,7 +377,7 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
     }
 
     func fitWorkflowOutput(_ id: UUID) {
-        guard let panel = panels[id], panel.automaticSize, !panel.inLiveResize,
+        guard let panel = panels[id], model.pendingCardTrash[id] == nil, panel.automaticSize, !panel.inLiveResize,
               let task = model.sideTasks.first(where: { $0.id == id }) else { return }
         if let measurement = panel.measurement {
             resizeDocument(panel, task: task, measurement: measurement)
@@ -351,14 +422,16 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
     }
 
     func dismiss(_ id: UUID, returning toCapsule: Bool) {
+        if model.pendingCardTrash[id]?.presentation == .floating { model.pendingCardTrash[id] = nil }
         returning.removeValue(forKey: id)?.retire()
         if id == lastInteractedID { lastInteractedID = nil }
         if !toCapsule, placements.removeValue(forKey: id) != nil { save() }
         guard let panel = panels.removeValue(forKey: id) else { return }
+        panel.restoreFoldGeometry()
         if toCapsule { remember(panel) }
         panel.delegate = nil
         panel.motion.cancel()
-        guard toCapsule, !panel.isProbe, !model.motionReduced,
+        guard toCapsule, panel.initialLayout == nil, !panel.isProbe, !model.motionReduced,
               let task = model.sideTasks.first(where: { $0.id == id }) else {
             panel.retire()
             return
@@ -396,7 +469,7 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
     }
 
     func windowDidMove(_ notification: Notification) {
-        guard let panel = notification.object as? FloatingPanel, !panel.inLiveResize else { return }
+        guard let panel = notification.object as? FloatingPanel, panel.foldOrigin == nil, !panel.inLiveResize else { return }
         panel.pendingSave?.cancel()
         panel.pendingSave = Task { @MainActor [weak self, weak panel] in
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
@@ -435,10 +508,12 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
 
 private final class FloatingPanel: NSPanel {
     var taskID = UUID()
+    var foldOrigin: (frame: NSRect, minimum: NSSize)?
     var isProbe = false
     var probeDisplay: NSRect?
     var automaticSize = true
     var measurement: NSSize?
+    var initialLayout: Task<Void, Never>?
     var pendingFit: Task<Void, Never>?
     let motion = CalmMotionDriver()
     var pendingSave: Task<Void, Never>?
@@ -446,7 +521,14 @@ private final class FloatingPanel: NSPanel {
     override var canBecomeKey: Bool { !isProbe }
     override var canBecomeMain: Bool { false }
     override func performClose(_ sender: Any?) { onReturn?() }
+    func restoreFoldGeometry() {
+        guard let origin = foldOrigin else { return }
+        setFrame(origin.frame, display: false)
+        contentMinSize = origin.minimum
+        foldOrigin = nil
+    }
     func retire() {
+        initialLayout?.cancel()
         pendingFit?.cancel()
         pendingSave?.cancel()
         motion.cancel()

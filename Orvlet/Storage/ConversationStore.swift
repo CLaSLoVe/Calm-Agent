@@ -33,12 +33,25 @@ extension AppModel {
         }
         return nil
     }
+    private func inTaskHistory(_ id: UUID) -> Bool {
+        work.snapshot.trash?[id] == nil && work.view(id)?.resourceOnly != true
+    }
+    private var historyConversations: [UUID: [ChatMessage]] {
+        var grouped = [UUID: [ChatMessage]]()
+        for message in messages {
+            if let id = message.taskID { grouped[id, default: []].append(message) }
+        }
+        return grouped
+    }
+    var historyChatSelection: [UUID: Set<UUID>] {
+        historyConversations.filter { inTaskHistory($0.key) }.mapValues { Set($0.map(\.id)) }
+    }
     var taskHistoryItems: [TaskHistoryItem] {
-        let grouped = Dictionary(grouping: messages.compactMap { $0.taskID == nil ? nil : $0 }, by: { $0.taskID! })
+        let grouped = historyConversations
         var tasks = Dictionary(archivedTaskHistory.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
         for task in sideTasks { tasks[task.id] = task }
         let ids = Set(tasks.keys).union(grouped.keys)
-        return ids.filter { work.snapshot.trash?[$0] == nil && work.view($0)?.resourceOnly != true }.map { id in
+        return ids.filter { inTaskHistory($0) }.map { id in
             let task = tasks[id]
             let conversation = grouped[id] ?? []
             let active = sideTasks.first { $0.id == id }

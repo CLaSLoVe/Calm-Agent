@@ -3,6 +3,37 @@ import WebKit
 
 @MainActor
 enum CardAppProbe {
+    // WebKit suspends animation frames in an unordered or occluded window even
+    // with inactiveSchedulingPolicy = .none. Keep the real frame clock running
+    // for timed observations without displaying or activating a window.
+    private final class AnimationPanel: NSPanel {
+        override var occlusionState: NSWindow.OcclusionState { [.visible] }
+        override var canBecomeKey: Bool { false }
+        override var canBecomeMain: Bool { false }
+    }
+
+    private static func mount(_ web: WKWebView, checks: [CardProgram.Check]) -> NSPanel {
+        let style: NSWindow.StyleMask = [.borderless, .nonactivatingPanel]
+        let panel: NSPanel
+        if checks.contains(where: { $0.waitForChange != nil }) {
+            let left = NSScreen.screens.map { $0.frame.minX }.min() ?? 0
+            let rect = CGRect(origin: CGPoint(x: left - web.bounds.width - 1, y: 0), size: web.bounds.size)
+            panel = AnimationPanel(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
+            panel.alphaValue = 0
+            panel.ignoresMouseEvents = true
+            panel.hidesOnDeactivate = false
+            panel.isExcludedFromWindowsMenu = true
+            panel.collectionBehavior = [.transient, .ignoresCycle]
+            panel.animationBehavior = .none
+        } else {
+            panel = NSPanel(contentRect: web.frame, styleMask: style, backing: .buffered, defer: false)
+        }
+        panel.isReleasedWhenClosed = false
+        panel.contentView = web
+        if panel is AnimationPanel { panel.orderBack(nil) }
+        return panel
+    }
+
     // An access can show that the binding was read, never that the calculation is correct.
     // This private probe returns a boolean only. No DOM, error text,
     // screenshots, output or changed state cross back to the model.
@@ -13,10 +44,8 @@ enum CardAppProbe {
         session.readOnly = surface.hostOutputKeys.union([key])
         let web = session.makeView()
         let checks = surface.markup.program?.checks ?? []
-        let panel = NSPanel(contentRect:CGRect(x:0,y:0,width:300,height:min(900,max(160,surface.markup.height))),
-                            styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
-        panel.isReleasedWhenClosed = false
-        panel.contentView = web
+        web.frame = CGRect(x:0,y:0,width:300,height:min(900,max(160,surface.markup.height)))
+        let panel = mount(web, checks: checks)
         defer { session.invalidate(); panel.contentView = nil; panel.close() }
         do {
             try await DecisionLimit.run(seconds:8 + Double(checks.count)) {
@@ -173,10 +202,7 @@ enum CardAppProbe {
         let scheme = CardPreview.scheme(settings)
         web.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
         web.frame = CGRect(origin:.zero, size:size ?? CGSize(width:300,height:min(900,max(160,surface.markup.height))))
-        let panel = mode == .verify && !steps.isEmpty
-            ? NSPanel(contentRect:web.frame, styleMask:[.borderless,.nonactivatingPanel], backing:.buffered, defer:false) : nil
-        panel?.isReleasedWhenClosed = false
-        panel?.contentView = web
+        let panel = mode == .verify && !steps.isEmpty ? mount(web, checks: steps) : nil
         defer { session.invalidate(); panel?.contentView = nil; panel?.close() }
         do {
             return try await DecisionLimit.run(seconds: 8 + Double(steps.count)) {
@@ -464,7 +490,7 @@ enum CardAppProbe {
                 if let issue = session.issue { throw failure(issue,session.issueKind) }
                 if let current = try await web.takeSnapshot(configuration:config).tiffRepresentation, current != prior { return .local(true) }
             } while ContinuousClock.now < deadline
-            throw failure("\(label) the rendered target stayed unchanged.")
+            throw failure("\(label) rendered an area that stayed unchanged for \(seconds) seconds. Check when the animation starts and which region updates", .noVisualChange)
         }
         let initial = session.state
         let expected = step.expect ?? [:]

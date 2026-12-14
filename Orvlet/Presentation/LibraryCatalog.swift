@@ -3,9 +3,17 @@ import Combine
 import SwiftUI
 import WebKit
 
-struct CapsuleTrashCountdown: Equatable {
+struct CardTrashCountdown: Equatable {
+    enum Presentation: Equatable {
+        case row
+        case attached(pinned: Bool, showingWeb: Bool)
+        case floating
+    }
     let owner: UUID
-    let deadline: Date
+    let requested = Date()
+    let presentation: Presentation
+    // A reserved row is already undoable, but the clock starts only on arrival.
+    var deadline: Date?
 }
 
 struct LibraryItem: Identifiable {
@@ -211,22 +219,81 @@ extension AppModel {
 
     func closeLibraryCard(_ id: UUID) { closeTask(id) }
 
-    func scheduleCapsuleTrash(_ id: UUID, owner: UUID) {
-        guard !InstalledProject.ids.contains(owner), pendingCapsuleTrash[id] == nil, ambientTasks.contains(where: { $0.id == id }),
-              capsuleOwner(id) == owner else { return }
-        let countdown = CapsuleTrashCountdown(owner: owner, deadline: Date().addingTimeInterval(3))
-        pendingCapsuleTrash[id] = countdown
-        Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(3)) } catch { return }
-            guard let self, pendingCapsuleTrash[id] == countdown else { return }
-            defer { pendingCapsuleTrash[id] = nil }
-            guard visibleTasks.contains(where: { $0.id == owner }) else { return }
-            await trashLibraryCards([owner], offerUndo: false)
+    func scheduleCardTrash(_ id: UUID, owner: UUID) {
+        guard !InstalledProject.ids.contains(owner), pendingCardTrash[id] == nil, capsuleOwner(id) == owner else { return }
+        let presentation: CardTrashCountdown.Presentation
+        if detachedIDs.contains(id), floatingWindows.panel(for: id)?.isVisible == true {
+            presentation = .floating
+        } else if !collapsed && !taskShelfVisible && selectedSideTask?.id == id {
+            presentation = .attached(pinned: pinned, showingWeb: webExpanded)
+        } else if ambientTasks.contains(where: { $0.id == id }) || (taskShelfVisible && quickTasks.contains(where: { $0.id == id })) {
+            presentation = .row
+        } else { return }
+        let countdown = CardTrashCountdown(owner: owner, presentation: presentation)
+        pendingCardTrash[id] = countdown
+        let arrived: () -> Void = { [weak self] in
+            self?.startTrashCountdown(id, for: countdown)
+        }
+        switch presentation {
+        case .floating:
+            onShow?()
+            onResize?(windowSize)
+            floatingWindows.foldForTrash(id, completion: arrived)
+        case .attached:
+            collapse(keepingSource: true)
+            if shellLayout.edge == nil || motionReduced {
+                arrived()
+            } else {
+                Task {
+                    try? await Task.sleep(for: .seconds(CalmMotion.collapse))
+                    arrived()
+                }
+            }
+        case .row: arrived()
         }
     }
 
-    func moveCardToTrash(_ id: UUID) {
-        Task { @MainActor in _ = await trashLibraryCards([id]) }
+    private func startTrashCountdown(_ id: UUID, for request: CardTrashCountdown) {
+        guard pendingCardTrash[id] == request else { return }
+        var active = request
+        active.deadline = Date().addingTimeInterval(3)
+        let countdown = active
+        pendingCardTrash[id] = countdown
+        let owner = countdown.owner
+        Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            guard let self, pendingCardTrash[id] == countdown else { return }
+            if capsuleOwner(id) == owner, listedTasks.contains(where: { $0.id == owner && !$0.hidden }),
+               await trashLibraryCards([owner], offerUndo: false).contains(owner) {
+                pendingCardTrash[id] = nil
+                onResize?(windowSize)
+            } else {
+                restorePendingCard(id, countdown: countdown)
+            }
+        }
+    }
+
+    func undoCardTrash(_ id: UUID, countdown: CardTrashCountdown) {
+        if let deadline = countdown.deadline, Date() >= deadline { return }
+        restorePendingCard(id, countdown: countdown)
+    }
+
+    private func restorePendingCard(_ id: UUID, countdown: CardTrashCountdown) {
+        guard pendingCardTrash[id] == countdown else { return }
+        pendingCardTrash[id] = nil
+        switch countdown.presentation {
+        case .floating:
+            floatingWindows.restoreAfterTrash(id)
+            onResize?(windowSize)
+        case .attached(let wasPinned, let wasShowingWeb):
+            guard collapsed, !taskShelfVisible, selectedSideTask?.id == id else { return }
+            pinned = wasPinned
+            webExpanded = wasShowingWeb
+            clickExpanded = true
+            collapsed = false
+            onResize?(windowSize)
+        case .row: break
+        }
     }
 
     @discardableResult
@@ -352,29 +419,12 @@ extension AppModel {
         let frame = NSRect(x: min(bounds.maxX - size.width, max(bounds.minX, capsuleFrame.midX - size.width / 2)),
                            y: below >= bounds.minY ? below : capsuleFrame.maxY + gap,
                            width: size.width, height: size.height)
-        let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.level = .popUpMenu
-        panel.hidesOnDeactivate = false
-        let deadline = Date().addingTimeInterval(3)
-        let undo = userText("撤销", "Undo")
-        let button = Button { [weak self, weak panel] in
-            guard let self, let panel, panel === self.libraryUndoPanel else { return }
+        let panel = makeTrashUndoPanel(frame: frame, deadline: Date().addingTimeInterval(3), identifier: "capsule-trash-undo") { [weak self] panel in
+            guard let self, panel === self.libraryUndoPanel else { return }
             self.restoreLibraryCards(Set(stamps.compactMap { self.work.snapshot.trash?[$0.0]?.date == $0.1 ? $0.0 : nil }))
             panel.orderOut(nil)
             self.libraryUndoPanel = nil
-        } label: {
-            TrashUndoLabel(undo: undo, deadline: deadline)
-                .frame(width: size.width, height: size.height)
-                .background(.regularMaterial, in: Capsule())
-                .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(userText("撤销移入回收站", "Undo Move to Trash"))
-        .accessibilityIdentifier("capsule-trash-undo")
-        .preferredColorScheme(settings.appearance.scheme)
-        panel.contentView = NSHostingView(rootView: button)
         libraryUndoPanel = panel
         panel.orderFrontRegardless()
         Task { [weak self, weak panel] in
@@ -383,5 +433,27 @@ extension AppModel {
             panel.orderOut(nil)
             self?.libraryUndoPanel = nil
         }
+    }
+
+    func makeTrashUndoPanel(frame: NSRect, deadline: Date, identifier: String, undo: @escaping (NSPanel) -> Void) -> NSPanel {
+        let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.level = .popUpMenu
+        panel.hidesOnDeactivate = false
+        let button = Button { [weak panel] in
+            if let panel { undo(panel) }
+        } label: {
+            TrashUndoLabel(undo: userText("撤销", "Undo"), deadline: deadline)
+                .frame(width: frame.width, height: frame.height)
+                .background(.regularMaterial, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(userText("撤销移入回收站", "Undo Move to Trash"))
+        .accessibilityIdentifier(identifier)
+        .preferredColorScheme(settings.appearance.scheme)
+        panel.contentView = NSHostingView(rootView: button)
+        return panel
     }
 }

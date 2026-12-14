@@ -15,9 +15,9 @@ extension AppModel {
             window.identifier = .init("card-library")
             window.isReleasedWhenClosed = false
             window.titlebarSeparatorStyle = .none
-            window.contentMinSize = NSSize(width: 628, height: 394)
             cardLibraryWindow = window
             window.contentView = NSHostingView(rootView: CardLibraryView(model: self))
+            window.contentMinSize = CardLibraryView.minimumSize
             window.center()
             if !background { window.setFrameAutosaveName("CardLibrary") }
         }

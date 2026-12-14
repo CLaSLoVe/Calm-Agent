@@ -35,7 +35,7 @@ if [[ -z "$variant" ]]; then
     build_settings+=('EXCLUDED_SOURCE_FILE_NAMES=$(inherited) NativeChromiumCheck.swift')
   fi
   build_settings+=("FRAMEWORK_SEARCH_PATHS=\$(inherited) $PWD/.local/dependencies/sparkle-2.11.0"
-                   "MARKETING_VERSION=1.14.4" "CURRENT_PROJECT_VERSION=55")
+                   "MARKETING_VERSION=1.14.5" "CURRENT_PROJECT_VERSION=59")
 fi
 # Release's whole-module compiler can otherwise use every CPU inside a single job.
 xcodebuild -jobs 4 SWIFT_USE_PARALLEL_WHOLE_MODULE_OPTIMIZATION=NO \

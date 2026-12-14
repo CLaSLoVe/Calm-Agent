@@ -27,10 +27,12 @@ struct ShellLayout: Equatable {
     var compactViewport: NSRect? = nil
     var corner = DockCorner(right: false, top: true)
     var reveal: ShellReveal?
+    var foldingCard: NSRect?
     var presentedCompact: NSRect { compactViewport ?? compact }
     var localCompact: NSRect { local(presentedCompact) }
     var localContent: NSRect { local(content) }
     var localVisibleContent: NSRect {
+        if let foldingCard { return local(foldingCard) }
         let visible = content.intersection(frame)
         return visible.isNull ? .zero : local(visible)
     }
@@ -126,7 +128,8 @@ struct ShellLayout: Equatable {
         return layout.fitting(screen)
     }
 
-    @MainActor func transitioning(from start: ShellLayout, progress: Double, source: NSRect? = nil) -> ShellLayout {
+    @MainActor func transitioning(from start: ShellLayout, progress: Double, source: NSRect? = nil,
+                                  foldingInto row: NSRect? = nil) -> ShellLayout {
         if progress >= 1 { return self }
         let rail = CalmMotion.blend(start.compact, compact, progress)
         let detail = edge == nil ? start : self
@@ -141,9 +144,10 @@ struct ShellLayout: Equatable {
             let to: CGFloat = edge == nil ? 0 : 1
             reveal = ShellReveal(fraction: from + (to - from) * progress, source: start.reveal?.source ?? source)
         }
+        let fold = row.map { CalmMotion.blend(start.foldingCard ?? start.content, $0, progress) }
         return ShellLayout(frame: CalmMotion.blend(start.frame, frame, progress), compact: rail,
                           content: content, edge: detail.edge, compactViewport: viewport,
-                          corner: detail.corner, reveal: reveal)
+                          corner: detail.corner, reveal: reveal, foldingCard: fold)
     }
 }
 

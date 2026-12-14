@@ -5,6 +5,8 @@ struct FailedStep {
     static let tools: Set<String> = ["present_ui", "query_api", "build_data_tool", "run_code", "compose_ui"]
     let name: String
     let arguments: [String: Any]
+    // Once the normal replan is spent, only the rejected draft can be revised.
+    var draftOnly: DraftScope?
     @MainActor init(name: String, arguments: [String: Any]) {
         self.name = name
         self.arguments = ToolContract.normalizedCardArguments(name, arguments)
@@ -114,6 +116,13 @@ struct RequestRecovery {
     private var observedFacts = Set<Data>()
     private(set) var progressCount = 0
     private(set) var replanned = false
+    // The initial proposal counts. Inspections and tool changes cannot replenish this allowance.
+    private(set) var remainingDrafts = 5
+    mutating func rejectDraft() -> Bool {
+        guard remainingDrafts > 0 else { return false }
+        remainingDrafts -= 1
+        return remainingDrafts > 0
+    }
     private var skippedObservationAt: Int?
 
     mutating func skipUnavailableObservation() -> Bool {
@@ -304,18 +313,29 @@ extension AgentController {
     }
 
     func recover(_ error: Error, tool: String, arguments: [String: Any]) throws -> String {
+        try Task.checkCancellation()
         if error is ProviderStop { throw error }
         // Only an actual failed read or a failed capability lookup can establish
         // an independent dead end. A proposed tool or changed payload cannot.
         let acquisition = (error as? SourceReadFailure).flatMap { $0.allowsCorrection ? nil : $0 }
         let novel = recovery.noteUnavailable(source:acquisition, executable:error as? UnavailableExecutable)
         let repairAvailable = !recovery.replanned && DecisionLimit.budget?.retried != true
-        guard repairAvailable || novel else {
-            try Task.checkCancellation()
+        // The dispatcher turns a failure after an issued write into EffectUnconfirmed.
+        // Only a retained, locally checked proposal can use the extra revisions.
+        let draft = failedStep?.name == tool && !executionLedger.awaitingReceipt
+            ? (error as? ToolArgumentError)?.rejectedDraft : nil
+        if draft != nil && !recovery.rejectDraft() { throw RecoveryLimit(tool:tool, cause:error) }
+        if repairAvailable {
+            try DecisionLimit.claimRetry()
+        } else if let draft {
+            failedStep?.draftOnly = draft
+            Diagnostics.record("draft_revision", ["name":tool, "budget":recovery.remainingDrafts,
+                "requestID":model.activeRequest?.id.uuidString ?? ""])
+        } else if novel {
+            Diagnostics.record("independent_observation",["name":tool,"remaining":recovery.remainingExploration])
+        } else {
             throw RecoveryLimit(tool: tool, cause: error)
         }
-        if repairAvailable { try DecisionLimit.claimRetry() }
-        else { Diagnostics.record("independent_observation",["name":tool,"remaining":recovery.remainingExploration]) }
         var earlierDenial = false
         if let acquisition {
             if let status = acquisition.accessStatus {
@@ -331,6 +351,10 @@ extension AgentController {
         let attempt = recovery.record(tool, arguments, definitionIssue: definitionIssue)
         if definitionIssue {
             model.activity = model.userText("正在调整方案…", "Adjusting the approach…")
+            if let draft {
+                let scope = if case .field(let field) = draft { "Change only \(field)." } else { "Revise the definition without weakening the required checks." }
+                return "The isolated check rejected this draft before publication. \(scope) Preserve the target, inputs and required behavior. Use the observed failure to correct the cause. Do not repeat a rejected proposal. You can submit up to \(recovery.remainingDrafts) more versions."
+            }
             return "The proposed definition was rejected before publication. Preserve verified data and source identity. Fix the field or choose another implementation that satisfies the entire request."
         }
         if acquisition == nil {

@@ -117,11 +117,16 @@ struct ContentView: View {
     private var content: NSRect { model.sourceIsFullscreen ? playerFrame : model.shellLayout.localContent }
     private var viewport: NSRect { model.sourceIsFullscreen ? playerFrame : model.shellLayout.localVisibleContent }
     private var compact: NSRect { model.shellLayout.localCompact }
+    private var folding: Bool { model.shellLayout.foldingCard != nil && !model.sourceIsFullscreen }
     private var stripOpacity: Double {
         min(1, compact.width / max(1, model.fullCompactSize.width), compact.height / max(1, model.fullCompactSize.height))
     }
     private var outline: ShellOutline { ShellOutline(layout: model.shellLayout, fullscreen: model.sourceIsFullscreen) }
     private var detailOpacity: Double {
+        if folding {
+            let progress = model.shellLayout.reveal.map { 1 - $0.fraction } ?? stripOpacity
+            return 1 - progress * progress * progress * progress
+        }
         guard let reveal = model.shellLayout.reveal, !model.sourceIsFullscreen else { return 1 }
         let t = min(1, max(0, (reveal.fraction - 0.17) / 0.60))
         return t * t * (3 - 2 * t)
@@ -154,13 +159,15 @@ struct ContentView: View {
                         ? max(1, content.height - (model.feedback == nil || model.sourceIsFullscreen ? 0 : model.feedbackSize.height))
                         : model.preferredWebSize.height
                 )
-                .opacity(!model.collapsed && !model.taskShelfVisible ? 1 : 0)
+                .scaleEffect(folding ? CalmMotion.cardScale(from: content.size, into: viewport.size) : 1)
+                .opacity(folding || (!model.collapsed && !model.taskShelfVisible) ? 1 : 0)
                 .animation(
-                    CalmMotion.animation(reduced: model.motionReduced),
+                    CalmMotion.animation(reduced: model.motionReduced || folding),
                     value: !model.collapsed && !model.taskShelfVisible
                 )
                 .opacity(detailOpacity)
-                .offset(x: content.minX - viewport.minX, y: content.minY - viewport.minY)
+                .offset(x: folding ? (viewport.width - content.width) / 2 : content.minX - viewport.minX,
+                        y: folding ? (viewport.height - content.height) / 2 : content.minY - viewport.minY)
                 .frame(width: viewport.width, height: viewport.height, alignment: .topLeading)
                 .clipped()
                 .offset(x: viewport.minX, y: viewport.minY)
@@ -233,6 +240,7 @@ struct ContentView: View {
 struct DetailContentView: View {
     @ObservedObject var model: AppModel
     @State private var showingExitHint = false
+    @State private var pointerOverCard = false
 
     private var toolbarHeight: CGFloat { model.hasWebAddressBar ? 52 : 30 }
     private var reservedHeight: CGFloat {
@@ -275,8 +283,12 @@ struct DetailContentView: View {
         }
         .onContinuousHover { phase in
             switch phase {
-            case let .active(point): model.trackSourcePointer(y: point.y)
-            case .ended: model.trackSourcePointer(y: nil)
+            case let .active(point):
+                if !pointerOverCard { pointerOverCard = true }
+                model.trackSourcePointer(y: point.y)
+            case .ended:
+                pointerOverCard = false
+                model.trackSourcePointer(y: nil)
             }
         }
         .task(id: model.sourceIsFullscreen) {
@@ -301,12 +313,14 @@ struct DetailContentView: View {
     private var toolbar: some View {
         VStack(spacing: 0) {
             HStack(spacing: 7) {
-                Button {
-                    model.collapse()
-                } label: {
-                    Image(systemName: "chevron.down").font(.system(size: 10)).frame(width: 24, height: 26)
+                if let task = model.selectedSideTask {
+                    CardCornerButton(model: model, task: task, floating: false, pointerOverCard: pointerOverCard)
+                } else {
+                    Button { model.collapse() } label: {
+                        Image(systemName: "chevron.down").font(.system(size: 10)).frame(width: 24, height: 26)
+                    }
+                    .buttonStyle(.plain).help(model.userText("折叠", "Collapse")).accessibilityLabel(model.userText("折叠", "Collapse"))
                 }
-                .buttonStyle(.plain).help(model.userText("折叠", "Collapse")).accessibilityLabel(model.userText("折叠", "Collapse"))
                 Text(toolbarTitle)
                 .allowsHitTesting(false)
                 .font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary).lineLimit(1)
@@ -499,9 +513,15 @@ struct CommandWindowView: View {
 struct CommandPanelView: View {
     @ObservedObject var model: AppModel
     private struct HistoryDeletion {
-        let ids: Set<UUID>
+        enum Action {
+            case clearChats([UUID: Set<UUID>])
+            case trashTask(UUID)
+            case purge([UUID: Date])
+        }
         let title: String
-        var permanent: [UUID: Date]?
+        let detail: String
+        let button: String
+        let action: Action
     }
     @State private var deletion: HistoryDeletion?
     @State private var hoveredSuggestion: String?
@@ -722,19 +742,21 @@ struct CommandPanelView: View {
             if let deletion {
                 VStack(alignment: .leading, spacing: 12) {
                     Text(deletion.title).font(.system(size: 16, weight: .semibold, design: .rounded)).lineLimit(3)
-                    Text(deletion.permanent == nil
-                        ? label("可在任务历史的回收站中恢复。", "You can restore these items from Trash in Task history.")
-                        : label("将永久删除所选任务、对话和专属附件。此操作无法撤销。", "The selected tasks, conversations and their attachments will be permanently deleted. This cannot be undone."))
+                    Text(deletion.detail)
                         .font(.system(size: 13)).lineSpacing(3).foregroundStyle(.secondary)
                     HStack {
                         Spacer()
                         Button(label("取消", "Cancel")) { self.deletion = nil }
                             .accessibilityIdentifier("cancel-history-deletion")
-                        Button(deletion.permanent == nil ? label("移入回收站", "Move to Trash") : label("永久删除", "Delete Permanently"), role: .destructive) {
+                        Button(deletion.button, role: .destructive) {
                             self.deletion = nil
-                            if let entries = deletion.permanent { model.permanentlyDelete(entries) }
-                            else { Task { await model.deleteHistoryTasks(deletion.ids) } }
+                            switch deletion.action {
+                            case .clearChats(let chats): model.clearHistoryChats(chats)
+                            case .trashTask(let id): Task { await model.deleteHistoryTasks([id]) }
+                            case .purge(let entries): model.permanentlyDelete(entries)
+                            }
                         }
+                        .disabled(!canConfirm(deletion))
                         .accessibilityIdentifier("confirm-history-deletion")
                     }
                 }
@@ -861,21 +883,26 @@ struct CommandPanelView: View {
             if model.showingTrash {
                 Button(label("清空回收站…", "Empty Trash…")) { requestPurge(model.trashedTasks) }
                     .disabled(model.trashedTasks.isEmpty).accessibilityIdentifier("empty-task-trash")
-            } else {
+            } else if let id = model.conversationTaskID {
                 Button {
-                    if let id = model.conversationTaskID, let item = model.taskHistoryItems.first(where: { $0.id == id }) {
+                    if let item = model.taskHistoryItems.first(where: { $0.id == id }) {
                         requestDeletion(item)
-                    } else if model.conversationTaskID == nil {
-                        let ids = Set(model.taskHistoryItems.map(\.id))
-                        deletion = HistoryDeletion(ids: ids, title: label("将全部 \(ids.count) 个任务移入回收站？", "Move all \(ids.count) tasks to Trash?"))
                     }
                 } label: {
-                    if continuing { Image(systemName: "trash").frame(width: 24, height: 24).contentShape(Rectangle()) }
-                    else { Text(label("全部移入回收站…", "Move All to Trash…")) }
+                    Image(systemName: "trash").frame(width: 24, height: 24).contentShape(Rectangle())
                 }
-                .disabled(model.taskHistoryItems.isEmpty)
-                .accessibilityLabel(continuing ? label("移入回收站", "Move to Trash") : label("全部移入回收站", "Move All to Trash"))
+                .accessibilityLabel(label("移入回收站", "Move to Trash"))
                 .accessibilityIdentifier("delete-history-tasks")
+            } else {
+                Button(label("清空聊天记录…", "Clear All Chats…")) {
+                    let chats = model.historyChatSelection
+                    guard !chats.isEmpty else { return }
+                    deletion = HistoryDeletion(title: label("清空所有聊天记录？", "Clear all chats?"),
+                        detail: label("卡片及其数据会保留。聊天记录清空后无法恢复。", "Cards and their data will be kept. Cleared chats can’t be recovered."),
+                        button: label("清空聊天记录", "Clear Chats"), action: .clearChats(chats))
+                }
+                .disabled(!model.canClearChatMessages || model.messages.isEmpty)
+                .accessibilityIdentifier("clear-history-chats")
             }
             Button {
                 model.onSettings?()
@@ -891,15 +918,23 @@ struct CommandPanelView: View {
         }.font(.system(size: 10)).buttonStyle(.plain).padding(.horizontal, 20).padding(.bottom, 12)
     }
 
+    private func canConfirm(_ deletion: HistoryDeletion) -> Bool {
+        if case .clearChats = deletion.action { return model.canClearChatMessages }
+        return true
+    }
     private func requestDeletion(_ item: TaskHistoryItem) {
-        deletion = HistoryDeletion(ids: [item.id], title: label("将“" + item.title + "”移入回收站？", "Move “" + item.title + "” to Trash?"))
+        deletion = HistoryDeletion(title: label("将“" + item.title + "”移入回收站？", "Move “" + item.title + "” to Trash?"),
+            detail: label("可在任务历史的回收站中恢复。", "You can restore these items from Trash in Task history."),
+            button: label("移入回收站", "Move to Trash"), action: .trashTask(item.id))
     }
     private func requestPurge(_ items: [TrashedTask]) {
         guard let first = items.first else { return }
         let title = items.count == 1 ? label("永久删除“" + first.title + "”？", "Permanently delete “" + first.title + "”?")
             : label("永久删除这 \(items.count) 个任务？", "Permanently delete these \(items.count) tasks?")
-        deletion = HistoryDeletion(ids: Set(items.map(\.id)), title: title,
-            permanent: Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.date) }))
+        deletion = HistoryDeletion(title: title,
+            detail: label("将永久删除所选任务、对话和专属附件。此操作无法撤销。", "The selected tasks, conversations and their attachments will be permanently deleted. This cannot be undone."),
+            button: label("永久删除", "Delete Permanently"),
+            action: .purge(Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.date) })))
     }
     func send() {
         guard !model.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }

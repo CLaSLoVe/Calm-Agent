@@ -244,6 +244,8 @@ extension AgentController {
                     "effect_receipt",
                     [
                         "name": name, "goal": goal ?? -1,
+                        "requestID": self.model.activeRequest?.id.uuidString ?? "",
+                        "seconds": Date().timeIntervalSince(self.requestStartedAt),
                         "verified": scope.verification != nil, "closingRequested": scope.closesGoal, "revision": ticket,
                     ])
                 return receipt

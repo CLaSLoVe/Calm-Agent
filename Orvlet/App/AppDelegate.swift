@@ -307,11 +307,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             panel.minSize = NSSize(width: 44, height: 30)
             let source = lastRevealSource
-            if duration > 0 { applyShellLayout(layout.transitioning(from: start, progress: 0, source: source)) }
+            var row: NSRect?
+            if layout.edge == nil, start.edge != nil, let id = model.selectedSideTask?.id,
+               let pending = model.pendingCardTrash[id], case .attached = pending.presentation, pending.deadline == nil {
+                row = model.capsuleTarget(for: id, in: layout.compact)
+            }
+            if duration > 0 { applyShellLayout(layout.transitioning(from: start, progress: 0, source: source, foldingInto: row)) }
             shellMotion.run(
                 duration: duration, window: panel,
                 update: { [weak self] t in
-                    self?.applyShellLayout(layout.transitioning(from: start, progress: t, source: source))
+                    self?.applyShellLayout(layout.transitioning(from: start, progress: t, source: source, foldingInto: row))
                 }, completion: { [weak panel] in panel?.minSize = minimum })
         } else if !shellMotion.isRunning {
             panel.minSize = minimum

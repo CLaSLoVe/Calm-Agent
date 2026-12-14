@@ -140,19 +140,21 @@ extension AgentController {
             }
             values["files"] = RequestRun.current?.attachments ?? [:]
             values["sources"] = RequestRun.current?.sourceMaterial?.values ?? [String:String]()
-            let result: [String: Any]
             var source = worker
             source.values = values
-            do {
-                result = try await runBoundProgram(code:code, worker:source, state:[:],
-                    calls:input["hostCalls"] as? [[String:Any]] ?? [], document:true)
-            } catch let error as ToolArgumentError { throw error }
-            catch is CancellationError { throw CancellationError() }
-            catch {
-                throw ToolArgumentError(path: "$.code", issue: "read all supplied input.files and input.sources values and return {content: string} within the 256 KiB worker budget")
-            }
-            guard let content = result["content"] as? String else {
-                throw ToolArgumentError(path: "$.code", issue: "return {content: string} with the complete document")
+            let calls = input["hostCalls"] as? [[String:Any]] ?? []
+            let content = try await ToolExecutionScope.checkingDraft(calls.isEmpty ? .field("code") : nil) {
+                let result: [String: Any]
+                do { result = try await runBoundProgram(code:code, worker:source, state:[:], calls:calls, document:true) }
+                catch let error as ToolArgumentError { throw error }
+                catch is CancellationError { throw CancellationError() }
+                catch {
+                    throw ToolArgumentError(path: "$.code", issue: "read all supplied input.files and input.sources values and return {content: string} within the 256 KiB worker budget")
+                }
+                guard let content = result["content"] as? String else {
+                    throw ToolArgumentError(path: "$.code", issue: "return {content: string} with the complete document")
+                }
+                return content
             }
             try Task.checkCancellation()
             guard revision == steeringRevision else { throw CancellationError() }
@@ -232,10 +234,11 @@ extension AgentController {
                 values["files"] = bound
                 values["sources"] = run.sourceMaterial?.values ?? [:]
                 guard input["hostCalls"] == nil else { throw ToolArgumentError(path:"$.hostCalls",issue:"Resolve external inputs before processing private local text.") }
-                let output: [String:Any]
-                do { output = try await model.taskCode.document(code:code,input:values,requiredReads:worker.requiredReads) }
-                catch is CancellationError { throw CancellationError() }
-                catch { throw ToolArgumentError(path:"$.code",issue:"Read every bound input.files and input.sources value and return a scalar under replyKey. Local script output is private.") }
+                let output = try await ToolExecutionScope.checkingDraft(.field("code")) {
+                    do { return try await model.taskCode.document(code:code,input:values,requiredReads:worker.requiredReads) }
+                    catch is CancellationError { throw CancellationError() }
+                    catch { throw ToolArgumentError(path:"$.code",issue:"Read every bound input.files and input.sources value and return a scalar under replyKey. Local script output is private.") }
+                }
                 guard let raw = (output["state"] as? [String:Any] ?? output)[key], let scalar=APIDataSpec.scalar(raw) else {
                     throw ToolArgumentError(path:"$.replyKey",issue:"Select a scalar from the local worker output")
                 }
@@ -252,7 +255,11 @@ extension AgentController {
                 verifyAnswer(answer)
                 return ["verified":true,"textFilesRead":texts.count]
             }
-            let result = try await runBoundProgram(code:code, worker:worker, state:state, calls:input["hostCalls"] as? [[String:Any]] ?? [], dependencies:try await observations.resolveDependencies(input["dependencies"],python:false))
+            let calls = input["hostCalls"] as? [[String:Any]] ?? []
+            let dependencies = try await observations.resolveDependencies(input["dependencies"],python:false)
+            let result = try await ToolExecutionScope.checkingDraft(calls.isEmpty && dependencies.isEmpty ? .field("code") : nil) {
+                try await runBoundProgram(code:code, worker:worker, state:state, calls:calls, dependencies:dependencies)
+            }
             let boundCount = bindings.count + worker.requiredReads.count
             if boundCount > 0 {
                 Diagnostics.record("calculation_bound_inputs", ["candidateCount": boundCount, "requestID": model.activeRequest?.id.uuidString ?? ""])
@@ -903,9 +910,6 @@ extension AgentController {
         }
         let exercised = Set((surface.checks ?? []).map(\.action)).union(
             [initializer].compactMap { $0 })
-        try await model.taskCode.validate(
-            surface.actions.filter { !exercised.contains($0.id) }.compactMap(\.code)
-                + [surface.runtime?.refresh?.code].compactMap { $0 })
         var checked = surface
         if patch?.restoring == true {
             checked.actions.removeAll { $0.kind == .code }
@@ -914,9 +918,14 @@ extension AgentController {
             let requested = patch.changedActions.union((surface.checks ?? []).map(\.action))
             checked.actions.removeAll { $0.kind == .code && !requested.contains($0.id) }
         }
-        _ = try await TaskVerification.validateActions(
-            checked, runtime: definitionChecks, required: checked.actions.contains(where: { $0.kind == .code }),
-            origin: origin)
+        try await ToolExecutionScope.checkingDraft(.definition) {
+            try await model.taskCode.validate(
+                surface.actions.filter { !exercised.contains($0.id) }.compactMap(\.code)
+                    + [surface.runtime?.refresh?.code].compactMap { $0 })
+            _ = try await TaskVerification.validateActions(
+                checked, runtime: definitionChecks, required: checked.actions.contains(where: { $0.kind == .code }),
+                origin: origin)
+        }
         if requestIntent.behavior.requiresRuntime(for: surface) {
             throw AppError.message(
                 "A continuing task requires runtime data sources or a scheduled refresh; static state is not sufficient."
@@ -931,9 +940,11 @@ extension AgentController {
             return ["result":result.uuidString,"values":AgentContext.modelValues(surface.state, surface:surface),"actions":surface.actions.map(\.id),
                     "next":"Use this result in the next step. No view was installed."]
         }
-        if stateView { _ = try await TaskVerification.transitions(surface, runtime: definitionChecks) }
-        if patch?.restoring != true || surface.markup.program == nil || surface.markup.program?.testState != nil {
-            surface.markup.height = try await checkSurface(surface, retainedWorkflow: patch?.original.definition.actions.compactMap(\.workflow).first, localTextKey:localKey)
+        try await ToolExecutionScope.checkingDraft(.definition) {
+            if stateView { _ = try await TaskVerification.transitions(surface, runtime: definitionChecks) }
+            if patch?.restoring != true || surface.markup.program == nil || surface.markup.program?.testState != nil {
+                surface.markup.height = try await checkSurface(surface, retainedWorkflow: patch?.original.definition.actions.compactMap(\.workflow).first, localTextKey:localKey)
+            }
         }
         try Task.checkCancellation()
         guard revision == steeringRevision else { return ["superseded": true] }

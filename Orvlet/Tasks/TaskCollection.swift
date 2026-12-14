@@ -269,6 +269,10 @@ extension AppModel {
     @discardableResult
     func selectTask(_ id: UUID, expanded: Bool = false, preferSource: Bool? = nil) -> Bool {
         guard work.view(id)?.closed != true else { return false }
+        if expanded, let countdown = pendingCardTrash[id] {
+            undoCardTrash(id, countdown: countdown)
+            guard pendingCardTrash[id] == nil else { return false }
+        }
         if expanded { libraryUsed(id) }
         if let windowID = windowOwner(for: id) {
             if let preferSource { setContentPreference(id, source: preferSource) }

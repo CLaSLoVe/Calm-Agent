@@ -4,14 +4,14 @@
 
 <p align="center">一种全新的人与 Agent 交互范式。</p>
 
-<p align="center">macOS · <a href="https://github.com/CLaSLoVe/Calm-Agent/releases/download/v1.14.4/Ferrila-WebKit-1.14.4-55.zip">下载 Mac 版</a> · <a href="https://claslove.github.io/Calm-Agent/?lang=zh">产品介绍</a> · <a href="#开始使用">开始使用</a> · <a href="README.md">English</a></p>
+<p align="center">macOS · <a href="https://github.com/CLaSLoVe/Calm-Agent/releases/download/v1.14.5/Ferrila-WebKit-1.14.5-59.zip">下载 Mac 版</a> · <a href="https://claslove.github.io/Calm-Agent/?lang=zh">产品介绍</a> · <a href="#开始使用">开始使用</a> · <a href="README.md">English</a></p>
 
 ## 一句话，把需求变成可交互的桌面卡片。
 
 任务在后台持续运行，安静地收在屏幕边缘，需要时看一眼、随手调整。
 
 - **输入需求**　<kbd>⌥</kbd> + <kbd>空格</kbd> 唤起，长按语音输入，<kbd>→</kbd> 补全，<kbd>↓</kbd> 选择，<kbd>回车</kbd> 执行。
-- **操作卡片**　点击胶囊展开，拖出独立悬浮，按住 <kbd>⌘</kbd> 拖出关闭。
+- **操作卡片**　点击胶囊展开，拖出独立悬浮。拖出胶囊或点击卡片左上角时，按住 <kbd>⌘</kbd> 关闭，按住 <kbd>⌘</kbd> + <kbd>Shift</kbd> 移入回收站，3 秒内可撤销。
 
 ---
 

@@ -2,15 +2,88 @@ import AppKit
 import Combine
 import SwiftUI
 
-enum TaskDropIntent {
-    case detach, close
+enum CardModifierAction {
+    case standard, close, trash
 
     init(_ flags: NSEvent.ModifierFlags) {
-        self = flags.contains(.command) ? .close : .detach
+        switch flags.intersection([.command, .shift, .option, .control]) {
+        case [.command, .shift]: self = .trash
+        case .command: self = .close
+        default: self = .standard
+        }
     }
 }
 
-typealias TaskDropHandler = (TaskDropIntent, NSPoint) -> Void
+struct CardCornerButton: View {
+    @ObservedObject var model: AppModel
+    let task: SideTask
+    let floating: Bool
+    let pointerOverCard: Bool
+    @State private var modifier = CardModifierAction.standard
+    @State private var monitor: Any?
+
+    private var icon: (symbol: String, label: String, id: String) {
+        switch modifier {
+        case .standard: ("chevron.down", model.userText("折叠", "Collapse"), "return")
+        case .close: ("xmark", model.userText("关闭", "Close"), "close")
+        case .trash: ("trash", model.deleteTaskLabel, "trash")
+        }
+    }
+
+    var body: some View {
+        let prefix = floating ? "floating-" : "attached-"
+        let owner = model.capsuleOwner(task.id)
+        Button {
+            // A stale preview must never turn a plain click into a deletion.
+            if let event = NSApp.currentEvent, event.type == .leftMouseUp,
+               CardModifierAction(event.modifierFlags) != modifier { return }
+            guard floating ? model.detachedIDs.contains(task.id) : model.selectedSideTask?.id == task.id else { return }
+            switch modifier {
+            case .standard:
+                if floating { model.foldLibraryCard(task.id) } else { model.collapse() }
+            case .close: model.closeTaskTool(task.id)
+            case .trash: model.scheduleCardTrash(task.id, owner: owner)
+            }
+        } label: {
+            Image(systemName: icon.symbol)
+                .font(.system(size: floating ? 11 : 10, weight: .medium))
+                .frame(width: 24, height: 26).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).focusable(false)
+        .disabled(modifier == .trash && InstalledProject.ids.contains(owner))
+        .help(icon.label).accessibilityLabel(icon.label).accessibilityIdentifier(prefix + icon.id)
+        .onAppear {
+            modifier = CardModifierAction(NSEvent.modifierFlags)
+            guard monitor == nil else { return }
+            // Observe flags only. The card's first responder keeps every key event.
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [binding = $modifier] event in
+                binding.wrappedValue = CardModifierAction(event.modifierFlags)
+                return event
+            }
+        }
+        .onDisappear {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            modifier = .standard
+        }
+        .task(id: pointerOverCard) {
+            // Nonactivating panels may be hovered while another app receives the flags.
+            guard pointerOverCard else {
+                if !NSApp.isActive { modifier = .standard }
+                return
+            }
+            while !Task.isCancelled {
+                let action = CardModifierAction(NSEvent.modifierFlags)
+                if action != modifier { modifier = action }
+                do { try await Task.sleep(for: .milliseconds(75)) } catch { return }
+            }
+        }
+    }
+}
+
+typealias TaskDropHandler = (CardModifierAction, NSPoint) -> Void
 
 struct TaskDragAppearance {
     let title: String
@@ -18,15 +91,18 @@ struct TaskDragAppearance {
     let accent: Color
     let detachLabel: String
     let closeLabel: String
+    let trashLabel: String
     let reducedMotion: Bool
 }
 
 extension AppModel {
     func outsideDropHandler(for capsule: UUID) -> TaskDropHandler {
+        let owner = capsuleOwner(capsule)
         return { [weak self] intent, point in
             switch intent {
-            case .detach: self?.detachTask(capsule, at: point)
+            case .standard: self?.detachTask(capsule, at: point)
             case .close: self?.closeTaskTool(capsule)
+            case .trash: self?.scheduleCardTrash(capsule, owner: owner)
             }
         }
     }
@@ -36,7 +112,11 @@ extension AppModel {
         return TaskDragAppearance(
             title: task?.kind == .timer ? "Timer" : task?.title ?? "Task", symbol: task?.symbol ?? "square", accent: accent,
             detachLabel: settings.commandBarLanguage.text("松开以独立显示", "Release to open in window"),
-            closeLabel: settings.commandBarLanguage.text("松开以关闭", "Release to close"), reducedMotion: motionReduced)
+            closeLabel: settings.commandBarLanguage.text("松开以关闭", "Release to close"),
+            trashLabel: InstalledProject.ids.contains(capsuleOwner(id))
+                ? userText("无法移入回收站", "Can’t move to Trash")
+                : userText("松开以移入回收站", "Release to move to Trash"),
+            reducedMotion: motionReduced)
     }
 }
 
@@ -56,15 +136,21 @@ struct TaskDragSourceMarker: NSViewRepresentable {
 }
 
 private final class TaskDragPreviewState: ObservableObject {
-    @Published var intent: TaskDropIntent?
+    @Published var intent: CardModifierAction?
     var outside: Bool { intent != nil }
-    var closing: Bool { intent == .close }
 }
 
 private struct TaskDragPreview: View {
     let appearance: TaskDragAppearance
     let image: NSImage?
     @ObservedObject var state: TaskDragPreviewState
+    private var hint: (label: String, symbol: String) {
+        switch state.intent {
+        case .trash: (appearance.trashLabel, "trash")
+        case .close: (appearance.closeLabel, "xmark.circle")
+        case .standard, nil: (appearance.detachLabel, "macwindow.badge.plus")
+        }
+    }
     var body: some View {
         ZStack {
             if let image {
@@ -80,8 +166,7 @@ private struct TaskDragPreview: View {
         }
         .frame(width: CalmVisualStyle.rowWidth, height: CalmVisualStyle.rowHeight)
         .overlay(alignment: .bottom) {
-            Label(state.closing ? appearance.closeLabel : appearance.detachLabel,
-                  systemImage: state.closing ? "xmark.circle" : "macwindow.badge.plus")
+            Label(hint.label, systemImage: hint.symbol)
                 .font(.system(size: 10, weight: .medium)).padding(.horizontal, 7).padding(.vertical, 3)
                 .fixedSize().background(.regularMaterial, in: Capsule())
                 .offset(y: 23).opacity(state.outside ? 1 : 0)
@@ -220,7 +305,6 @@ struct CardCommands: View {
 
     var pinAction: Action? = nil
     var includeOriginal = true
-    var fromCapsule = false
 
     struct Action: Identifiable {
         let id: String
@@ -249,8 +333,7 @@ struct CardCommands: View {
     var delete: Action {
         let owner = model.capsuleOwner(id)
         return Action(id: model.deleteTaskLabel) {
-            if fromCapsule { model.scheduleCapsuleTrash(id, owner: owner) }
-            else { model.moveCardToTrash(owner) }
+            model.scheduleCardTrash(id, owner: owner)
         }
     }
 
@@ -343,7 +426,7 @@ struct WindowDragArea: NSViewRepresentable {
         private(set) var dragPreviewPanel: NSPanel?
         private var activeDrop: TaskDropHandler?
         var outsideDropArmed: Bool { previewState.outside }
-        var closeArmed: Bool { previewState.closing }
+        var closeArmed: Bool { previewState.intent == .close }
         private var previewState = TaskDragPreviewState()
         private weak var compactSource: TaskDragSourceMarker.Marker?
         private let previewMotion = CalmMotionDriver()
@@ -382,7 +465,7 @@ struct WindowDragArea: NSViewRepresentable {
             if activeDrop != nil {
                 if firstDrag { beginPreview(at: startPoint) }
                 if let source = compactSource { dragPosition?(source.convert(event.locationInWindow, from: nil)) }
-                updateIntent(isOutsideDrop(event) ? TaskDropIntent(event.modifierFlags) : nil)
+                updateIntent(isOutsideDrop(event) ? CardModifierAction(event.modifierFlags) : nil)
                 positionPreview(at: NSPoint(x: previewHome.x + dx, y: previewHome.y + dy))
                 setDragCursor(.closedHand)
                 return
@@ -394,13 +477,13 @@ struct WindowDragArea: NSViewRepresentable {
             }
             window.setFrameOrigin(NSPoint(x: startOrigin.x + dx, y: startOrigin.y + dy))
         }
-        private func updateIntent(_ intent: TaskDropIntent?) {
+        private func updateIntent(_ intent: CardModifierAction?) {
             guard previewState.intent != intent else { return }
             previewState.intent = intent
             dragPreviewPanel?.contentView?.needsDisplay = true
         }
         override func flagsChanged(with event: NSEvent) {
-            if startPoint != nil, outsideDropArmed { updateIntent(TaskDropIntent(event.modifierFlags)) }
+            if startPoint != nil, outsideDropArmed { updateIntent(CardModifierAction(event.modifierFlags)) }
             super.flagsChanged(with: event)
         }
         func isOutsideDrop(_ event: NSEvent) -> Bool {
@@ -420,7 +503,7 @@ struct WindowDragArea: NSViewRepresentable {
                    source.reorder?(source.convert(event.locationInWindow, from: nil)) == true {
                     clearPreview()
                 } else {
-                    finishPreview(drop: drop, intent: TaskDropIntent(event.modifierFlags))
+                    finishPreview(drop: drop, intent: CardModifierAction(event.modifierFlags))
                 }
                 return
             }
@@ -537,7 +620,7 @@ struct WindowDragArea: NSViewRepresentable {
             content.cardCenter = NSPoint(x: card.x - origin.x, y: card.y - origin.y)
             content.displacement = NSSize(width: card.x - previewHome.x, height: card.y - previewHome.y)
         }
-        private func finishPreview(drop: NSPoint?, intent: TaskDropIntent = .detach) {
+        private func finishPreview(drop: NSPoint?, intent: CardModifierAction = .standard) {
             let action = activeDrop
             activeDrop = nil
             if let drop {

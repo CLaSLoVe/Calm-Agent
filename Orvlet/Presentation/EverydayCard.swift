@@ -52,5 +52,6 @@ extension AppModel {
             persistTaskShelf()
         }
         presentNewTask(id, request: request, nextUse: .choose)
+        await floatingWindows.waitForInitialLayout(id)
     }
 }
