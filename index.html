@@ -5,25 +5,23 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#fff6ef">
   <title>Ferrila — A calm agent for your Mac</title>
-  <meta name="description" content="Turn a request into a working desktop card. Keep your tools beside your work, change them with a sentence and use them again on your Mac.">
+  <meta name="description" content="See Ferrila build a floating formula converter beside PowerPoint, refine it with a reply and look up a source while you keep working.">
   <link rel="canonical" href="https://claslove.github.io/Calm-Agent/">
   <link rel="alternate" hreflang="zh-Hans" href="https://claslove.github.io/Calm-Agent/?lang=zh">
   <link rel="alternate" hreflang="en" href="https://claslove.github.io/Calm-Agent/?lang=en">
   <meta property="og:title" content="Ferrila — A calm agent for your Mac">
-  <meta property="og:description" content="Tell Ferrila what you need and get an interactive card you can keep on your desktop.">
+  <meta property="og:description" content="Build and refine tools right beside your work. Watch Ferrila help make a presentation on Mac.">
   <meta property="og:image" content="https://claslove.github.io/Calm-Agent/media/ferrila.png">
   <meta property="og:image:alt" content="Ferrila sitting at a laptop with a cup of tea">
   <meta property="og:url" content="https://claslove.github.io/Calm-Agent/">
   <meta property="og:type" content="website">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="media/mark.svg" type="image/svg+xml">
-  <link rel="preload" as="image" href="media/ferrila.png">
   <script>
     const language = new URLSearchParams(location.search).get('lang');
     if (language === 'zh' || (language !== 'en' && /^zh/i.test(navigator.language))) {
       document.documentElement.lang = 'zh-Hans';
     }
-    document.documentElement.classList.add('js');
   </script>
   <link rel="stylesheet" href="site.css">
   <script defer src="site.js"></script>
@@ -32,10 +30,10 @@
   <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" width="0" height="0" class="symbols">
     <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V15"/></symbol>
     <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.3"/><ellipse cx="12" cy="12" rx="4.3" ry="9.3"/><path d="M3 12h18"/></symbol>
-    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
-    <symbol id="palette" viewBox="0 0 24 24"><path d="M21.5 12c0 3-2.1 4.5-5.1 4.5h-1.8a1.9 1.9 0 0 0-1.7 2.8c.9 1.7-.7 2.3-1.9 2.2A9.5 9.5 0 1 1 21.5 12Z"/><path stroke-width="2.7" d="M7 13h.01M9 8.4h.01M14 7.5h.01M17 11.5h.01"/></symbol>
-    <symbol id="timer" viewBox="0 0 24 24"><circle cx="12" cy="14" r="8"/><path d="M12 14l3-4M10 2h4m-2 0v3m6 3 2-2"/></symbol>
-    <symbol id="list" viewBox="0 0 24 24"><path d="m3 6 1.5 1.5L7 4.8M11 6h10M3 12l1.5 1.5L7 10.8M11 12h10M11 18h10"/><circle cx="5" cy="18.3" r="1.9"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.75"/><path d="M10 8.6 15.4 12 10 15.4Z" fill="currentColor" stroke-width="1.4"/></symbol>
+    <symbol id="zoom" viewBox="0 0 24 24"><path d="M14.5 4H20v5.5M20 4l-6.5 6.5M9.5 20H4v-5.5M4 20l6.5-6.5"/></symbol>
+    <symbol id="last" viewBox="0 0 24 24"><path d="m5 5 10 7-10 7zM19 5v14"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></symbol>
     <symbol id="refresh" viewBox="0 0 24 24"><path d="M3.5 10a8.5 8.5 0 1 1 .8 6M3.5 4.5V10H9"/></symbol>
     <symbol id="add" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
   </svg>
@@ -44,7 +42,7 @@
     <header class="wrap">
       <a class="wordmark" href="#top"><img src="media/mark.svg" width="34" height="34" alt="">Ferrila</a>
       <nav>
-        <a href="#cards" class="wide"><span lang="en">How it works</span><span lang="zh">卡片体验</span></a>
+        <a href="#cards" class="wide"><span lang="en">How it works</span><span lang="zh">功能演示</span></a>
         <a href="#start"><span lang="en">Get started</span><span lang="zh">开始使用</span></a>
         <!-- GitHub mark by GitHub, Inc. See media/github-mark-LICENSE.txt -->
         <a class="github" href="https://github.com/CLaSLoVe/Calm-Agent" aria-label="GitHub"><svg aria-hidden="true" focusable="false" fill="currentColor" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"/></svg><span>GitHub</span></a>
@@ -52,83 +50,109 @@
       </nav>
     </header>
 
-    <section class="hero wrap" aria-labelledby="intro">
-      <div class="landscape" aria-hidden="true">
-        <img src="media/ferrila.png" alt="" width="2172" height="724" fetchpriority="high">
-        <svg class="glints" viewBox="0 0 87 76" fill="currentColor">
-          <path d="M35 14C36 28 39 32 50 34C39 36 36 41 35 55C33 41 30 36 19 34C30 32 33 28 35 14Z"/>
-          <path d="M65 0Q66 12 74 13Q66 14 65 26Q63 14 55 13Q63 12 65 0M10 54Q11 64 18 65Q11 66 10 76Q9 66 2 65Q9 64 10 54"/>
-        </svg>
-      </div>
-      <div class="intro">
-        <h1 id="intro"><span lang="en">A <em>calm</em> agent<br>for your Mac.</span><span lang="zh">在 Mac 上，<br><em>一句话</em>做个工具</span></h1>
-        <p class="lede" lang="en">Ask Ferrila to find a source or build a tool. It works in the background and turns the result into a desktop card you can use and refine.</p>
-        <p class="lede" lang="zh">AI 助手菲莉拉在后台查资料、做工具。结果收在屏幕边缘的卡片里，点开就能用，想改就接着说。</p>
+    <section class="hero story wrap" aria-labelledby="intro">
+      <div class="copy">
+        <h1 id="intro"><span lang="en">Make the tool<br><em>you need.</em></span><span lang="zh">一句话，做个<br><em>趁手的工具。</em></span></h1>
+        <p lang="en">Press <kbd>⌥</kbd> <kbd>Space</kbd> on your Mac and describe what you need. Ferrila builds a tool right beside your work, like this formula converter for PowerPoint.</p>
+        <p lang="zh">在 Mac 上按 <kbd>⌥</kbd> <kbd>空格</kbd>，告诉 AI 助手菲莉拉你需要什么。比如做幻灯片时，让它在 PowerPoint 旁生成一个公式转换器。</p>
         <div class="actions">
           <a class="cta" href="https://github.com/CLaSLoVe/Calm-Agent/releases/download/v1.14.4/Ferrila-WebKit-1.14.4-55.zip">
             <svg class="icon" aria-hidden="true"><use href="#download"/></svg>
             <span lang="en">Download for Mac</span><span lang="zh">下载 Mac 版</span>
           </a>
-          <a class="try" href="#cards"><span lang="en">Try a card</span><span lang="zh">试试卡片</span><svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+          <a class="watch" href="media/ferrila-film.mp4" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#play"/></svg><span lang="en">Watch demo</span><span lang="zh">完整演示</span><time datetime="PT2M10S">2:10</time></a>
         </div>
         <p class="compat"><a href="https://github.com/CLaSLoVe/Calm-Agent/releases/tag/v1.14.4">v1.14.4</a> · macOS 14+ · <span lang="en">Apple silicon &amp; Intel</span><span lang="zh">Apple 芯片和 Intel</span></p>
       </div>
+      <figure class="clip" id="create">
+        <figcaption>
+          <span class="prompt"><span lang="en">“Make a LaTeX to SVG tool.”</span><span lang="zh">「做个 LaTeX 转 SVG 的工具。」</span></span>
+          <button type="button" class="toggle" aria-controls="create-image">
+            <span class="result"><svg class="icon" aria-hidden="true"><use href="#last"/></svg><span lang="en">Result</span><span lang="zh">看结果</span></span>
+            <span class="replay"><svg class="icon" aria-hidden="true"><use href="#refresh"/></svg><span lang="en">Replay</span><span lang="zh">重播</span></span>
+          </button>
+          <a class="expand" href="media/ferrila-create.gif" aria-label="Enlarge" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#zoom"/></svg></a>
+        </figcaption>
+        <a class="scene" href="media/ferrila-create.gif" aria-haspopup="dialog" tabindex="-1">
+          <picture>
+            <source media="(prefers-reduced-motion: reduce)" srcset="media/create-result.png">
+            <img id="create-image" src="media/ferrila-create.gif" width="960" height="480" fetchpriority="high"
+              alt="A TeX to SVG converter appears beside a PowerPoint slide after a single request." data-zh="输入一句话，幻灯片旁出现了带输入框和预览区的公式转换器。">
+          </picture>
+        </a>
+      </figure>
     </section>
   </div>
 
   <main>
-    <section class="examples wrap" id="cards" aria-labelledby="cards-title">
-      <div class="prompts">
-        <h2 id="cards-title"><span lang="en">What would you like<br>to make?</span><span lang="zh">你想做个什么工具？</span></h2>
-        <p lang="en">Press <kbd>⌥</kbd> <kbd>Space</kbd> on your Mac and describe a tool. Try a few sample cards right here.</p>
-        <p lang="zh">在 Mac 上按 <kbd>⌥</kbd> <kbd>空格</kbd>，说说想要的工具。也可以先在这里试试这几张示例卡片。</p>
-        <div class="requests" role="group" aria-labelledby="cards-title">
-          <button aria-pressed="true" aria-controls="colors"><svg class="icon" aria-hidden="true"><use href="#palette"/></svg><span lang="en">Make a sunset color palette</span><span lang="zh">配一组日落的颜色</span><svg class="icon hint" aria-hidden="true"><use href="#arrow"/></svg></button>
-          <button aria-pressed="false" aria-controls="focus"><svg class="icon" aria-hidden="true"><use href="#timer"/></svg><span lang="en">Help me focus for 25 minutes</span><span lang="zh">帮我专注 25 分钟</span><svg class="icon hint" aria-hidden="true"><use href="#arrow"/></svg></button>
-          <button aria-pressed="false" aria-controls="packing"><svg class="icon" aria-hidden="true"><use href="#list"/></svg><span lang="en">Make a weekend packing list</span><span lang="zh">列一份周末出行清单</span><svg class="icon hint" aria-hidden="true"><use href="#arrow"/></svg></button>
+    <div class="wrap" id="cards">
+      <section class="story reverse" aria-labelledby="refine-title">
+        <div class="copy">
+          <h2 id="refine-title"><span lang="en">Refine it with a reply.<br><em>Use it again.</em></span><span lang="zh">想改哪里，<br><em>接着说就好。</em></span></h2>
+          <p lang="en">Reply to the same card. The editor gets a larger input and a live preview. Paste the first formula into your slide, then use the same tool for the next one.</p>
+          <p lang="zh">回复这张卡片，输入框变大了，还多了实时预览。把排好的公式贴进幻灯片。再来一条？用同一个转换器就行。</p>
         </div>
-      </div>
+        <figure class="clip" id="refine">
+          <figcaption>
+            <span class="prompt"><span lang="en">“Make it prettier.”</span><span lang="zh">「把它改得好看一点。」</span></span>
+            <button type="button" class="toggle" aria-controls="refine-image">
+              <span class="result"><svg class="icon" aria-hidden="true"><use href="#last"/></svg><span lang="en">Result</span><span lang="zh">看结果</span></span>
+              <span class="replay"><svg class="icon" aria-hidden="true"><use href="#refresh"/></svg><span lang="en">Replay</span><span lang="zh">重播</span></span>
+            </button>
+            <a class="expand" href="media/ferrila-refine.gif" aria-label="Enlarge" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#zoom"/></svg></a>
+          </figcaption>
+          <a class="scene" href="media/ferrila-refine.gif" aria-haspopup="dialog" tabindex="-1">
+            <picture>
+              <source media="(prefers-reduced-motion: reduce)" srcset="media/refine-result.png">
+              <img id="refine-image" src="media/ferrila-refine.gif" width="960" height="480" loading="lazy"
+                alt="The converter gets a new layout and typesets two equations for the same slide." data-zh="同一个转换器换了布局，先后将两条公式排版，复制进同一页幻灯片。">
+            </picture>
+          </a>
+        </figure>
+      </section>
 
-      <div class="desktop">
-        <div class="sun"></div>
-        <svg class="hills" preserveAspectRatio="none" viewBox="0 0 600 260" aria-hidden="true">
-          <path fill="#e5ab86" d="M0 14Q60 46 111 92T216 126C289 112 309 166 384 128S533 55 600 55V260H0Z"/>
-          <path fill="#c77b5a" d="M0 133Q78 70 151 95C264 130 241 214 399 158Q534 109 600 38V260H0Z"/>
-          <path fill="#9d6456" d="M0 78C89 104 87 153 247 162S478 240 600 112V260H0Z"/>
-          <path fill="#693f3d" d="M0 206Q37 158 107 172C195 183 210 244 342 208S501 165 600 181V260H0Z"/>
+      <section class="story" aria-labelledby="source-title">
+        <div class="copy">
+          <h2 id="source-title"><span lang="en">Keep writing.<br><em>Let Ferrila look it up.</em></span><span lang="zh">你继续排版，<br><em>它去找出处。</em></span></h2>
+          <p lang="en">Paste a claim into Ferrila and go back to your slides. While you adjust the layout, Ferrila finds the paper and brings back a citation and a link to the original.</p>
+          <p lang="zh">把要核实的句子粘贴到指令栏，就能回去接着做幻灯片。菲莉拉在后台查找论文，带回作者、标题和原文链接，方便你核对和引用。</p>
+        </div>
+        <figure class="clip" id="source">
+          <figcaption>
+            <span class="prompt"><span lang="en">“Which paper is this claim from?”</span><span lang="zh">「这句话出自哪篇论文？」</span></span>
+            <button type="button" class="toggle" aria-controls="source-image">
+              <span class="result"><svg class="icon" aria-hidden="true"><use href="#last"/></svg><span lang="en">Result</span><span lang="zh">看结果</span></span>
+              <span class="replay"><svg class="icon" aria-hidden="true"><use href="#refresh"/></svg><span lang="en">Replay</span><span lang="zh">重播</span></span>
+            </button>
+            <a class="expand" href="media/ferrila-source.gif" aria-label="Enlarge" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#zoom"/></svg></a>
+          </figcaption>
+          <a class="scene" href="media/ferrila-source.gif" aria-haspopup="dialog" tabindex="-1">
+            <picture>
+              <source media="(prefers-reduced-motion: reduce)" srcset="media/source-result.png">
+              <img id="source-image" src="media/ferrila-source.gif" width="960" height="480" loading="lazy"
+                alt="Ferrila returns a paper title, authors, year and a link to the source." data-zh="菲莉拉找到相关论文，给出作者、题目、年份和原文链接。">
+            </picture>
+          </a>
+        </figure>
+      </section>
+    </div>
+
+    <section class="film" id="film" aria-labelledby="film-title">
+      <div class="landscape" aria-hidden="true">
+        <img src="media/ferrila.png" alt="" width="2172" height="724" loading="lazy">
+        <svg class="glints" viewBox="0 0 87 76" fill="currentColor">
+          <path d="M35 14C36 28 39 32 50 34C39 36 36 41 35 55C33 41 30 36 19 34C30 32 33 28 35 14Z"/>
+          <path d="M65 0Q66 12 74 13Q66 14 65 26Q63 14 55 13Q63 12 65 0M10 54Q11 64 18 65Q11 66 10 76Q9 66 2 65Q9 64 10 54"/>
         </svg>
-        <section class="sample" id="colors" aria-labelledby="colors-label">
-          <div class="bar">
-            <h3 id="colors-label"><svg class="icon" aria-hidden="true"><use href="#palette"/></svg><span lang="en">Sunset palette</span><span lang="zh">日落色板</span></h3>
-            <button id="shuffle"><svg class="icon" aria-hidden="true"><use href="#refresh"/></svg><span lang="en">New colors</span><span lang="zh">换一组</span></button>
-          </div>
-          <div class="swatches"></div>
-          <p class="help" role="status" id="copy-status"><span lang="en">Select a color to copy its hex code.</span><span lang="zh">点击颜色，复制色值。</span></p>
-        </section>
-        <section class="sample" id="focus" aria-labelledby="timer-label" hidden>
-          <div class="bar">
-            <h3 id="timer-label"><svg class="icon" aria-hidden="true"><use href="#timer"/></svg><span lang="en">Focus timer</span><span lang="zh">专注计时</span></h3>
-            <button id="reset-time"><svg class="icon" aria-hidden="true"><use href="#refresh"/></svg><span lang="en">Reset</span><span lang="zh">重置</span></button>
-          </div>
-          <div class="countdown" role="timer">25:00</div>
-          <div class="meter"><span></span></div>
-          <button id="run-timer" class="small-cta"><span lang="en">Start</span><span lang="zh">开始</span></button>
-        </section>
-        <section class="sample" id="packing" aria-labelledby="packing-label" hidden>
-          <div class="bar">
-            <h3 id="packing-label"><svg class="icon" aria-hidden="true"><use href="#list"/></svg><span lang="en">Weekend trip</span><span lang="zh">周末出行</span></h3>
-            <button id="reset-list"><svg class="icon" aria-hidden="true"><use href="#refresh"/></svg><span lang="en">Reset</span><span lang="zh">重置</span></button>
-          </div>
-          <div class="tasks">
-            <label><input type="checkbox"><span lang="en">Phone charger</span><span lang="zh">手机充电器</span></label>
-            <label><input type="checkbox"><span lang="en">Toothbrush</span><span lang="zh">牙刷</span></label>
-            <label><input type="checkbox"><span lang="en">A change of clothes</span><span lang="zh">换洗衣物</span></label>
-          </div>
-          <form class="entry">
-            <input type="text" id="item" maxlength="72" autocomplete="off" required aria-label="Add an item" placeholder="Add an item">
-            <button type="submit" aria-label="Add"><svg class="icon" aria-hidden="true"><use href="#add"/></svg></button>
-          </form>
-        </section>
+      </div>
+      <div class="wrap">
+        <div class="copy">
+          <h2 id="film-title"><span lang="en">One deck, from the<br>first slide to the last.</span><span lang="zh">从第一页，<br>到放映那一刻。</span></h2>
+          <p lang="en">See how the pieces fit together. Music and a focus timer keep running as you find a citation, typeset equations and drag screenshots from a shelf you just made.</p>
+          <p lang="zh">音乐和专注计时在后台继续。查完文献、排好公式，再让菲莉拉做个图片架，把刚截好的图拖进幻灯片。</p>
+          <div class="actions"><a class="watch" href="media/ferrila-film.mp4" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#play"/></svg><span lang="en">Watch demo</span><span lang="zh">完整演示</span><time datetime="PT2M10S">2:10</time></a></div>
+          <p class="note"><span lang="en">Simulated desktop demo by Dian Jin. GIFs are sped up.</span><span lang="zh">Dian Jin 制作的模拟桌面演示，动图已加速。</span></p>
+        </div>
       </div>
     </section>
 
@@ -154,13 +178,13 @@
         </details>
         <details>
           <summary><span lang="en">How do I use and change a card?</span><span lang="zh">如何操作和修改卡片？</span><svg class="icon" aria-hidden="true"><use href="#add"/></svg></summary>
-          <p lang="en">Click a capsule at the edge of the screen to open it. Drag the card out to keep it beside your work. Reply to that card to change it, for example, “Add a break after each session.” The title bar shows when the edit is ready.</p>
-          <p lang="zh">点击屏幕边缘的胶囊展开卡片，拖出来就能独立悬浮。想修改时，直接在原卡片下追问，比如「每次专注结束，提醒我休息一下」。标题栏会显示修改进度和完成状态。</p>
+          <p lang="en">Click a capsule at the edge of the screen to open it. Drag the card out to keep it beside your work. Reply to that card to change it, for example, “Make the preview larger.” The title bar shows when the edit is ready.</p>
+          <p lang="zh">点击屏幕边缘的胶囊展开卡片，拖出来就能独立悬浮。想修改时，直接在原卡片下追问，比如「把公式预览区再放大一点」。标题栏会显示修改进度和完成状态。</p>
         </details>
         <details>
           <summary><span lang="en">Where does my data go? What costs money?</span><span lang="zh">数据存在哪里？使用时会产生费用吗？</span><svg class="icon" aria-hidden="true"><use href="#add"/></svg></summary>
-          <p lang="en">The examples on this page run in your browser. The Mac app saves cards and conversations on your Mac and sends relevant context to your chosen model provider. Background suggestions and memory updates can also incur API fees. Your API key is stored locally in a plain-text file accessible to your user account. Read the <a href="https://github.com/CLaSLoVe/Calm-Agent/blob/main/PRIVACY.md">privacy notes</a>.</p>
-          <p lang="zh">网页示例在浏览器中运行。Mac 版把卡片和对话保存在本机，处理任务时会把相关内容发送给你配置的模型服务。后台预判和记忆整理也可能产生 API 费用。密钥以明文保存在仅当前用户可读写的本地文件中。<a href="https://github.com/CLaSLoVe/Calm-Agent/blob/main/PRIVACY.md">查看隐私说明</a></p>
+          <p lang="en">The Mac app saves cards and conversations on your Mac and sends relevant context to your chosen model provider. Background suggestions and memory updates can also incur API fees. Your API key is stored locally in a plain-text file accessible to your user account. Read the <a href="https://github.com/CLaSLoVe/Calm-Agent/blob/main/PRIVACY.md">privacy notes</a>.</p>
+          <p lang="zh">Mac 版把卡片和对话保存在本机，处理任务时会把相关内容发送给你配置的模型服务。后台预判和记忆整理也可能产生 API 费用。密钥以明文保存在仅当前用户可读写的本地文件中。<a href="https://github.com/CLaSLoVe/Calm-Agent/blob/main/PRIVACY.md">查看隐私说明</a></p>
         </details>
       </div>
     </section>
@@ -172,5 +196,34 @@
     <a href="https://github.com/CLaSLoVe/Calm-Agent/blob/main/PRIVACY.md"><span lang="en">Privacy</span><span lang="zh">隐私说明</span></a>
     <a href="https://github.com/CLaSLoVe/Calm-Agent">GitHub</a>
   </footer>
+
+  <dialog id="viewer" aria-labelledby="viewer-title">
+    <header>
+      <h2 id="viewer-title"></h2>
+      <button class="close" aria-label="Close" autofocus><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button>
+    </header>
+    <div id="enlarged"></div>
+    <div id="movie" hidden>
+      <video controls playsinline preload="none" aria-labelledby="viewer-title">
+        <track kind="captions" src="media/en.vtt" srclang="en" label="English">
+        <track kind="captions" src="media/zh.vtt" srclang="zh" label="简体中文">
+      </video>
+      <div class="chapters" role="group" aria-label="Chapters">
+        <button data-start="0"><time>0:00</time><span lang="en">Start</span><span lang="zh">开始</span></button>
+        <button data-start="18.3"><time>0:18</time><span lang="en">Find a source</span><span lang="zh">查出处</span></button>
+        <button data-start="37.7"><time>0:38</time><span lang="en">Build a tool</span><span lang="zh">做工具</span></button>
+        <button data-start="55"><time>0:55</time><span lang="en">Refine &amp; reuse</span><span lang="zh">修改和复用</span></button>
+        <button data-start="79.95"><time>1:20</time><span lang="en">Image shelf</span><span lang="zh">图片架</span></button>
+        <button data-start="117.1"><time>1:57</time><span lang="en">Present</span><span lang="zh">放映</span></button>
+      </div>
+      <p class="trouble" hidden><span lang="en">Unable to play here.</span><span lang="zh">播放器无法播放。</span> <a href="media/ferrila-film.mp4"><span lang="en">Open the video</span><span lang="zh">直接打开视频</span></a></p>
+      <details class="credits">
+        <summary><span lang="en">Film notes &amp; credits</span><span lang="zh">影片说明与署名</span></summary>
+        <p lang="en">A simulated desktop session by Dian Jin. Timing has been edited. Music by clas233, a lo-fi arrangement of <cite>Cloud</cite> made with Suno.</p>
+        <p lang="zh">Dian Jin 制作的模拟桌面演示，操作时长经过剪辑。音乐为 clas233 使用 Suno 改编的《Cloud》Lo-fi 版。</p>
+        <p><span lang="en">Freesound samples</span><span lang="zh">Freesound 音效</span> (<a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>) · <a href="https://freesound.org/people/Vtrmrll/sounds/700412/">Vtrmrll</a> <span lang="en">typing</span><span lang="zh">键盘</span> · <a href="https://freesound.org/people/aphom000/sounds/687107/">aphom000</a> <span lang="en">mouse</span><span lang="zh">鼠标</span> · <a href="https://freesound.org/people/PanPiper5/sounds/659909/">PanPiper5</a> <span lang="en">kalimba</span><span lang="zh">拇指琴</span></p>
+      </details>
+    </div>
+  </dialog>
 </body>
 </html>
