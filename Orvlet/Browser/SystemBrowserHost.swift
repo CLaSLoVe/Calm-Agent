@@ -29,7 +29,6 @@ struct SystemBrowserApplication {
     let name: String
     let executable: URL
     let userData: URL
-    // Branded Chrome removed command-line unpacked extension loading in version 137.
     var supportsExtensionImport: Bool { id != "com.google.Chrome" }
 
     @MainActor static func current() -> Self? {
@@ -45,7 +44,6 @@ struct SystemBrowserApplication {
     }
 }
 
-/// A private browser process, never the user's running browser or its profile.
 @MainActor
 final class SystemBrowserHost {
     let native: Bool
@@ -86,7 +84,7 @@ final class SystemBrowserHost {
             let marker = root.appendingPathComponent(".orvlet-profile")
             if fm.fileExists(atPath: root.path), !fm.fileExists(atPath: marker.path),
                 !(try fm.contentsOfDirectory(atPath: root.path)).isEmpty {
-                throw AppError.message("This folder is not an Orvlet browser profile.")
+                throw AppError.message("This folder is not a Ferrila browser profile.")
             }
             try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try Data("Orvlet native Chromium profile\n".utf8).write(to: marker)
@@ -95,7 +93,7 @@ final class SystemBrowserHost {
             return url
         }
         guard !SystemBrowserApplication.sandboxed else {
-            throw AppError.message("Default browser needs the Orvlet-Browser build. This sandboxed build supports Built-in.")
+            throw AppError.message("Default browser needs the Ferrila-Browser build. This sandboxed build supports Built-in.")
         }
         guard !closing else { throw AppError.message("The private browser is closing. Try again shortly.") }
         guard !importing else { throw AppError.message("Finish importing browser data before opening a new page.") }
@@ -123,11 +121,10 @@ final class SystemBrowserHost {
                 do { try fm.moveItem(at: pendingImport, to: root) }
                 catch { if existed { try? fm.moveItem(at: backup, to: root) }; throw error }
             }
-            // A caller cannot accidentally point automation at an ordinary browser profile.
             let marker = root.appendingPathComponent(".orvlet-profile")
             if fm.fileExists(atPath: root.path), !fm.fileExists(atPath: marker.path) {
                 guard (try fm.contentsOfDirectory(atPath: root.path)).isEmpty else {
-                    throw AppError.message("This folder is not an Orvlet browser profile.")
+                    throw AppError.message("This folder is not a Ferrila browser profile.")
                 }
             }
             try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -219,9 +216,6 @@ final class SystemBrowserHost {
         guard let profile = targets.first(where: { $0["type"] as? String == "page" })?["browserContextId"] as? String else {
             throw AppError.message("The private browser profile could not be identified.")
         }
-        // Give each task its own virtual window in the windowless browser. A
-        // never-activated background tab can defer media and compositor work.
-        // These are not desktop windows: the owned process is always headless.
         let result = try await control.call("Target.createTarget", ["url": "about:blank", "newWindow": true,
             "background": true, "browserContextId": profile])
         guard let id = result["targetId"] as? String else {
@@ -266,7 +260,6 @@ final class SystemBrowserHost {
         log = nil
     }
 
-    /// Let Chromium flush cookies and extension state before normal app termination.
     func shutdown() async {
         guard !closing else { return }
         closing = true
@@ -281,8 +274,6 @@ final class SystemBrowserHost {
             let control = BrowserDevTools(url: browserSocket, session: http)
             _ = try? await control.call("Browser.close", timeout: .seconds(3))
             control.close()
-            // Extension workers and multiple task windows may take several
-            // seconds to flush cookies. Do not kill a normal close after 2 s.
             for _ in 0..<200 {
                 if process?.isRunning != true { break }
                 try? await Task.sleep(for: .milliseconds(50))
@@ -314,7 +305,6 @@ final class SystemBrowserHost {
     }
 }
 
-/// Request IDs and bounded continuations keep cancellation and process loss local to a task.
 @MainActor
 final class BrowserDevTools {
     private let socket: URLSessionWebSocketTask

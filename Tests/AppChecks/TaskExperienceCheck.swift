@@ -30,7 +30,8 @@
                 !model.busy && !model.shellExpanded && model.hasUnreadReply
                     && model.messages.last?.text == "Background reply",
                 "Background completion leaves a quiet unread result without reopening the interface")
-            model.openComposerOrUnreadReply()
+            model.openLatestUnreadReply()
+            try await GoalProtocolCheck.waitFor { !model.hasUnreadReply }
             try check(!model.hasUnreadReply, "Reopening input reads the result and clears its indicator")
             model.selectChat(false, restoreFocus: false)
             model.agent.completionOverride = nil
@@ -101,9 +102,9 @@
             try await SideScreenCheck.snapshot(delegate.panel, path: "/tmp/orvlet-live-reading-compact.png")
             let fits =
                 try await compact.evaluateJavaScript(
-                    "(()=>{const s=document.querySelector('#surface'),v=document.querySelector('[data-bind=value]'),r=v.getBoundingClientRect();return r.left>=26&&r.right<=innerWidth+1&&r.bottom<=innerHeight+1&&s.scrollWidth<=s.clientWidth&&parseFloat(getComputedStyle(v).fontSize)===12})()"
+                    "(()=>{const s=document.querySelector('#surface'),v=document.querySelector('[data-bind=value]'),r=v.getBoundingClientRect();return r.left>=26&&r.right<=innerWidth+1&&r.bottom<=innerHeight+1&&s.scrollWidth<=s.clientWidth&&parseFloat(getComputedStyle(v).fontSize)===13})()"
                 ) as? Bool
-            try check(fits == true, "Generated compact typography fits beside the host glyph without clipping")
+            try check(fits == true, "Authored compact typography fits beside the host glyph without clipping")
             let lightInk = try await compact.evaluateJavaScript("getComputedStyle(document.body).color") as? String
             model.settings.appearance = .dark
             try await pause()

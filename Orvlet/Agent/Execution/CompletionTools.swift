@@ -1,17 +1,37 @@
 import Foundation
 import WebKit
 
+struct TaskBlocker: LocalizedError {
+    let reason: String
+    var errorDescription: String? { reason }
+
+    @MainActor init(reply: String?) throws {
+        let text = (reply ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 360 else {
+            throw ToolArgumentError(path: "$.reply", issue: "Explain which requested operation is unavailable and why in the user's language, within 360 characters. Protect private values and omit technical traces.")
+        }
+        reason = text
+    }
+}
+
 @MainActor
 extension AgentController {
+    func completionNeedsPage(_ input: [String:Any]) -> Bool {
+        switch input["outcome"] as? String {
+        case "page_ready", "media_playing", "video_playing", "media_paused": return true
+        case "task_ready": return requestIntent.playbackIntent == "play" || model.activeRequest?.expectsPlayback == true
+        default: return false
+        }
+    }
+
     func executeCompletionTool(_ name: String, _ input: [String: Any], revision: Int) async throws -> [String: Any] {
         switch name {
+        case "handoff_codex": return try await handOffToCodex(input)
         case "finish":
+            if executionLedger.awaitingReceipt { throw EffectUnconfirmed() }
             if RequestRun.current?.awaitingPresentation == true,
                 !["blocked", "needs_input"].contains(input["outcome"] as? String ?? "") {
                 throw AppError.message("Verified results are retained independently. Present the requested interaction with present_results before completing delivery.")
-            }
-            if ["blocked", "needs_input"].contains(input["outcome"] as? String ?? ""), recovery.needsAlternativeSource {
-                throw AppError.message("Only one data route has failed. Try a different endpoint/provider or inspect an accessible page before stopping. Source availability is internal recovery work, not missing user input.")
             }
             if input["outcome"] as? String == "needs_input" {
                 let question = (input["reply"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -22,40 +42,32 @@ extension AgentController {
                             "ask one concise question (at most 160 characters) limited to essential missing information"
                     )
                 }
-                if !checkedStandaloneMeaning, currentRequest.count <= 160, model.activeRequest?.owner == nil,
-                    !attemptedTaskWork, !operatedPage, RequestRun.current?.assignment == nil {
-                    checkedStandaloneMeaning = true
-                    if let key = try? await model.loadModelKey(for: requestConnection),
-                        let reading = try? await standaloneReading(currentRequest, key: key) {
-                        try Task.checkCancellation()
-                        guard revision == steeringRevision else { return ["superseded": true] }
-                        return ["status": "continue", "possibleMeaning": reading,
-                            "next": "Check this interpretation against the request. If a local tool can support the human’s own next action with the supplied information, create it. For a one-off question give the answer. Ask only for information essential to executing the actual request."]
-                    }
-                }
+                let options = try DialogueChoice.decodeOptions(input)
                 replyKind = .needsInput
-                verifyEffect(question, needsInput: true)
+                verifyEffect(question, needsInput: true, options: options)
                 return ["status": "needs_clarification", "verified": false]
             }
-            if requestIntent.isNative {
+            if input["outcome"] as? String == "verified" {
+                guard let proof = executionLedger.verificationForFinish, !proof.needsInput,
+                      !requestIntent.requiresFreshData || freshSourceLoaded else {
+                    throw ToolArgumentError(path:"$.outcome",issue:"No current verified delivery. Complete the outstanding step before finishing.")
+                }
+                verifyEffect(proof.reply)
+                return ["verified":true]
+            }
+            if requestIntent.isNative && input["outcome"] as? String != "blocked" {
                 throw AppError.message(
-                    "Local requests finish only through their native action or calendar_clarify, never through finish.")
+                    "A successful action needs a verified native receipt. Use needs_input for unresolved questions.")
             }
             let outcome = input["outcome"] as? String ?? ""
             if outcome == "blocked" {
-                if let tool = recovery.lastTool, recovery.awaitingAlternative || !recovery.switched, ["query_api", "build_data_tool", "read_value", "inspect_api", "compose_ui", "present_ui", "reuse_saved_ui", "navigate"].contains(tool) {
-                    throw AppError.message("A recoverable method failed. Try another source or capability before reporting a blocker.")
-                }
-                failureReason = input["reply"] as? String ?? "Unable to complete this page action."
-                return ["blocked": true]
+                let blocker = try TaskBlocker(reply: input["reply"] as? String)
+                throw blocker
             }
             if requestIntent.requiresFreshData && !freshSourceLoaded {
                 throw AppError.message(
                     "Refresh the source before reporting current external facts. A saved view or old observation is not fresh data."
                 )
-            }
-            if unresolvedCalendar {
-                throw AppError.message("The calendar action is not verified. Do not claim it succeeded.")
             }
             if requestIntent.playbackIntent == "pause" {
                 guard outcome == "media_paused" else {
@@ -74,19 +86,38 @@ extension AgentController {
                 guard requestIntent.placement?.layout.usesExistingCard != true else {
                     throw ToolArgumentError(path: "$.outcome", issue: "a change to a selected card needs an actual control or management action and its receipt before reporting success")
                 }
-                guard requestedDelivery != .card, RequestRun.current?.assignment == nil else {
+                guard requestedDelivery != .card else {
                     throw AppError.message("The requested card still needs to be created and verified.")
                 }
-                guard !recovery.requiresVerifiedResult, !attemptedTaskWork, !operatedPage, executionLedger.entries.isEmpty else {
-                    throw AppError.message(
-                        "An action was attempted. Verify its actual result instead of reporting an informational answer."
-                    )
+                guard var reply = input["reply"] as? String, !reply.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
+                    throw ToolArgumentError(path:"$.reply",issue:"Supply the actual answer in the conversation")
                 }
+                let refs = try observations.citedDocuments(in:reply,declared:input["references"] as? [[String:String]] ?? [],authored:input["authoredLinks"] as? [String] ?? [])
+                guard RequestRun.current?.submission != nil || !recovery.requiresVerifiedResult || (!refs.isEmpty && !executionLedger.hasEffects && !executionLedger.awaitingReceipt) else {
+                    throw ToolArgumentError(path:"$.references",issue:"A previous action needs verification. Only a read-only answer grounded in checked sources may close a recovered research step.")
+                }
+                for ref in refs {
+                    let cited=AnswerLinks.destinations(reply).map(AnswerLinks.key)
+                    if !reply.contains(ref.url), let url=URL(string:ref.url), !cited.contains(AnswerLinks.key(url)) {
+                        reply += "\n\n" + ref.url
+                    }
+                }
+                RequestRun.current?.answerReferences = refs
                 replyKind = .information
-                verifyEffect(input["reply"] as? String ?? "")
+                verifyAnswer(reply)
                 return ["answer": true, "verified": false]
             }
             if outcome == "task_ready" {
+                if let names = publishedFiles[activeTaskID], taskSurfaceReady,
+                   let card = model.sideTasks.first(where:{ $0.id == activeTaskID }), card.attachmentCollection == true {
+                    let attachments = model.attachments(for:card.id)
+                    for name in names {
+                        guard let item = attachments.first(where:{ $0.name == name }) else { throw PipelineFailure.targetUnavailable }
+                        _ = try model.attachmentURL(item)
+                    }
+                    verifyEffect(input["reply"] as? String ?? model.userText("文件已保存。","Files saved."))
+                    return ["verified":true,"files":names]
+                }
                 if let receipt = taskControlReceipt, receipt.taskID == activeTaskID,
                     model.sideTasks.contains(where: { $0.id == receipt.taskID })
                 {
@@ -95,8 +126,7 @@ extension AgentController {
                     return ["verified": true, "task_id": receipt.taskID.uuidString]
                 }
                 guard taskSurfaceReady,
-                    model.sideTasks.contains(where: { $0.id == activeTaskID && $0.taskSurface != nil }),
-                    !attemptedCode || codeReceipt != nil
+                    model.sideTasks.contains(where: { $0.id == activeTaskID && $0.taskSurface != nil })
                 else {
                     throw AppError.message("The task interface and calculation are not verified yet.")
                 }
@@ -138,6 +168,8 @@ extension AgentController {
             {
                 pendingSurface = reusablePlan(try await model.observation())
             }
+            let browser = model.browser
+            let navigation = browser.navigationGeneration
             var installedInterface = false
             if model.browser.waitingForInterface, outcome == "media_playing" || outcome == "video_playing" {
                 installedInterface = try await publishPendingSurface()
@@ -227,7 +259,20 @@ extension AgentController {
                     model.sideTasks[i].prefersSource = outcome == "video_playing" || model.surface.markup == nil
                 }
             }
-            if outcome != "answer" { model.upsertWebTask(model.surface, activate: true) }
+            guard model.browser === browser, !browser.disposed, browser.navigationGeneration == navigation else {
+                throw EffectUnconfirmed()
+            }
+            let id = browser.id
+            model.upsertWebTask(model.surface, activate: true)
+            guard model.sideTasks.contains(where: {
+                $0.id == id && $0.kind == .web && !$0.hidden && $0.terminalLabel == nil && $0.sourceURL == model.webURL
+            }) else { throw EffectUnconfirmed() }
+            if mediaOutcome {
+                ToolExecutionScope.current?.outcomes.append(.playback(id, navigation:navigation,
+                    generation:browser.playbackGeneration, playing:outcome != "media_paused"))
+            } else {
+                ToolExecutionScope.current?.outcomes.append(.presentation(id))
+            }
             verifyEffect(input["reply"] as? String ?? "Done.")
             return ["verified": true]
         default: throw AppError.message("Unsupported completion tool.")

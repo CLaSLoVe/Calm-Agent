@@ -19,16 +19,37 @@
     };
     walk(document); return all;
   };
-  const media = () => [...document.querySelectorAll('video,audio')].sort((a,b) => {
+  const youtubePlayer = () => /(^|\.)youtube\.com$/.test(location.hostname) ? document.getElementById('movie_player') : null;
+  const media = () => [...(youtubePlayer() || document).querySelectorAll('video,audio')].sort((a,b) => {
     const score = m => (visible(m) ? 32 : 0) + (m.controls ? 16 : 0) + (m.currentSrc ? 4 : 0) + (!m.paused && !m.ended ? 8 : 0) + (!m.muted && m.volume > 0 ? 16 : 0);
     return score(b) - score(a);
   })[0];
-  // Apply the envelope after the site's volume control, including on cross-origin media.
+  let previousRecording;
+  const startPlayback = async (m, player) => {
+    if (player) {
+      const previous = previousRecording?.deref();
+      if (previous && previous !== m && !previous.paused) previous.pause();
+      previousRecording = new WeakRef(m);
+    }
+    if (!m.paused && !m.ended) return m.readyState >= 2;
+    const events = new AbortController();
+    let timer;
+    try {
+      const started = new Promise(resolve => {
+        timer = setTimeout(() => resolve(false), 6000);
+        m.addEventListener('playing', () => resolve(true), {once:true, signal:events.signal});
+      });
+      const result = player?.playVideo ? player.playVideo() : m.play();
+      return await (result?.then ? Promise.race([result.then(() => true), started]) : started);
+    } finally {
+      clearTimeout(timer);
+      events.abort();
+    }
+  };
   const duckedMedia = new Map();
   let reminderMusicGain = 1, duckRevision = 0, gain = 1, rampTimer;
   const applyGain = (element, track) => {
     const output = track.native.get.call(element);
-    // Native media controls can set the volume without using the JS accessor.
     if (output !== track.output) track.volume = output;
     const next = track.volume * gain;
     if (output !== next) track.native.set.call(element, next);
@@ -112,7 +133,6 @@
     return (n===document.body?'body > ':'')+parts.join(' > ');
   };
   const readings = () => Object.fromEntries(readingBindings.map(b=>{let nodes;try{nodes=document.querySelectorAll(b.selector)}catch{return [b.key,'—']};return [b.key,nodes.length===1 ? readText(nodes[0]) || '—' : '—']}));
-  const youtubePlayer = () => /(^|\.)youtube\.com$/.test(location.hostname) ? document.getElementById('movie_player') : null;
   const unavailablePlayer = () => {
     if (location.hostname !== 'www.bilibili.com') return '';
     const player = document.getElementById('bilibili-player');
@@ -131,7 +151,6 @@
     const response = player?.getPlayerResponse?.();
     const sameVideo = !response?.videoDetails?.videoId || response.videoDetails.videoId === new URL(location.href).searchParams.get('v');
     const playerFailed = sameVideo && ((overlay && visible(overlay)) || ['ERROR','UNPLAYABLE'].includes(response?.playabilityStatus?.status));
-    // Network errors can affect every source. Only content failures belong in persistent memory.
     const playbackFailed = navigator.onLine !== false && mediaCode !== 2 && !adPlaying &&
       (playerFailed || mediaCode === 3 || mediaCode === 4);
     const alternatives = m && !player ? [...m.querySelectorAll('source[src]')]
@@ -185,7 +204,6 @@
       const needle=typeof query==='string' ? query.trim().toLocaleLowerCase().slice(0,120) : '';
       if(refs.size > 1400) for(const key of [...refs.keys()].slice(0,1000)) refs.delete(key);
       const candidates = elements();
-      // Prefer the current viewport while retaining a bounded set of below-fold targets.
       const onscreen = e => {const r=e.getBoundingClientRect();return r.bottom>0 && r.top<innerHeight && r.right>0 && r.left<innerWidth;};
       const controls = candidates.filter(e => e.matches('button,input,textarea,select,[role="button"],[role="textbox"],[role="slider"]') || e.closest('nav,[role="navigation"]'));
       const ranked = [...new Set([...controls.slice(0,24), ...candidates.filter(onscreen).slice(0,40), ...candidates.slice(-16), ...candidates])];
@@ -206,7 +224,6 @@
       const prominent=e=>parseFloat(getComputedStyle(e).fontSize)||0;
       const rankedText=candidatesText.sort((a,b)=>prominent(b)-prominent(a));
       const readables=[...new Set([...(needle?[]:focusedReadables.filter(readable)),...rankedText])].slice(0,70).map(e=>{
-        // Search suggestions, related links and navigation are not the selected result.
         const navigation=!!e.closest('a,nav,aside,[role="navigation"],[role="listbox"],[role="menu"]') || (!!e.closest('button') && !dataControl(e));
         const selected=dataControl(e) || e.matches('[aria-selected="true"],[aria-current="true"],[aria-current="page"],option:checked');
         const primary=e.matches('h1,[role="heading"][aria-level="1"],output,time,[role="timer"],[role="status"]');
@@ -269,14 +286,12 @@
         }
         else {
           if (a.operation === 'play') { player?.unMute?.(); m.muted = false; }
-          // Replay a completed track from zero; ordinary pause/resume keeps its position.
           const ended = m.ended || player?.getPlayerState?.() === 0;
           if (ended && Number.isFinite(m.duration) && player?.getVideoData?.()?.isLive !== true) {
             if (player?.seekTo) player.seekTo(0, true);
             else m.currentTime = 0;
           }
-          if (player?.playVideo) player.playVideo();
-          await Promise.race([m.play(), new Promise((_,reject)=>setTimeout(()=>reject(Error('Playback has not started. Check the source and try again.')),6000))]);
+          if (!await startPlayback(m, player)) return {...state(), playbackPending:true};
         }
         return state();
       }

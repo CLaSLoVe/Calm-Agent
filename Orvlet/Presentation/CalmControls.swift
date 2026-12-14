@@ -17,6 +17,7 @@ struct CalmMediaControl: View {
                 .accessibilityLabel(
                     "Open " + task.title)
             Button {
+                model.presentationMemory.used(task, in: .capsule)
                 model.taskRanking.record(task.id, .control)
                 model.controlMedia(task.id, operation: "toggle")
             } label: {
@@ -64,13 +65,15 @@ struct CalmTimerControl: View {
     }
 }
 
-private struct TimerEntryQuickControl: View {
+struct TimerEntryQuickControl: View {
     @ObservedObject var model: AppModel
     let entry: SideTask
     var body: some View {
         let ringing = entry.pendingTimerReminderID != nil
         let label = (ringing ? "Acknowledge" : entry.state["toggleLabel"] ?? "Pause") + " " + entry.timerSubject
         Button {
+            model.libraryUsed(entry.id)
+            model.presentationMemory.used(entry, in: .capsule)
             model.taskRanking.record(entry.id, .control)
             if ringing { model.acknowledgeTimerFromTool(entry.id) }
             else { model.timerAction(entry.id, action: "toggle") }
@@ -88,6 +91,7 @@ private struct CapsuleActionButton: View {
 
     var body: some View {
         Button {
+            model.presentationMemory.used(task, in: .capsule)
             model.cardAction(task.id, action: action.id, value: nil, fromCapsule: true)
         } label: {
             Text(action.label)
@@ -103,7 +107,6 @@ private struct CapsuleActionButton: View {
     }
 }
 
-/// A moving spectral highlight and a soft reflection share the same inset outline.
 struct CapsuleAttentionEdge: View {
     let event: CapsuleAttention
     let reducedMotion: Bool
@@ -148,6 +151,23 @@ struct CapsuleAttentionEdge: View {
     }
 }
 
+struct TrashUndoLabel: View {
+    let undo: String
+    let deadline: Date
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "trash").foregroundStyle(.secondary)
+            Text(undo)
+            TimelineView(.periodic(from: deadline.addingTimeInterval(-3), by: 1)) { tick in
+                Text(String(max(1, Int(ceil(deadline.timeIntervalSince(tick.date))))))
+                    .monospacedDigit().foregroundStyle(.secondary)
+            }
+        }
+        .font(.system(size: 10, weight: .medium, design: .rounded))
+    }
+}
+
 struct CalmTaskControl: View {
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
@@ -159,7 +179,19 @@ struct CalmTaskControl: View {
     }
     var body: some View {
         Group {
-            if task.kind == .timer {
+            if let countdown = model.pendingCapsuleTrash[task.id] {
+                Button {
+                    guard model.pendingCapsuleTrash[task.id] == countdown, Date() < countdown.deadline else { return }
+                    model.pendingCapsuleTrash[task.id] = nil
+                } label: {
+                    TrashUndoLabel(undo: model.userText("撤销", "Undo"), deadline: countdown.deadline)
+                        .frame(width: CalmVisualStyle.rowWidth, height: CalmVisualStyle.rowHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(model.userText("撤销移入回收站", "Undo Move to Trash") + " " + task.title)
+                .accessibilityIdentifier("capsule-trash-undo-" + task.id.uuidString)
+            } else if task.kind == .timer {
                 CalmTimerControl(model: model, task: task)
             } else if let label = task.terminalLabel {
                 HStack(spacing: 4) {
@@ -185,7 +217,7 @@ struct CalmTaskControl: View {
                     }.buttonStyle(.plain).accessibilityLabel("Acknowledge and close " + task.title)
                 }.frame(width: 108, height: 28)
             } else if shortcut == nil, let run = model.preparingRun(for: task) {
-                let label = model.taskActivity(task)?.label ?? run.preparationLabel
+                let label = model.cardEditStatus(task.id)?.label(model) ?? model.taskActivity(task)?.label ?? run.preparationLabel
                 Button {
                     if task.id == run.context?.placeholderID {
                         model.openTaskConversation(task.id)
@@ -204,6 +236,16 @@ struct CalmTaskControl: View {
                     }.frame(width: 108, height: 28)
                 }.buttonStyle(TaskCardButtonStyle(model: model, id: task.id, opensTask: true)).help(
                     task.title + ", " + label)
+            } else if task.reading != nil || task.scratchpad != nil || task.attachmentCollection == true {
+                Button { model.toggleTaskPresentation(task.id) } label: {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(task.title).font(.system(size: 11, weight: .medium)).truncationMode(.middle)
+                        Text(task.attachmentCollection == true ? model.attachmentCountLabel(task.id) : task.status)
+                            .font(.system(size: 9)).foregroundStyle(.secondary)
+                    }.lineLimit(1).frame(width: 108, height: 28, alignment: .leading)
+                }.buttonStyle(TaskCardButtonStyle(model: model, id: task.id, opensTask: true))
+            } else if let activity = model.projectActivities[task.id] {
+                ProjectActivityControl(model:model, task:task, signal:activity)
             } else if task.customCompact == true || shortcut != nil {
                 HStack(spacing: 6) {
                     HTMLCardView(
@@ -221,13 +263,14 @@ struct CalmTaskControl: View {
                             onClick: { model.toggleTaskPresentation(task.id) },
                             onDoubleClick: { model.openTaskFromDoubleClick(task.id) },
                             delaySingleClick: model.taskClickWillCollapse(task.id),
-                            onOutsideDrop: { model.closeTaskTool(task.id) }, taskID: task.id,
+                            onOutsideDrop: model.outsideDropHandler(for: task.id), taskID: task.id,
                             taskPreview: model.dragAppearance(task.id),
                             dragging: { model.draggingTaskID = $0 ? task.id : nil })
                     }
                     .accessibilityLabel(task.title)
                     if task.isMediaTask {
                         Button {
+                            model.presentationMemory.used(task, in: .capsule)
                             model.taskRanking.record(task.id, .control)
                             model.controlMedia(task.id, operation: "toggle")
                         } label: {
@@ -255,7 +298,7 @@ struct CalmTaskControl: View {
                         onClick: { model.toggleTaskPresentation(task.id) },
                         onDoubleClick: { model.openTaskFromDoubleClick(task.id) },
                         delaySingleClick: model.taskClickWillCollapse(task.id),
-                        onOutsideDrop: { model.closeTaskTool(task.id) },
+                        onOutsideDrop: model.outsideDropHandler(for: task.id),
                         taskID: task.id, taskPreview: model.dragAppearance(task.id),
                         dragging: { model.draggingTaskID = $0 ? task.id : nil })
                 }
@@ -286,18 +329,29 @@ struct CalmTaskControl: View {
                 .shadow(color: Color.black.opacity(scheme == .dark ? 0.08 : 0.035), radius: 2, y: 1)
             }
             .overlay {
-                if let event = model.compactAttention(for: task) {
+                if model.pendingCapsuleTrash[task.id] == nil, let event = model.compactAttention(for: task) {
                     CapsuleAttentionEdge(event: event, reducedMotion: model.motionReduced, accent: model.accent)
                         .allowsHitTesting(false).accessibilityHidden(true)
                 }
             }
-            .background { TaskDragSourceMarker(id: task.id) }
+            .overlay(alignment:.leading) {
+                if task.runtimeState?.phase == .running, task.taskSurface?.runtime != nil,
+                   model.projectActivities[task.id] == nil, task.terminalLabel == nil,
+                   model.pendingCapsuleTrash[task.id] == nil {
+                    Capsule().fill(CalmVisualStyle.tint(model.accent,scheme:scheme))
+                        .frame(width:3,height:13).padding(.leading,2)
+                        .accessibilityLabel(model.userText("运行中", "Running")).allowsHitTesting(false)
+                }
+            }
+            .background { ProjectSurface(model:model,id:task.id,capsule:true) }
+            .background { TaskDragSourceMarker(id: task.id) { model.reorderCapsule(task.id, dropPoint: $0) } }
             .opacity(model.draggingTaskID == task.id ? 0 : 1)
             .onHover { hovering = $0 }
             .animation(CalmMotion.response(reduced: model.motionReduced), value: hovering)
             .contextMenu {
-                Button("Chat") { model.openTaskConversation(task.id) }
-                Button("Hide") { model.setToolHidden(task.id, hidden: true) }
+                if model.pendingCapsuleTrash[task.id] == nil {
+                    CardCommands(model: model, id: task.id, fromCapsule: true)
+                }
             }
     }
 }
@@ -341,10 +395,13 @@ struct CalmStrip: View {
 
     var toolbar: some View {
         ZStack {
-            Text(model.settings.compactLayout == .vertical ? "orvlet" : "")
+            Text(model.settings.compactLayout == .vertical ? "Ferrila" : "")
                 .font(.system(size: 9, weight: .semibold, design: .rounded)).tracking(0.5)
                 .foregroundStyle(CalmVisualStyle.tint(model.accent, scheme: scheme).opacity(0.8))
                 .overlay { WindowDragArea() }
+                .opacity(model.showsRequestProgress ? 0 : 1)
+                .accessibilityHidden(model.showsRequestProgress)
+                .animation(model.motionReduced ? nil : .easeInOut(duration: 0.16), value: model.showsRequestProgress)
             HStack {
                 Button {
                     model.taskShelfVisible.toggle()
@@ -352,6 +409,12 @@ struct CalmStrip: View {
                     Image(systemName: "square.stack.3d.up").font(.system(size: 11, weight: .medium)).frame(
                         width: 28, height: 26
                     )
+                    .overlay(alignment: .topLeading) {
+                        if model.hasUnreadReply {
+                            Circle().fill(CalmVisualStyle.tint(model.accent, scheme: scheme))
+                                .frame(width: 4, height: 4).padding(2)
+                        }
+                    }
                     .overlay(alignment: .topTrailing) {
                         if model.overflowTaskCount > 0 {
                             Text(model.overflowTaskCount > 9 ? "9+" : "\(model.overflowTaskCount)")
@@ -363,24 +426,19 @@ struct CalmStrip: View {
                                         : Color(red: 0.88, green: 0.87, blue: 0.94), in: Capsule())
                         }
                     }
-                }.buttonStyle(WindowDragButtonStyle()).help("All tasks, \(model.overflowTaskCount) tucked away")
-                    .accessibilityLabel("All tasks, \(model.overflowTaskCount) tucked away")
+                }.buttonStyle(WindowDragButtonStyle()).help(model.userText("任务", "Tasks"))
+                    .accessibilityLabel(model.userText("任务", "Tasks")).accessibilityIdentifier("capsule-tasks")
                 Spacer(minLength: 4)
                 Button {
-                    model.openComposerOrUnreadReply()
+                    model.openNewTask()
                 } label: {
                     Image(systemName: "plus").font(.system(size: 11, weight: .medium)).frame(width: 28, height: 26)
                         .background(model.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
-                        .overlay(alignment: .topTrailing) {
-                            if model.hasUnreadReply {
-                                Circle().fill(CalmVisualStyle.tint(model.accent, scheme: scheme)).frame(
-                                    width: 4, height: 4
-                                ).padding(2)
-                            }
-                        }
-                }.buttonStyle(WindowDragButtonStyle()).help(model.hasUnreadReply ? "Read latest reply" : "Ask Orvlet (" + model.settings.shortcut.title + ")")
-                    .accessibilityLabel(model.hasUnreadReply ? "Read latest reply" : "Ask Orvlet")
+                }.buttonStyle(WindowDragButtonStyle()).help(model.userText("新建任务","New task"))
+                    .accessibilityLabel(model.userText("新建任务","New task")).accessibilityIdentifier("capsule-new-task")
+                    .disabled(model.commandThinking)
             }.foregroundStyle(CalmVisualStyle.tint(model.accent, scheme: scheme))
+            if !model.compactRailTucked { RequestProgress(model: model) }
         }
     }
 }
@@ -388,198 +446,19 @@ struct CalmStrip: View {
 struct PinnedTasksButton: View {
     @ObservedObject var model: AppModel
     var body: some View {
-        Button {
-            model.taskShelfVisible.toggle()
-        } label: {
-            Image(systemName: "square.stack.3d.up")
-                .font(.system(size: 11, weight: .medium)).frame(width: 24, height: 26)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(WindowDragButtonStyle()).foregroundStyle(.secondary)
-        .help(model.taskShelfVisible ? "Return to card" : "Show tasks")
-        .accessibilityLabel(model.taskShelfVisible ? "Return to card" : "Show tasks")
-    }
-}
-
-/// An on-demand list, not another permanent dashboard. All task actions retain their owning IDs.
-struct CalmTaskShelf: View {
-    @ObservedObject var model: AppModel
-    @State private var hoveredTask: UUID?
-    @State private var draggedTask: UUID?
-    @State private var dropTarget: UUID?
-    @State private var dropAfter = false
-    var body: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Text("Tasks").font(.system(size: 12, weight: .medium, design: .rounded))
-                Spacer(minLength: 0)
-                Button {
-                    model.taskListEditing.toggle()
-                } label: {
-                    Image(systemName: model.taskListEditing ? "checkmark" : "slider.horizontal.3")
-                        .font(.system(size: 11, weight: .medium)).frame(width: 28, height: 28)
-                }.foregroundStyle(.secondary)
-                    .help(model.taskListEditing ? "Done" : "Edit tasks")
-                    .accessibilityLabel(model.taskListEditing ? "Done" : "Edit tasks")
-                Menu {
-                    Button("Timer") { model.openTimerTool() }
-                    Button("Ask Orvlet…") { model.selectChat(true) }
-                } label: {
-                    Image(systemName: "plus").font(.system(size: 11, weight: .medium)).frame(width: 28, height: 28)
-                }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().foregroundStyle(.secondary)
-                    .help("Add task").accessibilityLabel("Add task")
-                if model.compactRailTucked { PinnedTasksButton(model: model) }
-            }.frame(height: 28).background { WindowDragArea() }
-            if let error = model.lastActionError {
-                Text(error).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(
-                    horizontal: false, vertical: true)
-            }
-            ScrollView {
-                LazyVStack(spacing: 4) {
-                    taskRows(model.orderedTasks)
-                    if model.listedTasks.isEmpty {
-                        Text("Your tasks will appear here.").foregroundStyle(.secondary).font(.system(size: 12))
-                            .padding(16)
-                    }
-                }.animation(CalmMotion.layout(reduced: model.motionReduced), value: model.orderedTasks.map(\.id))
-            }.frame(maxHeight: 300)
-        }.buttonStyle(.plain).padding(12).frame(maxWidth: .infinity, maxHeight: .infinity)
-            .preferredColorScheme(model.settings.appearance.scheme)
-            .onExitCommand { model.taskShelfVisible = false }
-    }
-    private func taskRows(_ tasks: [SideTask]) -> some View {
-        ForEach(tasks) { task in
-            row(task)
-                .overlay(alignment: dropAfter ? .bottom : .top) {
-                    if dropTarget == task.id {
-                        Capsule().fill(model.accent).frame(height: 2).padding(.horizontal, 6)
-                            .allowsHitTesting(false)
-                    }
-                }
-                .opacity(draggedTask == task.id ? 0.65 : 1)
-        }
-    }
-
-    func rowDrag(_ task: SideTask, opensTask: Bool = false) -> some View {
-        TaskDragHandle(
-            taskID: task.id,
-            onClick: opensTask ? { open(task) } : nil,
-            onDoubleClick: opensTask ? { model.openTaskFromDoubleClick(task.id) } : nil,
-            appearance: model.dragAppearance(task.id), close: { model.closeTaskTool(task.id) },
-            begin: {
-                draggedTask = task.id
-                model.draggingTaskID = task.id
-            },
-            preview: { offset in
-                let ids = model.orderedTasks.map(\.id)
-                if let index = ids.firstIndex(of: task.id), offset != 0, ids.indices.contains(index + offset) {
-                    dropTarget = ids[index + offset]
-                    dropAfter = offset > 0
-                } else { dropTarget = nil }
-            }, commit: { offset in model.moveTask(task.id, by: offset) },
-            end: {
-                draggedTask = nil
-                model.draggingTaskID = nil
-                dropTarget = nil
-            }
-        ).accessibilityHidden(true)
-    }
-    func open(_ task: SideTask) {
-        model.taskRanking.record(task.id, .open)
-        if model.selectTask(task.id, expanded: true) { model.taskShelfVisible = false }
-    }
-    private func shelfDetail(_ task: SideTask) -> String {
-        if task.kind == .timer {
-            guard let entry = model.primaryTimerEntry else { return "Ready" }
-            if entry.pendingTimerReminderID != nil { return entry.timerSubject + ", time is up" }
-            if entry.finished { return "Ready" }
-            return entry.timerSubject + ", " + (entry.deadline == nil ? "Paused" : entry.state["remaining"] ?? "")
-        }
-        if let activity = model.taskActivity(task) { return activity.label }
-        if task.hidden { return "Hidden" }
-        return task.status
-    }
-
-    func row(_ task: SideTask) -> some View {
-        HStack(spacing: 6) {
-            Group {
-                if hoveredTask == task.id || draggedTask == task.id {
-                    Image(systemName: "line.3.horizontal").font(.system(size: 11, weight: .medium)).foregroundStyle(
-                        .secondary)
-                } else {
-                    TaskActivityGlyph(model: model, task: task)
-                }
-            }
-            .frame(width: 24, height: 32).contentShape(Rectangle())
-            .help("Drag to reorder or close " + task.title).accessibilityLabel("Reorder " + task.title)
-            .overlay { rowDrag(task) }
+        HStack(spacing: 3) {
+            RequestProgress(model: model)
             Button {
-                open(task)
+                model.taskShelfVisible.toggle()
             } label: {
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(task.title).font(.system(size: 12)).lineLimit(1)
-                        Text(shelfDetail(task))
-                        .font(.system(size: 10)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain)
-            .overlay { rowDrag(task, opensTask: true) }
-            .help("Open " + task.title)
-            if model.taskListEditing {
-                Button {
-                    model.setToolHidden(task.id, hidden: !task.hidden)
-                } label: {
-                    Image(systemName: task.hidden ? "eye" : "eye.slash").frame(width: 26, height: 30)
-                }
-                .help((task.hidden ? "Show " : "Hide ") + task.title)
-                .accessibilityLabel((task.hidden ? "Show " : "Hide ") + task.title)
-                Button {
-                    model.closeTaskTool(task.id)
-                } label: {
-                    Image(systemName: "xmark").frame(width: 26, height: 30)
-                }
-                .help("Close " + task.title).accessibilityLabel("Close " + task.title)
-            } else if task.kind == .timer, let entry = model.primaryTimerEntry,
-                      !entry.finished || entry.pendingTimerReminderID != nil {
-                TimerEntryQuickControl(model: model, entry: entry)
-            } else if task.terminalLabel == nil && model.quickMediaTasks.contains(where: { $0.id == task.id }) {
-                Button {
-                    model.taskRanking.record(task.id, .control)
-                    model.controlMedia(task.id, operation: "toggle")
-                } label: {
-                    Image(systemName: task.playing ? "pause.fill" : "play.fill")
-                        .font(.system(size: 11)).frame(width: 28, height: 32)
-                }.help(task.state["toggleLabel"] ?? "Toggle").accessibilityLabel(
-                    (task.state["toggleLabel"] ?? "Toggle") + " " + task.title)
+                Image(systemName: "square.stack.3d.up")
+                    .font(.system(size: 11, weight: .medium)).frame(width: 24, height: 26)
+                    .contentShape(Rectangle())
             }
-        }.padding(.horizontal, 9).padding(.vertical, 5)
-            .background(
-                .primary.opacity(hoveredTask == task.id ? 0.045 : 0.025), in: RoundedRectangle(cornerRadius: 10)
-            )
-            .onHover { if $0 { hoveredTask = task.id } else if hoveredTask == task.id { hoveredTask = nil } }
-            .contextMenu {
-                Button("Chat") { model.openTaskConversation(task.id) }
-                Button(task.hidden ? "Show" : "Hide") {
-                    model.setToolHidden(task.id, hidden: !task.hidden)
-                }
-                Divider()
-                Button("Remove from Tasks") { model.closeTaskTool(task.id) }
-            }
-            .animation(CalmMotion.response(reduced: model.motionReduced), value: hoveredTask == task.id)
-
-    }
-}
-
-struct CalmMediaRail: View {
-    @ObservedObject var model: AppModel
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(model.quickMediaTasks) { task in CalmMediaControl(model: model, task: task) }
-            }.padding(.horizontal, 10)
-        }.frame(height: 32).background(.primary.opacity(0.025))
+            .buttonStyle(WindowDragButtonStyle()).foregroundStyle(.secondary)
+            .help(model.userText("任务", "Tasks"))
+            .accessibilityLabel(model.userText("任务", "Tasks"))
+        }
     }
 }
 
@@ -597,10 +476,9 @@ extension AppModel {
 
     var quickMediaTasks: [SideTask] {
         sideTasks.filter { task in
-            task.kind == .web && task.isMediaTask && (task.id == browser.id || parkedBrowsers[task.id] != nil || task.id == dormantLaunchSession?.taskID)
+            task.kind == .web && task.isMediaTask && (browserSessions.page(task.id) != nil || task.id == dormantLaunchSession?.taskID)
         }
     }
-    /// Automatic priorities are the default; an explicit user order always wins.
     var automaticTaskOrder: [SideTask] {
         let media = quickMediaTasks.filter { !$0.hidden }
         let playing = media.first { $0.id == playbackCoordinator.owner && $0.playing } ?? media.first(where: \.playing)
@@ -646,18 +524,70 @@ extension AppModel {
         }
         return result
     }
+    var quickTasks: [SideTask] {
+        var tool = timerTool
+        return orderedEntries.compactMap { task in
+            guard !task.hidden, timerWindowOwners[task.id] == nil else { return nil }
+            guard task.kind == .timer, !detachedIDs.contains(task.id) else { return task }
+            defer { tool = nil }
+            return tool
+        }
+    }
+
+    func moveQuickTask(_ id: UUID, to target: UUID) {
+        var rows = quickTasks.map(\.id)
+        guard let from = rows.firstIndex(of: id), let to = rows.firstIndex(of: target), from != to else { return }
+        rows.remove(at: from)
+        rows.insert(id, at: to)
+        taskRanking.record(id, to < from ? .promote : .demote)
+        let grouped = Dictionary(grouping: orderedEntries) { task in
+            windowOwner(for: task.id) ?? (task.kind == .timer ? timerTool?.id : nil) ?? task.id
+        }
+        taskOrder = rows.flatMap { grouped[$0]?.map(\.id) ?? [] }
+        persistTaskOrder()
+        taskRanking.schedule()
+        onResize?(windowSize)
+    }
+
     var orderedTasks: [SideTask] {
         var tool = timerTool
         return orderedEntries.compactMap { task in
+            guard windowOwner(for: task.id) == nil else { return nil }
             guard task.kind == .timer else { return task }
             defer { tool = nil }
             return tool
         }
     }
     var ambientTasks: [SideTask] {
-        Array(orderedTasks.filter { !$0.hidden }.prefix(min(6, max(1, settings.compactTaskLimit))))
+        let pending = Set(commandRuns.compactMap { run -> UUID? in
+            guard let request = run.context, request.submittedTaskID == nil, request.messageID != nil,
+                  let id = request.owner?.id ?? request.placeholderID, !request.previousTasks.contains(id) else { return nil }
+            return id
+        })
+        return Array(orderedTasks.filter { !$0.hidden && !pending.contains($0.id) && !readingRequests.awaitingContent.contains($0.id) }
+            .prefix(min(6, max(1, settings.compactTaskLimit))))
     }
-    /// Insert before a stable task ID; nil appends. Nothing is recreated or stopped.
+    func reorderCapsule(_ id: UUID, dropPoint: CGPoint) -> Bool {
+        let tasks = orderedTasks
+        let slots = tasks.indices.compactMap { index in
+            compactSourceFrames[tasks[index].id].map { (index: index, frame: $0) }
+        }
+        guard let source = slots.first(where: { tasks[$0.index].id == id }),
+              let first = slots.first, let last = slots.last else { return false }
+        let point = CGPoint(x: source.frame.minX + dropPoint.x, y: source.frame.minY + dropPoint.y)
+        guard first.frame.union(last.frame).contains(point) else { return false }
+        let target: (index: Int, frame: CGRect)?
+        if settings.compactLayout == .vertical {
+            target = point.y >= source.frame.midY
+                ? slots.last { $0.frame.minY <= point.y } : slots.first { $0.frame.maxY >= point.y }
+        } else {
+            target = point.x >= source.frame.midX
+                ? slots.last { $0.frame.minX <= point.x } : slots.first { $0.frame.maxX >= point.x }
+        }
+        guard let target, target.index != source.index else { return false }
+        moveTask(id, by: target.index - source.index)
+        return true
+    }
     func moveTask(_ id: UUID, before target: UUID?) {
         guard id != target, sideTasks.contains(where: { $0.id == id }),
             target == nil || sideTasks.contains(where: { $0.id == target })
@@ -669,9 +599,12 @@ extension AppModel {
         if let old = original.firstIndex(of: id), old != index {
             taskRanking.record(id, index < old ? .promote : .demote)
         }
+        for (slot, task) in orderedEntries.enumerated() where windowOwner(for: task.id) != nil {
+            ids.insert(task.id, at: min(slot, ids.count))
+        }
         taskOrder = ids
         taskRanking.schedule()
-        persistSideTasks()
+        persistTaskOrder()
         onResize?(windowSize)
     }
     func moveTask(_ id: UUID, by offset: Int) {
@@ -684,7 +617,7 @@ extension AppModel {
     func resetTaskOrder() {
         taskOrder = []
         learnedTaskOrder = []
-        persistSideTasks()
+        persistTaskOrder()
         taskRanking.schedule()
         onResize?(windowSize)
     }

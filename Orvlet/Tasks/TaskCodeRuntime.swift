@@ -2,8 +2,6 @@ import Darwin
 import Foundation
 import JavaScriptCore
 
-/// A disposable, CPU-only JavaScript worker. No DOM, filesystem, shell, network,
-/// credentials or application objects are exported into the JavaScript context.
 enum TaskCodeWorker {
     nonisolated static func main() -> Never {
         var cpu = rlimit(rlim_cur: 4, rlim_max: 4)
@@ -12,11 +10,28 @@ enum TaskCodeWorker {
         _ = setrlimit(RLIMIT_CORE, &core)
         do {
             let data = FileHandle.standardInput.readDataToEndOfFile()
-            guard data.count <= 262144,
+            guard data.count <= 10 * 1024 * 1024,
                 let request = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                 let context = JSContext()
             else { throw WorkerError.invalid }
             context.evaluateScript("globalThis.console = Object.freeze({log(){},warn(){},error(){}});")
+            for script in request["libraries"] as? [String] ?? [] {
+                context.evaluateScript(script)
+                if let error = context.exception { throw WorkerError.script(error.toString() ?? "Library load failed") }
+            }
+            let preview = request["mode"] as? String == "preview"
+            let readLog = preview ? context.evaluateScript("""
+                (()=>{
+                  const entries=[];
+                  function log(...values){
+                    if(entries.length>=8)return;
+                    try{entries.push(values.slice(0,6).map(v=>typeof v==='string'?v:JSON.stringify(v)).join(' ').slice(0,160))}
+                    catch{entries.push('[unprintable]')}
+                  }
+                  globalThis.console=Object.freeze({log,warn:log,error:log});
+                  return ()=>entries;
+                })()
+                """) : nil
             let constructor = context.objectForKeyedSubscript("Function")!
             let json = context.objectForKeyedSubscript("JSON")!
             if request["mode"] as? String == "validate" {
@@ -44,8 +59,6 @@ enum TaskCodeWorker {
                     guard keys == Set(fields) else {
                         throw WorkerError.contract("Supply exactly the declared input fields: " + fields.sorted().joined(separator: ", "))
                     }
-                    // Keep the violation outside generated code: catching a missing-field error
-                    // must not turn a broken input contract into a passing negative check.
                     let wrap = context.evaluateScript("""
                         (function(value) {
                             let violation = null;
@@ -63,14 +76,71 @@ enum TaskCodeWorker {
                     contract = wrap?.call(withArguments: [input])
                     input = contract!.forProperty("input")
                 }
+                var usedFiles: JSValue?
+                if request["mode"] as? String == "document" {
+                    usedFiles = context.evaluateScript("""
+                        (function(input) {
+                            const remaining = new Set();
+                            for (const group of ['files', 'sources']) {
+                                const values = input[group] || {};
+                                for (const key of Object.keys(values)) remaining.add(group + ':' + key);
+                                input[group] = new Proxy(Object.freeze(values), {get(target, key) {
+                                    if (typeof key === 'string') remaining.delete(group + ':' + key);
+                                    return target[key];
+                                }});
+                            }
+                            if (!Object.hasOwn(input,'originals')) {
+                                const originals=[];
+                                for (const group of ['files','sources']) {
+                                    for (const key of Object.keys(input[group])) {
+                                        const ordinal=originals.length;
+                                        Object.defineProperty(originals,ordinal,{enumerable:true,get(){return input[group][key];}});
+                                    }
+                                }
+                                Object.defineProperty(input,'originals',{value:Object.freeze(originals),enumerable:false});
+                            }
+                            return () => remaining.size === 0;
+                        })
+                        """)?.call(withArguments: [input])
+                }
+                var readCheck: JSValue?
+                if let required = request["requiredReads"] as? [String], !required.isEmpty {
+                    let wrap = context.evaluateScript("""
+                        (function(input, names) {
+                            const pending = new Set(names);
+                            const tracked = new Proxy(input, {get(target, key, receiver) {
+                                pending.delete(key);
+                                return Reflect.get(target, key, receiver);
+                            }});
+                            return {tracked, complete: () => pending.size === 0};
+                        })
+                        """)
+                    guard let check = wrap?.call(withArguments: [input, required]),
+                          let tracked = check.forProperty("tracked") else { throw WorkerError.invalid }
+                    readCheck = check
+                    input = tracked
+                }
                 let result = try function?.call(withArguments: [input, value("state")])
-                let scriptError = context.exception?.toString()
+                let failure = context.exception
+                let scriptError = failure?.toString()
                 context.exception = nil
                 if let violation = contract?.invokeMethod("violation", withArguments: []), !violation.isNull {
                     throw WorkerError.contract(violation.toString() ?? "Input contract violation")
                 }
+                if preview, let scriptError {
+                    let stack = failure?.forProperty("stack")?.toString() ?? ""
+                    let diagnostic = String((scriptError + "\n" + stack).prefix(480))
+                    emit(["ok":true,"result":["error":diagnostic, "console":readLog?.call(withArguments:[])?.toArray() ?? []] as [String:Any]])
+                    exit(0)
+                }
                 if let scriptError { throw WorkerError.script(scriptError) }
                 if let error = context.exception { throw WorkerError.script(error.toString() ?? "Code failed") }
+                if request["mode"] as? String == "document", usedFiles?.call(withArguments: [])?.toBool() != true {
+                    throw WorkerError.contract("Read the supplied files and sources before returning the document.")
+                }
+                if let readCheck, readCheck.invokeMethod("complete", withArguments: [])?.toBool() != true {
+                    throw WorkerError.contract("Read every runBindings input or remove the unused reference.")
+                }
                 if result?.hasProperty("then") == true {
                     throw WorkerError.script("Return a synchronous JSON result, not a Promise.")
                 }
@@ -93,7 +163,9 @@ enum TaskCodeWorker {
                 if let error = context.exception {
                     throw WorkerError.script(error.toString() ?? "Result could not be encoded")
                 }
-                emit(["ok": true, "result": object])
+                if preview {
+                    emit(["ok":true,"result":["output":object,"console":readLog?.call(withArguments:[])?.toArray() ?? []] as [String:Any]])
+                } else { emit(["ok": true, "result": object]) }
             }
             exit(0)
         } catch {
@@ -128,7 +200,6 @@ enum TaskCodeError: LocalizedError {
     }
 }
 
-/// Only pure calculation is exposed to data and scheduling services.
 @MainActor
 protocol TaskCodeExecuting: AnyObject {
     func run(code: String, input: [String: Any], state: [String: String]) async throws -> [String: Any]
@@ -145,11 +216,29 @@ extension TaskCodeExecuting {
 final class TaskCodeRuntime: TaskCodeExecuting {
     var timeout: TimeInterval = 3
     private(set) var runningCount = 0
+    private static var activeWorkers = 0
     func run(code: String, input: [String: Any] = [:], state: [String: String] = [:]) async throws -> [String: Any] {
         try await worker(["mode": "execute", "code": code, "input": input, "state": state])
     }
     func run(code: String, input: [String: Any], state: [String: String], declaredInputs: [String]) async throws -> [String: Any] {
         try await worker(["mode": "execute", "code": code, "input": input, "state": state, "declaredInputs": declaredInputs])
+    }
+    func preview(code: String, input: RequestObservations.WorkerInput, state: [String:String]) async throws -> [String:Any] {
+        try await worker(["mode":"preview","code":code,"input":input.values,"state":state,"requiredReads":input.requiredReads])
+    }
+    func calculate(code: String, input: RequestObservations.WorkerInput, state: [String: String], dependencies:[ProgramDependency] = []) async throws -> [String: Any] {
+        try await worker(["mode": "execute", "libraries":try ProgramDependency.scripts(dependencies), "code": code, "input": input.values, "state": state, "requiredReads": input.requiredReads])
+    }
+    func document(code: String, input: [String: Any], requiredReads: [String] = []) async throws -> [String: Any] {
+        try await worker(["mode": "document", "code": code, "input": input, "requiredReads": requiredReads])
+    }
+    func transform(code: String, text: String, dependencies:[ProgramDependency] = [], modules:[String] = []) async throws -> String {
+        let result = try await worker(["mode":"execute", "libraries":try ProgramDependency.scripts(dependencies) + modules, "code":code, "input":["text":text],
+                                       "state":[String:String](), "requiredReads":["text"]])
+        guard let value = try TaskValues.decode(result)["text"], !value.isEmpty else {
+            throw AppError.message("Return nonempty state.text.")
+        }
+        return value
     }
     func validate(_ codes: [String]) async throws {
         guard !codes.isEmpty else { return }
@@ -157,12 +246,12 @@ final class TaskCodeRuntime: TaskCodeExecuting {
     }
     private func worker(_ payload: [String: Any]) async throws -> [String: Any] {
         try Task.checkCancellation()
-        while runningCount >= 4 { try await Task.sleep(for: .milliseconds(30)) }
+        while Self.activeWorkers >= 4 { try await Task.sleep(for: .milliseconds(30)) }
         guard let executable = Bundle.main.executableURL else {
             throw AppError.message("Code execution is busy. Try again shortly.")
         }
         let data = try JSONSerialization.data(withJSONObject: payload)
-        guard data.count <= 262144 else { throw AppError.message("Keep task inputs under 256 KB.") }
+        guard data.count <= 10 * 1024 * 1024, try JSONSerialization.data(withJSONObject:payload.filter { $0.key != "libraries" }).count <= 262144 else { throw AppError.message("Keep task inputs under 256 KB.") }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(
             "orvlet-code-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(
@@ -186,26 +275,47 @@ final class TaskCodeRuntime: TaskCodeExecuting {
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
+        let (wakeups, signal) = AsyncStream<Void>.makeStream(bufferingPolicy:.bufferingNewest(1))
+        process.terminationHandler = { _ in signal.finish() }
         try process.run()
         runningCount += 1
+        Self.activeWorkers += 1
         defer {
             if process.isRunning {
                 kill(process.processIdentifier, SIGKILL)
                 process.waitUntilExit()
             }
             runningCount -= 1
+            Self.activeWorkers -= 1
         }
         let deadline = ContinuousClock.now.advanced(by: .seconds(timeout))
-        while process.isRunning {
+        func checkDeadline() throws {
             try Task.checkCancellation()
-            if ContinuousClock.now >= deadline {
+            guard ContinuousClock.now < deadline else {
                 throw AppError.message("This calculation took too long and was stopped. Simplify it and try again.")
             }
-            try await Task.sleep(for: .milliseconds(20))
         }
-        try Task.checkCancellation()
+        let watchdog = Task {
+            while !Task.isCancelled {
+                try await Task.sleep(for:.milliseconds(20))
+                signal.yield(())
+            }
+        }
+        defer { watchdog.cancel() }
+        for await _ in wakeups where process.isRunning {
+            try Task.checkCancellation()
+            var info = proc_taskinfo()
+            let size = Int32(MemoryLayout<proc_taskinfo>.stride)
+            if proc_pidinfo(process.processIdentifier, PROC_PIDTASKINFO, 0, &info, size) == size,
+               info.pti_resident_size > 256 * 1024 * 1024 {
+                throw AppError.message("The calculation exceeded 256 MiB and was stopped. Reduce its input and retry.")
+            }
+            try checkDeadline()
+        }
+        try checkDeadline()
         let resultData = try Data(contentsOf: output)
-        guard resultData.count <= 140000,
+        let envelopeLimit = 140000
+        guard resultData.count <= envelopeLimit,
             let envelope = try? JSONSerialization.jsonObject(with: resultData) as? [String: Any]
         else {
             throw AppError.message("The calculation stopped without returning a result.")
@@ -220,6 +330,7 @@ final class TaskCodeRuntime: TaskCodeExecuting {
             }
             throw AppError.message(envelope["error"] as? String ?? "The calculation failed.")
         }
+        try checkDeadline()
         return result
     }
 }

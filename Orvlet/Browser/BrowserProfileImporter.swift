@@ -1,7 +1,6 @@
 import Foundation
 import SQLite3
 
-/// Explicit, local-only snapshot. Never imports passwords, history or open tabs.
 enum BrowserProfileImporter {
     struct Profile: Identifiable, Hashable, Sendable {
         let id: String
@@ -34,7 +33,6 @@ enum BrowserProfileImporter {
         else { throw AppError.message("Browser data contains an unsupported file; import was cancelled.") }
     }
 
-    /// SQLite's online backup includes committed WAL data without locking or modifying the source browser.
     nonisolated static func snapshotDatabase(_ source: URL, to target: URL) throws {
         var input: OpaquePointer?, output: OpaquePointer?
         guard sqlite3_open_v2(source.path, &input, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
@@ -80,8 +78,6 @@ enum BrowserProfileImporter {
                     try snapshotDatabase(source, to: copy)
                 }
             }
-            // Import enabled store-installed code as an independent unpacked copy. Do not copy protected
-            // browser preferences or silently re-enable extensions the person had disabled.
             var installations: [String: Any] = [:]
             for name in includeExtensions ? ["Preferences", "Secure Preferences"] : [] {
                 let file = profile.directory.appendingPathComponent(name)
@@ -117,7 +113,6 @@ enum BrowserProfileImporter {
             }
             if let data = try? Data(contentsOf: localState),
                 let original = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                // Preserve the browser's encrypted-key envelope as-is. No decryption or keychain extraction.
                 let selected = original.filter { $0.key == "os_crypt" }
                 try JSONSerialization.data(withJSONObject: selected).write(to: staging.appendingPathComponent("Local State"))
             }

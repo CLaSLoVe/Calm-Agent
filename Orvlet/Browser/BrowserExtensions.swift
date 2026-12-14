@@ -3,7 +3,6 @@ import Combine
 import CryptoKit
 import WebKit
 
-/// One extension controller per Orvlet profile. Generated cards never join it.
 @available(macOS 15.4, *)
 @MainActor
 final class BrowserExtensions: NSObject, ObservableObject, WKWebExtensionControllerDelegate {
@@ -72,7 +71,6 @@ final class BrowserExtensions: NSObject, ObservableObject, WKWebExtensionControl
     private func save() throws {
         try JSONEncoder().encode(entries).write(to: root.appendingPathComponent("extensions.json"), options: .atomic)
     }
-    /// Reject links and special files before copying; the imported snapshot is immutable to its source.
     static func fingerprint(_ input: URL) throws -> String {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
         let rootValues = try input.resourceValues(forKeys: keys)
@@ -174,7 +172,6 @@ final class BrowserExtensions: NSObject, ObservableObject, WKWebExtensionControl
         context.hasAccessToPrivateData = !controller.configuration.isPersistent
         context.uniqueIdentifier = id.uuidString
         context.baseURL = URL(string: "webkit-extension://\(id.uuidString.lowercased())/")!
-        // Only the required permissions shown at installation are granted. Optional requests default to denied.
         for permission in ext.requestedPermissions { context.setPermissionStatus(.grantedExplicitly, for: permission) }
         for pattern in ext.allRequestedMatchPatterns.union(ext.requestedPermissionMatchPatterns) {
             context.setPermissionStatus(.grantedExplicitly, for: pattern)
@@ -237,7 +234,6 @@ final class BrowserExtensions: NSObject, ObservableObject, WKWebExtensionControl
         if FileManager.default.fileExists(atPath: directory(id).path) {
             try FileManager.default.removeItem(at: directory(id))
         }
-        // Remove storage as well as scripts/rules. A later import gets a new identity.
         let types = WKWebExtensionController.allExtensionDataTypes
         let records = await controller.dataRecords(ofTypes: types).filter { $0.uniqueIdentifier == id.uuidString }
         await controller.removeData(ofTypes: types, from: records)

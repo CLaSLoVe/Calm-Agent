@@ -1,8 +1,59 @@
 import SwiftUI
 import WebKit
 
-/// The model owns the structure; the host owns execution, typography and lifecycle.
+// Install in the world performing the observation, independent of page scripts.
+enum CardVisibility {
+    static let source = """
+    globalThis.cardVisible = el => {
+      if (!el || !el.isConnected || !el.getClientRects().length) return false;
+      if (typeof el.checkVisibility === 'function')
+        return el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
+      if (getComputedStyle(el).visibility !== 'visible') return false;
+      for (let n=el; n; n=n.parentElement || n.getRootNode().host) {
+        const s=getComputedStyle(n);
+        if (s.display==='none' || s.contentVisibility==='hidden' || Number(s.opacity)===0) return false;
+      }
+      return true;
+    };
+    """
+    @MainActor static func install(_ config:WKWebViewConfiguration, world:WKContentWorld) {
+        config.userContentController.addUserScript(WKUserScript(source:source,injectionTime:.atDocumentStart,
+            forMainFrameOnly:true,in:world))
+    }
+}
+
+enum CardFieldScript {
+    static let read = """
+        function readFields(validate = false) {
+          const values = Object.create(null);
+          for (const field of document.querySelectorAll('input[data-field],textarea[data-field],select[data-field]')) {
+            if (field.matches(':disabled') || field.type === 'file') continue;
+            if (validate && !field.reportValidity()) return null;
+            if (field.type === 'radio' && !field.checked) continue;
+            values[field.dataset.field] = field.type === 'checkbox' ? String(field.checked) : field.value;
+          }
+          return values;
+        }
+        """
+    static let restore = """
+        function restoreFields(state, dirty, drafts) {
+          for (const field of document.querySelectorAll('input[data-field],textarea[data-field],select[data-field]')) {
+            const key = field.dataset.field;
+            if (!Object.hasOwn(state,key) || field.type === 'file') continue;
+            if (dirty && (dirty.has(key) || document.activeElement === field)) continue;
+            const value = drafts && Object.hasOwn(drafts,key) ? drafts[key] : state[key];
+            if (field.type === 'radio') field.checked = value === field.value;
+            else if (field.type === 'checkbox') field.checked = value === 'true' || value === '1';
+            else field.value = value;
+            field.syncLabel?.();
+          }
+        }
+        """
+}
+
 struct CardMarkup: Codable, Equatable {
+    static let elements="DIV SPAN P STRONG EM SMALL SECTION HEADER FOOTER H1 H2 H3 H4 H5 H6 BUTTON INPUT TEXTAREA SELECT OPTION OPTGROUP LABEL UL OL LI BR HR TABLE CAPTION THEAD TBODY TFOOT TR TH TD FIGURE FIGCAPTION PRE CODE DL DT DD B I OUTPUT MAIN ARTICLE ASIDE FIELDSET LEGEND SAMP KBD TIME BLOCKQUOTE DETAILS SUMMARY MARK SUB SUP ABBR DEL INS"
+    static let inertElements=["FORM":"div"]
     static let visualBindings = """
         Use semantic HTML tables for exact comparisons. For changing rows use <table><thead><tr><th data-column="key">Header</th>…</tr></thead></table>, one aligned JSON array per column. For a trend use <figure data-series="yKey" data-x="xKey" aria-label="Measurement (unit) over …"></figure>. Bind JSON arrays of observed numbers with ascending numeric or ISO-date x coordinates. For Unix timestamps supply data-x-format="unixSeconds" or "unixMilliseconds". A local calculation can return JSON.stringify(array) as a state value. Label axes/units in the configured interface language. Use these in the expanded markup only as needed.
         """
@@ -10,19 +61,21 @@ struct CardMarkup: Codable, Equatable {
         [
             "type": "object",
             "properties": [
-                "html": ["type": "string", "description": visualBindings],
+                "html": ["type": "string", "description": visualBindings + " Supported elements: " + elements + ". Inert semantic containers: " + inertElements.keys.sorted().joined(separator:", ") + ". Every visible binding and its ancestors must survive the host sanitizer."],
                 "reminder": CardReminderRule.schema,
-                "glance": ["type": "object", "description": "Host-rendered named capsule; bind valueKey in the expanded HTML too. Include units in the live reading.",
+                "glance": ["type": "object", "description": "Optional default capsule using a named subject and a declared state key.",
                     "properties": ["subject": ["type": "string", "minLength": 1, "maxLength": 40], "valueKey": ["type": "string"], "unit": ["type": "string", "maxLength": 12]],
                     "required": ["subject", "valueKey"]],
                 "compactHTML": [
                     "type": "string",
-                    "description": "Optional custom capsule when glance is omitted. Show the short subject and a bound primary value.",
+                    "description": "Custom read-only capsule with a recognizable subject. Bind declared state with data-bind. Use CSS scoped to html[data-compact=true] for compact styles.",
                 ],
                 "css": ["type": "string"], "height": ["type": "number"],
             ], "required": ["html"],
         ]
     }
+    var program: CardProgram?
+    var scene: CardScene?
     var reminder: CardReminderRule?
     var html: String
     var compactHTML: String = ""
@@ -48,77 +101,6 @@ struct CardMarkup: Codable, Equatable {
         return "<span class='preset-unit-suffix raw-value-unit'>" + unit.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;") + "</span>"
     }
 
-    static func shortGlanceSubject(_ subject: String) -> String {
-        let font = NSFont.systemFont(ofSize: 9, weight: .medium)
-        func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: [.font: font]).width }
-        if width(subject) <= 76 { return subject }
-        var prefix = ""
-        for character in subject {
-            let next = prefix + String(character)
-            guard width(next + "…") <= 76 else { break }
-            prefix = next
-        }
-        return prefix + "…"
-    }
-
-    static func fitsGlance(_ text: String, width: CGFloat = 85) -> Bool {
-        (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold)]).width <= width
-    }
-
-    func validateGlance(state: [String: String], fieldPath: String, runtimeKeys: Set<String> = [], width: CGFloat = 82, unit: String? = nil) throws {
-        let keys = Self.bindingKeys(in: compactHTML).subtracting(["title", "status"])
-        guard keys.count == 1, let key = keys.first else {
-            throw ToolArgumentError(path: fieldPath, issue: "bind one primary value shared with the expanded card")
-        }
-        if runtimeKeys.contains(key), state[key]?.isEmpty != false { return }
-        guard let value = state[key], !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw ToolArgumentError(path: fieldPath, issue: "the selected value is empty or missing; bind a populated output or initialize it")
-        }
-        let unitWidth: CGFloat
-        if let unit, !unit.isEmpty, compactHTML.contains("raw-value-unit"), Double(value) != nil {
-            unitWidth = (unit as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width + 2
-        } else {
-            unitWidth = 0
-        }
-        guard Self.fitsGlance(value, width: width - unitWidth) else {
-            throw ToolArgumentError(path: fieldPath, issue: "The primary reading in " + key + " would be clipped. Bind a short value with its unit (about 12 characters). Keep explanations and secondary values on the expanded card. Set form.compactKey or markup.glance.valueKey accordingly.")
-        }
-    }
-
-    /// A named option can identify the winner, but it cannot also serve as the
-    /// measurement. Consider only values actually displayed on this card.
-    func validateMeasuredResult(primary: String, subjects: [String], state: [String: String], fieldPath: String) throws {
-        guard let name = state[primary]?.trimmingCharacters(in: .whitespacesAndNewlines),
-            !name.isEmpty, name.contains(where: \.isLetter) else { return }
-        let literal = NSRegularExpression.escapedPattern(for: name)
-        // Latin names can border Chinese conjunctions without spaces.
-        let pattern = #"(?<![\p{Latin}\p{N}])"# + literal + #"(?![\p{Latin}\p{N}])"#
-        guard subjects.contains(where: { $0.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil }) else { return }
-        let details = Self.bindingKeys(in: html).subtracting([primary, "title", "detail", "status", "sourceDate", "sourceDateDisplay", "sourceChecked"])
-        let measured = details.filter { key in
-            guard let value = state[key]?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
-            return value.range(of: #"^(?:[\p{Sc}]|[A-Z]{1,3}\$)?\s*[+−-]?\d+(?:[.,]\d+)*\s*(?:[%‰°\p{L}]+)?$"#, options: .regularExpression) != nil
-        }
-        guard measured.count < 2 else {
-            throw ToolArgumentError(path: fieldPath, issue: "The capsule repeats an option name while the expanded result has measurements. Show the relevant measured value with its unit and identifiable subject, or a verified difference. Keep the other readings in the expanded card.")
-        }
-    }
-
-    func validateExpandedPurpose(state: [String: String], subject: String, hasActions: Bool) throws {
-        let supporting = Self.bindingKeys(in: html).subtracting(Self.bindingKeys(in: compactHTML))
-            .subtracting(["title", "status"])
-        if hasActions || !supporting.isEmpty || html.contains("data-series") || html.contains("<table") { return }
-        // Only flag clear replicas. Explanations, instructions and static legends can be useful.
-        var copy = html.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
-        for word in [subject, state["title"] ?? ""] where !word.isEmpty {
-            copy = copy.replacingOccurrences(of: word, with: "", options: .caseInsensitive)
-        }
-        guard copy.contains(where: { $0.isLetter || $0.isNumber }) else {
-            throw ToolArgumentError(path: "$.markup.html", issue: "the expanded view repeats the capsule. Include a verified detail that helps a decision, an actual control or the original work. For a transient answer reply in conversation.")
-        }
-    }
-
-    /// A host-built static subject belongs to its original instance. Keep live name bindings intact.
     mutating func bindReusedGlanceTitle() {
         let pattern = #"^<div class='calm-glance'><small class='calm-label'>[^<]*</small>"#
         compactHTML = compactHTML.replacingOccurrences(of: pattern,
@@ -127,7 +109,7 @@ struct CardMarkup: Codable, Equatable {
     }
 
     func hasSameDesign(as other: CardMarkup) -> Bool {
-        html == other.html && compactHTML == other.compactHTML && css == other.css
+        html == other.html && compactHTML == other.compactHTML && css == other.css && scene == other.scene && program == other.program
     }
     func validateBindings(available: Set<String>, requiredLive: Set<String> = []) throws {
         try reminder?.validate(available: available)
@@ -140,17 +122,12 @@ struct CardMarkup: Codable, Equatable {
         try validateLiveReadings(requiredLive)
     }
     func validateLiveReadings(_ keys: Set<String>) throws {
-        guard !keys.isEmpty else { return }
-        guard keys.isSubset(of: bindingKeys),
-            !keys.isDisjoint(with: Self.bindingKeys(in: html)),
-            !keys.isDisjoint(with: Self.bindingKeys(in: compactHTML))
-        else {
-            throw AppError.message(
-                "Declared live readings must actually appear in data-bind attributes. Bind every declared key somewhere, and bind a useful live value in BOTH html and compactHTML. Never replace these bindings with captured text."
-            )
+        let missing = keys.subtracting(bindingKeys)
+        guard missing.isEmpty else {
+            throw AppError.message("Bind live readings to the presentation: " + missing.sorted().joined(separator: ", "))
         }
     }
-    enum CodingKeys: String, CodingKey { case html, compactHTML, css, height, interfaceLanguage, reminder }
+    enum CodingKeys: String, CodingKey { case html, compactHTML, css, height, interfaceLanguage, reminder, scene, program }
     init(html: String, compactHTML: String = "", css: String, height: Double = 170) {
         self.html = html
         self.compactHTML = compactHTML
@@ -159,6 +136,8 @@ struct CardMarkup: Codable, Equatable {
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        program = try c.decodeIfPresent(CardProgram.self, forKey: .program)
+        scene = try c.decodeIfPresent(CardScene.self, forKey: .scene)
         reminder = try c.decodeIfPresent(CardReminderRule.self, forKey: .reminder)
         interfaceLanguage = try c.decodeIfPresent(String.self, forKey: .interfaceLanguage)
         html = try c.decode(String.self, forKey: .html)
@@ -166,12 +145,11 @@ struct CardMarkup: Codable, Equatable {
         enum GeneratedKey: String, CodingKey { case glance }
         struct Glance: Decodable { let subject: String; let valueKey: String; var unit: String? }
         let generated = try decoder.container(keyedBy: GeneratedKey.self)
-        if let glance = try generated.decodeIfPresent(Glance.self, forKey: .glance) {
+        if compactHTML.isEmpty, let glance = try generated.decodeIfPresent(Glance.self, forKey: .glance) {
             let subject = glance.subject.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !subject.isEmpty, subject.count <= 40,
-                glance.valueKey.range(of: "^[A-Za-z][A-Za-z0-9_-]{0,31}$", options: .regularExpression) != nil,
-                Self.bindingKeys(in: html).contains(glance.valueKey) else {
-                throw ToolArgumentError(path: "$.markup.glance", issue: "Supply a short object name and a valueKey bound in the expanded HTML.")
+                glance.valueKey.range(of: "^[A-Za-z][A-Za-z0-9_-]{0,31}$", options: .regularExpression) != nil else {
+                throw ToolArgumentError(path: "$.markup.glance", issue: "Supply a short object name and a declared valueKey.")
             }
             let label = subject.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
             compactHTML = "<div class='calm-glance'><small class='calm-label'>" + label
@@ -187,23 +165,43 @@ struct CardMarkup: Codable, Equatable {
             throw AppError.message("Keep the generated interaction card small.")
         }
         let combined = (html + compactHTML + css).lowercased()
-        // Runtime sanitization and CSP are independent defenses. No model-authored scripts.
         guard
             ![
-                "<script", "<iframe", "<object", "<embed", "<svg", "<math", "javascript:", "@import", "url(",
+                "<script", "<iframe", "<object", "<embed", "<math", "javascript:", "@import", "url(",
                 "expression(", "<link", "<meta", "<img", "<style",
             ].contains(where: combined.contains)
         else {
             throw AppError.message("Cards support HTML and local CSS only, without scripts or external resources.")
         }
         var value = self
-        value.height = min(320, max(100, height))
+        value.height = max(100, height)
         return value
     }
+    var showsImages: Bool {
+        html.range(of: #"<(?:div|section|figure|span)\b[^>]*\sdata-images\s*=\s*["']attachments["']"#,
+                   options: .regularExpression) != nil
+    }
+
+    var hasOutput: Bool {
+        html.range(of: #"<(?:div|section|p|span|strong|ol|ul)\b[^>]*\sdata-output\s*=\s*["'](?:entries|text|field)["']"#,
+                   options: .regularExpression) != nil
+    }
+
+    func validateModelButton() throws {
+        let html = program?.html ?? self.html
+        let options: String.CompareOptions = [.regularExpression,.caseInsensitive]
+        guard html.range(of: #"\bdata-action\s*=\s*["']process["']"#,options:options) != nil,
+              html.range(of: #"\bdata-(?:input|change)\s*=\s*["']process["']"#,options:options) == nil,
+              compactHTML.range(of: #"\bdata-(?:action|input|change|enter)\s*=\s*["']process["']"#,options:options) == nil else {
+            throw ToolArgumentError(path:program == nil ? "$.markup.html" : "$.app.html",
+                issue:"Bind process to a visible control on the expanded card. Keep it off input and change handlers.")
+        }
+    }
+
     func validateActions(_ allowed: Set<String>, fields: Set<String> = []) throws {
         let source = html + compactHTML
         let regex = try NSRegularExpression(
-            pattern: #"data-(action|field|input|change)\s*=\s*["']([^"']+)["']"#, options: .caseInsensitive)
+            pattern: #"data-(action|field|input|change|enter)\s*=\s*["']([^"']+)["']"#, options: .caseInsensitive)
         for match in regex.matches(in: source, range: NSRange(source.startIndex..., in: source)) {
             guard let typeRange = Range(match.range(at: 1), in: source),
                 let range = Range(match.range(at: 2), in: source),
@@ -214,8 +212,15 @@ struct CardMarkup: Codable, Equatable {
         }
         let controls = try NSRegularExpression(pattern: #"<(?:input|select|textarea)\b[^>]*>"#, options: .caseInsensitive)
         for match in controls.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
-            guard let range = Range(match.range, in: html),
-                html[range].range(of: #"\bdata-field\s*=\s*["'][^"']+["']"#, options: [.regularExpression,.caseInsensitive]) != nil else {
+            guard let range = Range(match.range, in: html) else { continue }
+            let tag = html[range]
+            if tag.range(of: #"^<input\b[^>]*\stype\s*=\s*(?:["']button["']|button(?=[\s/>]))"#, options: [.regularExpression,.caseInsensitive]) != nil {
+                guard tag.range(of: #"\sdata-action\s*=\s*["'][^"']+["']"#, options: [.regularExpression,.caseInsensitive]) != nil else {
+                    throw ToolArgumentError(path: "$.markup.html", issue: "Bind the button to a registered action.")
+                }
+                continue
+            }
+            guard tag.range(of: #"\bdata-field\s*=\s*["'][^"']+["']"#, options: [.regularExpression,.caseInsensitive]) != nil else {
                 throw ToolArgumentError(path: "$.markup.html", issue: "Bind each editable control to a registered field. If this operation is new, extend the current card’s behavior before presenting it.")
             }
         }
@@ -235,35 +240,16 @@ struct CardMarkup: Codable, Equatable {
         }
     }
     var boundControlIDs: Set<String> {
-        let pattern = #"\bdata-(?:action|input|change)\s*=\s*["']([^"']+)["']"#
+        let html = program?.html ?? self.html
+        let pattern = #"\bdata-(?:action|input|change|enter)\s*=\s*["']([^"']+)["']"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return [] }
         return Set(regex.matches(in: html, range: NSRange(html.startIndex..., in: html)).compactMap {
             Range($0.range(at: 1), in: html).map { String(html[$0]) }
         })
     }
-    func actionsBound(to key: String) -> Set<String> {
-        guard let buttons = try? NSRegularExpression(pattern: #"<button\b[^>]*>"#, options: .caseInsensitive) else {
-            return []
-        }
-        var result = Set<String>()
-        for match in buttons.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
-            guard let range = Range(match.range, in: html) else { continue }
-            let tag = String(html[range])
-            guard
-                tag.range(
-                    of: "data-bind\\s*=\\s*[\"']" + key + "[\"']", options: [.regularExpression, .caseInsensitive])
-                    != nil,
-                let action = try? NSRegularExpression(
-                    pattern: #"data-action\s*=\s*["']([^"']+)["']"#, options: .caseInsensitive),
-                let value = action.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag)),
-                let id = Range(value.range(at: 1), in: tag)
-            else { continue }
-            result.insert(String(tag[id]))
-        }
-        return result
-    }
     static let prompt = """
-        Generate a genuinely task-specific HTML/CSS card, not a fixed toolbar template. Return markup: {html, css, height}. html is the interaction fragment (100–320px tall, 300px wide). The host renders media/timer controls and the optional primary action of other interactive cards. Set compactLabel on one directly usable action. For other webpage tasks also return compactHTML: a read-only 82×28px view showing the recognizable object name above its most useful live value. This is not a fixed mode: generate structure appropriate to the actual intent. Use shared CSS scoped to separate compact/expanded classes. Keep compactHTML free of buttons and inputs. Design hierarchy and grouping appropriate to the task. Use flex/grid, text, buttons, small badges; no headings about the app, dashboards, decorative subtitles, progress bars for music, or endless animation. Inherit the system font and primary text color. --accent and --muted are text colors; --soft and --line are translucent backgrounds/borders ONLY, never text colors. Use at most three actions; avoid menus of every website feature. No JS, event attributes, external assets, URLs, SVG, iframe, style tags or remote CSS. Tags allowed: div, span, p, strong, em, small, section, header, footer, h1,h2,h3, button, input, textarea, select, option, label, ul,ol,li,br,hr,table,caption,thead,tbody,tr,th,td,figure,figcaption. Every interactive button must have data-action="an allowed action id". Inputs use data-field="a declared field key" for local forms, or the corresponding binding action ID for webpage controls; registered actions receive their values. Native host handles actual execution. Use supplied state keys, including host runtime source keys, with data-bind for changing facts. title/status/detail are host keys; remaining/toggleLabel are for native tasks. Never invent facts. All visible factual text must be grounded in supplied state; dynamic facts should use data-bind. For media cards, title and status MUST use data-bind="title" and data-bind="status". Sound buttons should use media operation toggleMute with data-bind="muteLabel", never a webpage button name that changes after muting. Playback buttons should bind the media toggle operation: the host supplies their live Play/Pause icon and label. Never write a literal song name, artist, duration or Playing/Paused into the markup; omit unsupported metadata or bind a verified reading. Use one title, one muted status, and a clean control row, no nested button panels. Do not place overlays over controls. Use modest spacing and comfortable click targets. Keep layout stable while state updates; the host supplies restrained interaction transitions; do not author your own animations. This is a side-screen tool, designed to be understood at a glance.
+        Return markup with html, optional css and estimated natural height at 300px wide. Adapt to a resizable window. Use compactHTML for a custom read-only capsule. The host supplies native transport and any optional quick action.
+        Use supported HTML, local CSS and passive inline SVG icons with accessible names. Scripts, event attributes, external assets and embedded pages are unavailable in markup. Use data-action for registered controls, data-field for declared inputs, and data-bind for changing values. To submit from a text field with Enter, set data-enter to the registered action ID. Shift+Enter retains its normal behavior. Mark an action with formnovalidate to skip native field validation for that action. Bind a radio group to one data-field with distinct values. Ground factual text in supplied state. For changing media information bind title, status, toggleLabel or muteLabel as needed. Bind actions independently. Do not invent song metadata or playback state.
         \(visualBindings)
         \(ReminderDelivery.authoringGuidance)
         \(CalmVisualStyle.generationGuidance)
@@ -294,13 +280,144 @@ struct BoundCardAction: Codable {
     var compactPageURL: String? = nil
 }
 
+enum CardLayoutFailure: String, LocalizedError {
+    case unchanged, controls, output, rendering
+    var errorDescription: String? {
+        switch self {
+        case .unchanged: "The proposed design is identical. Change the visible layout."
+        case .controls: "Keep the process button and any required input visible."
+        case .output: "The result isn't visible. Bind data-output to entries, text or declared JSON fields and keep the values readable."
+        case .rendering: "The local renderer could not load the proposed layout."
+        }
+    }
+}
+
+extension CardMarkup {
+    @MainActor func checkWorkflowLayout(_ plan: ProjectProgram) async throws -> (layout:String, height:Double) {
+        guard !hasOutput || plan.hasTextPreview else { throw CardLayoutFailure.output }
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 300, height: min(900, max(100, height))), configuration: config)
+        defer { web.stopLoading() }
+        let keys = plan.steps.last?.output?.keys.sorted() ?? []
+        let sample = keys.isEmpty ? "Alpha\nBeta" : JSONText.encode(Dictionary(uniqueKeysWithValues: keys.map { ($0, "Alpha") }))
+        let state = HTMLCardView.renderState(["$output": sample], compact: false, formMode: true)
+        web.loadHTMLString(HTMLCardView.document(fragment: html, css: css, initialState: state), baseURL: nil)
+        for _ in 0..<80 {
+            try await Task.sleep(for: .milliseconds(40))
+            if !web.isLoading { break }
+        }
+        guard !web.isLoading, let result = try? await web.evaluateJavaScript("""
+            (() => {
+              if (!window.updateCard) return 'rendering';
+              const visible = el => el && el.getClientRects().length && el.offsetWidth && el.offsetHeight &&
+                cardVisible(el);
+              if (![...document.querySelectorAll('[data-action="process"]')].some(el=>visible(el) && el.matches('button,[role=button],input[type=button]')) ||
+                  (\(plan.source.needsText) && !visible(document.querySelector('[data-field="input"]')))) return 'controls';
+              if (\(showsImages)) {
+                window.showImages(['iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=']);
+                const image=document.querySelector('[data-images] img');
+                if(!image)return 'output';
+                image.width=64;image.height=48;
+                if(!visible(image))return 'output';
+              }
+              if (\(plan.usesModel)) {
+                if(document.querySelector('[data-input="process"],[data-change="process"]'))return 'controls';
+              }
+              const entries = [...document.querySelectorAll('[data-output]')];
+              if (!entries.length) return 'native plain text';
+              if (!entries.every(el => visible(el) && el.innerText.trim())) return 'output';
+              if (!entries.some(el => el.innerText.toLowerCase().includes('alpha'))) return 'output';
+              return entries.map(el => el.dataset.output === 'entries'
+                ? 'individual labelled entries, ' + getComputedStyle(el).display + ', ' + getComputedStyle(el).gridTemplateColumns
+                : el.dataset.output).join(', ');
+            })()
+            """) as? String else { throw CardLayoutFailure.rendering }
+        if let failure = CardLayoutFailure(rawValue: result) { throw failure }
+        if hasOutput && result == "native plain text" { throw CardLayoutFailure.output }
+        let controls = try await web.evaluateJavaScript("""
+            Math.ceil(Math.max(...Array.from(document.querySelectorAll('[data-action="process"],[data-field]'),
+              el => el.getBoundingClientRect().bottom)) + parseFloat(getComputedStyle(document.body).paddingBottom))
+            """) as? Double
+        return (result, max(height, controls ?? height))
+    }
+}
+
+extension CardMarkup {
+    @MainActor func checkRenderedTransition(action:String, input:[String:String], before:[String:String],
+                                             after:[String:String], expected:[String:String]) async throws {
+        let keys = Set(expected.keys).intersection(Self.bindingKeys(in:html))
+        guard !keys.isEmpty else { return }
+        let config=WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let bridge=HTMLCardView.Coordinator()
+        var submitted:[String:String]?
+        bridge.allowed=[action]
+        bridge.action = { _, raw in
+            guard let raw, let data=raw.data(using:.utf8) else { return }
+            submitted=(try? JSONSerialization.jsonObject(with:data)) as? [String:String]
+        }
+        config.userContentController.add(bridge,name:"card")
+        let web=WKWebView(frame:CGRect(x:0,y:0,width:300,height:min(900,max(100,height))),configuration:config)
+        web.navigationDelegate=bridge
+        bridge.view=web
+        defer { web.stopLoading(); config.userContentController.removeScriptMessageHandler(forName:"card") }
+        let state=HTMLCardView.renderState(before,compact:false,formMode:true)
+        bridge.state=state
+        web.loadHTMLString(HTMLCardView.document(fragment:html,css:css,initialState:state),baseURL:nil)
+        for _ in 0..<80 where !bridge.loaded { try await Task.sleep(for:.milliseconds(40)) }
+        guard bridge.loaded else { throw CardLayoutFailure.rendering }
+        let payload=JSONText.encode(["action":action,"input":input] as [String:Any])
+        let hit=try await web.evaluateJavaScript("""
+            (() => {
+               const p=\(payload), visible=e=>e && e.getClientRects().length && cardVisible(e);
+               for (const [k,v] of Object.entries(p.input)) {
+                   const options=[...document.querySelectorAll('input[data-field],textarea[data-field],select[data-field]')].filter(e=>e.dataset.field===k);
+                   const el=options.find(e=>!e.matches(':disabled') && (e.type!=='radio' || e.value===v));
+                   if (!el) {
+                     if (options.length && options.every(e=>e.matches(':disabled') || (e.type==='radio' && !e.checked))) continue;
+                     return false;
+                   }
+                   if (!visible(el)) return false;
+                   if (el.type==='radio') el.checked=true;
+                   else if (el.type==='checkbox') el.checked=(v==='true' || v==='1');
+                   else el.value=v;
+                   el.dispatchEvent(new Event('input',{bubbles:true}));
+                   el.dispatchEvent(new Event('change',{bubbles:true}));
+               }
+               const b=[...document.querySelectorAll('[data-action]')].find(e=>e.dataset.action===p.action && visible(e));
+               if (!b || b.disabled) return false;
+               b.click(); return true;
+            })()
+            """)
+        guard hit as? Bool == true else { throw ToolArgumentError(path:"$.markup",issue:"The expanded view cannot operate a declared field or button for the checked action.") }
+        for _ in 0..<25 where submitted==nil { try await Task.sleep(for:.milliseconds(20)) }
+        guard let submitted, before.filter({ input[$0.key] != nil }).merging(submitted, uniquingKeysWith:{ _,new in new }) == input else { throw ToolArgumentError(path:"$.checks.input",issue:"The actual expanded control did not submit the checked form values to its action.") }
+        let next=JSONText.encode(HTMLCardView.renderState(after,compact:false,formMode:true))
+        let outputs=JSONText.encode(expected.filter { keys.contains($0.key) })
+        let issues=try await web.evaluateJavaScript("""
+            (()=>{window.updateCard(\(next));
+                 return Object.entries(\(outputs)).flatMap(([k,v])=>{
+                     const nodes=[...document.querySelectorAll('[data-bind]')].filter(el=>el.dataset.bind===k);
+                     const visible=nodes.filter(el=>v==='' || (el.getClientRects().length && cardVisible(el)));
+                     if (visible.some(el=>el.innerText===v)) return [];
+                     return [k+(!nodes.length?' is missing':!visible.length?' is hidden':' has different rendered text')];
+                 });})()
+            """)
+        guard let failures=issues as? [String] else { throw CardLayoutFailure.rendering }
+        if !failures.isEmpty { throw ToolArgumentError(path:"$.markup.html",issue:"The expanded view failed read-back: " + failures.joined(separator:", ") + ". Bind visible outputs and preserve their text formatting. A declarative form provides these bindings without custom HTML.") }
+    }
+}
+
 struct HTMLCardView: NSViewRepresentable {
     let markup: CardMarkup
     let compact: Bool
     let state: [String: String]
     let allowedActions: Set<String>
+    var imageURLs: [URL] = []
     var collectFields = false
     var measuresContent = false
+    var project: (AppModel,UUID)?
     var mediaActions: [String: String] = [:]
     var appearance: AppAppearance = .system
     var accent = "#a49bdf"
@@ -308,36 +425,54 @@ struct HTMLCardView: NSViewRepresentable {
     var compactHasGlyph = true
     let action: (String, String?) -> Void
     var interaction: (Bool) -> Void = { _ in }
-    var contentHeight: (Double) -> Void = { _ in }
+    var contentLayout: (Double, Double) -> Void = { _, _ in }
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> WKWebView {
+        makeView(context.coordinator)
+    }
+    func makeView(_ coordinator: Coordinator) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
-        config.userContentController.add(context.coordinator, name: "card")
+        config.userContentController.add(coordinator, name: "card")
         let view = WKWebView(frame: .zero, configuration: config)
         view.setValue(false, forKey: "drawsBackground")
-        view.navigationDelegate = context.coordinator
-        context.coordinator.view = view
-        updateNSView(view, context: context)
+        view.navigationDelegate = coordinator
+        coordinator.view = view
+        if let (model,id) = project {
+            let mount = ProjectSurface.Mount(view, id:id) { [weak coordinator] in coordinator?.loaded == true }
+            coordinator.mount = mount
+            model.projectMounts.add(mount)
+        }
+        update(view, coordinator)
         return view
     }
     func updateNSView(_ view: WKWebView, context: Context) {
-        let c = context.coordinator
+        update(view, context.coordinator)
+    }
+    func update(_ view: WKWebView, _ c: Coordinator) {
         c.action = action
         c.interaction = interaction
         c.allowed = allowedActions
-        c.contentHeight = contentHeight
-        c.measuresHeight = (measuresContent || collectFields) && !compact
+        c.contentLayout = contentLayout
+        c.measuresHeight = measuresContent && !compact
         let fragment = compact ? markup.compactHTML : markup.html
-        let signature = fragment + markup.css + "\0" + (markup.interfaceLanguage ?? "")
+        let scene = compact ? nil : markup.scene
+        let signature = fragment + "\0" + markup.css + "\0" + (markup.interfaceLanguage ?? "") + (scene?.geometry ?? "") + String(scene?.duration ?? 0)
         c.state = Self.renderState(state, compact: compact, appearance: appearance, accent: accent,
                                    formMode: collectFields, measureContent: c.measuresHeight,
                                    mediaActions: mediaActions, reduceMotion: reduceMotion, compactHasGlyph: compactHasGlyph)
+        if c.imageURLs != imageURLs {
+            c.imageURLs = imageURLs
+            if signature == c.signature && c.loaded { c.updateImages() }
+        }
         if signature != c.signature {
+            c.imagesJob?.cancel()
             c.signature = signature
             c.loaded = false
-            view.loadHTMLString(Self.document(fragment: fragment, css: markup.css, language: markup.interfaceLanguage), baseURL: nil)
+            c.lastState = JSONText.encode(c.state)
+            view.loadHTMLString(Self.document(fragment: fragment, css: markup.css, language: markup.interfaceLanguage,
+                initialState: c.state, scene: scene), baseURL: nil)
         } else {
             c.pushState()
         }
@@ -350,12 +485,15 @@ struct HTMLCardView: NSViewRepresentable {
             "mediaActions": JSONText.encode(mediaActions), "reduceMotion": String(reduceMotion), "compactHasGlyph": String(compactHasGlyph)]]
     }
     static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
+        coordinator.mount = nil
+        coordinator.imagesJob?.cancel()
         coordinator.interaction(false)
         view.configuration.userContentController.removeScriptMessageHandler(forName: "card")
         view.navigationDelegate = nil
     }
     final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         weak var view: WKWebView?
+        var mount: ProjectSurface.Mount?
         var signature = ""
         var state: [String: [String: String]] = [:]
         var lastState = ""
@@ -365,8 +503,27 @@ struct HTMLCardView: NSViewRepresentable {
         var dragStart: NSPoint?
         var action: (String, String?) -> Void = { _, _ in }
         var interaction: (Bool) -> Void = { _ in }
-        var contentHeight: (Double) -> Void = { _ in }
+        var contentLayout: (Double, Double) -> Void = { _, _ in }
         var measuresHeight = false
+        var imageURLs: [URL] = []
+        var imagesJob: Task<Void, Never>?
+        func updateImages() {
+            imagesJob?.cancel()
+            guard signature.contains("data-images") else { return }
+            imagesJob = Task { [weak self, imageURLs] in
+                var images = [String]()
+                for url in imageURLs {
+                    guard !Task.isCancelled else { return }
+                    guard let pixels = await CardRuntime.shared.thumbnail(url, pixels: 240),
+                          let png = NSBitmapImageRep(cgImage: pixels).representation(using: .png, properties: [:])
+                    else { continue }
+                    images.append(png.base64EncodedString())
+                }
+                guard !Task.isCancelled, let view = self?.view else { return }
+                view.callAsyncJavaScript("window.showImages(images)", arguments: ["images": images], in: nil, in: .page, completionHandler: nil)
+            }
+        }
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { loaded = false }
         func pushState() {
             guard loaded, let data = try? JSONSerialization.data(withJSONObject: state, options: [.sortedKeys]),
                 let json = String(data: data, encoding: .utf8), json != lastState
@@ -375,9 +532,10 @@ struct HTMLCardView: NSViewRepresentable {
             view?.evaluateJavaScript("window.updateCard(\(json))", completionHandler: nil)
         }
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard view === webView else { return }
             loaded = true
-            lastState = ""
             pushState()
+            updateImages()
         }
         func webView(
             _ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
@@ -392,12 +550,15 @@ struct HTMLCardView: NSViewRepresentable {
         ) {
             guard message.frameInfo.isMainFrame, let body = message.body as? [String: Any] else { return }
             if let height = body["height"] as? Double, measuresHeight, height.isFinite {
-                contentHeight(min(320, max(100, height)))
+                contentLayout(max(100, height), body["requiredWidth"] as? Double ?? 0)
                 return
             }
             if let phase = body["drag"] as? String {
                 guard let window = view?.window, window.isVisible else { return }
                 if phase == "end" {
+                    if dragStart != nil, body["doubleClick"] as? Bool == true {
+                        (window.delegate as? FloatingTaskWindows)?.restoreDefaultSize(of: window)
+                    }
                     (window as? ShellPanel)?.moveInteraction(false)
                     dragOrigin = nil
                     dragStart = nil
@@ -426,36 +587,70 @@ struct HTMLCardView: NSViewRepresentable {
             action(id, value)
         }
     }
-    static func document(fragment: String, css: String, language: String? = nil) -> String {
+    static func document(fragment: String, css: String, language: String? = nil,
+                         initialState: [String:[String:String]] = [:], scene: CardScene? = nil) -> String {
         let nonce = UUID().uuidString
         let locale = language.flatMap { CardMarkup.localeIdentifier(for: $0) } ?? "en"
         let catalogs = fragment.contains("data-catalog") ? Dictionary(uniqueKeysWithValues: ChoiceCatalog.allCases.filter { fragment.contains($0.rawValue) }.map { ($0.rawValue, $0.choices(locale: Locale(identifier: locale))) }) : [:]
-        let payload = JSONText.encode(["catalogs": catalogs, "locale": locale, "html": fragment, "css": css, "hostCSS": CalmVisualStyle.css])
+        let payload = JSONText.encode(["initialState":initialState, "catalogs": catalogs, "locale": locale, "html": fragment, "css": css])
             .replacingOccurrences(of: "<", with: "\\u003c")
         return """
             <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-\(nonce)'; style-src 'unsafe-inline'; img-src 'none'; connect-src 'none'; font-src 'none'; media-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-\(nonce)'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; font-src 'none'; media-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
             <style>
+            @layer orvlet {
             :root{color-scheme:light dark;--accent:#a49bdf;--muted:#88858e;--line:#8882;--soft:#8881}
-            *{box-sizing:border-box}html,body{margin:0;background:transparent;font:12px -apple-system,BlinkMacSystemFont,sans-serif;color:light-dark(#292832,#eeedf3);overflow:hidden;height:100%}body{padding:6px 8px}h1,h2,h3,p{margin:0}h1{font-size:24px}h2{font-size:16px}h3{font-size:13px}small{color:var(--muted);font-size:10px}button,input{font:inherit;color:inherit}button{border:1px solid var(--line);background:var(--soft);border-radius:9px;padding:6px 9px;cursor:pointer;min-height:28px}button:hover{background:color-mix(in srgb,var(--accent) 22%,transparent)}button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:1px}input{background:var(--soft);border:1px solid var(--line);border-radius:7px;padding:6px;max-width:100%}#surface{overflow:auto;height:100%;max-height:100%}button:disabled{opacity:.45}*{animation:none!important}:is(button,input,textarea,select){transition:background-color .14s ease,border-color .14s ease!important}html[data-reduce-motion=true] *{transition:none!important}
+            *{box-sizing:border-box}html,body{margin:0;background:transparent;font:12px -apple-system,BlinkMacSystemFont,sans-serif;color:light-dark(#292832,#eeedf3);overflow:hidden;height:100%}body{padding:6px 8px}h1,h2,h3,p{margin:0}h1{font-size:24px}h2{font-size:16px}h3{font-size:13px}small{color:var(--muted);font-size:10px}button,input{font:inherit;color:inherit}#surface{overflow:auto;height:100%;max-height:100%}button:disabled{opacity:.45}:is(button,input,textarea,select){transition:background-color .14s ease,border-color .14s ease}
+            html:is([data-reduce-motion=true],[data-compact=true]),
+            html:is([data-reduce-motion=true],[data-compact=true]) *,
+            html:is([data-reduce-motion=true],[data-compact=true]) *::before,
+            html:is([data-reduce-motion=true],[data-compact=true]) *::after {animation:none!important;transition:none!important}
             html[data-compact="true"] body{padding:0;font-size:11px}html[data-compact="true"] #surface{overflow:hidden}html[data-compact="true"] h1,html[data-compact="true"] h2{font-size:14px}
-            select[hidden]{display:none!important}.clock-zone .choice-trigger{grid-area:1/1/2/3}.data-input .choice-trigger{grid-area:2/1/3/3}.choice-trigger{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.choice-dialog{padding:8px;width:min(240px,92vw);max-height:92vh;background:Canvas;color:CanvasText;border:1px solid var(--line);border-radius:10px}.choice-dialog[open]{display:flex;flex-direction:column;gap:6px}.choice-dialog::backdrop{background:#5552}.choice-dialog div{overflow:auto}.choice-dialog input{flex:none;width:100%}.choice-dialog button{display:block;width:100%;text-align:start;background:transparent;border:0}.choice-dialog button:hover,.choice-dialog button:focus-visible{background:var(--soft)}
+            [hidden],dialog:not([open]){display:none!important}.clock-zone .choice-trigger{grid-area:1/1/2/3}.data-input .choice-trigger{grid-area:2/1/3/3}.choice-trigger{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.choice-dialog{padding:8px;width:min(240px,92vw);max-height:92vh;background:Canvas;color:CanvasText;border:1px solid var(--line);border-radius:10px}.choice-dialog[open]{display:flex;flex-direction:column;gap:6px}.choice-dialog::backdrop{background:#5552}.choice-dialog div{overflow:auto}.choice-dialog input{flex:none;width:100%}.choice-dialog button{display:block;width:100%;text-align:start;background:transparent;border:0}.choice-dialog button:hover,.choice-dialog button:focus-visible{background:var(--soft)}
+            [data-images]:empty{display:none}[data-images] img{width:100%;max-width:100%;max-height:124px;object-fit:contain;border-radius:8px}
+            [data-output]{overflow-wrap:anywhere;user-select:text}[data-output]:empty{display:none}
+            [data-output="text"]{white-space:pre-wrap}
+            .output-item{display:flex;align-items:baseline;gap:12px;padding:8px 0}
+            .output-key{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+            .output-value{font-size:14px;font-weight:500}
+            \(CalmVisualStyle.css)
+            }
             </style></head><body><main id="surface"></main><script nonce="\(nonce)">
+            \(CardVisibility.source)
             const payload=\(payload);
             document.documentElement.lang=payload.locale;
-            const permitted=new Set('DIV SPAN P STRONG EM SMALL SECTION HEADER FOOTER H1 H2 H3 BUTTON INPUT TEXTAREA SELECT OPTION LABEL UL OL LI BR HR TABLE CAPTION THEAD TBODY TR TH TD FIGURE FIGCAPTION'.split(' '));
-            const attributes=new Set(['class','style','title','aria-label','role','scope','data-catalog','data-column','data-series','data-x','data-x-format','data-action','data-field','data-input','data-change','data-bind','placeholder','type','value','min','max','step','rows','required','selected','checked']);
-            const safeCSS=s=>!/[\\\\@]|url\\s*\\(|expression\\s*\\(|image-set\\s*\\(|position\\s*:\\s*(fixed|absolute)/i.test(s);
-            \(CalmVisualStyle.harmonizeScript)
+            const permitted=new Set('\(CardMarkup.elements)'.split(' ')), inert=\(JSONText.encode(CardMarkup.inertElements));
+            const reservedIDs=new Set(['surface','webkit','updateCard','showImages','protectedProcess','formMode','measureContent','isCompact']);
+            const attributes=new Set(['class','style','title','for','formnovalidate','aria-describedby','aria-labelledby','aria-controls','aria-expanded','aria-pressed','aria-checked','aria-invalid','aria-required','aria-selected','aria-orientation','aria-label','aria-hidden','aria-current','aria-live','role','scope','hidden','disabled','readonly','open','colspan','rowspan','label','cols','maxlength','inputmode','data-fold-long','data-catalog','data-column','data-series','data-x','data-x-format','data-action','data-field','data-input','data-change','data-enter','tabindex','aria-disabled','data-bind','data-output','data-key','data-images','placeholder','type','value','min','max','step','rows','required','selected','checked']);
+            const safeCSS=s=>!/[\\\\]|@(?!media\\b|supports\\b|container\\b|keyframes\\b)|url\\s*\\(|expression\\s*\\(|image-set\\s*\\(/i.test(s);
             const template=document.createElement('template');template.innerHTML=payload.html;
-            function clean(node){
+            const svgNS='http://www.w3.org/2000/svg';
+            const shapes=new Set(['svg','g','path','circle','ellipse','rect','line','polyline','polygon','title']);
+            const geometry=new Set('class viewBox width height x y cx cy r rx ry x1 y1 x2 y2 d points fill fill-rule stroke stroke-width stroke-linecap stroke-linejoin opacity transform aria-hidden'.split(' '));
+            function cleanShape(node){
               if(node.nodeType===3)return document.createTextNode(node.textContent);
-              if(node.nodeType!==1||!permitted.has(node.tagName))return document.createTextNode('');
-              const el=document.createElement(node.tagName.toLowerCase());
-              for(const a of node.attributes)if(attributes.has(a.name)&& (a.name!=='style'||safeCSS(a.value)))el.setAttribute(a.name,a.value);
-              harmonize(el.style);
+              if(node.namespaceURI!==svgNS || !shapes.has(node.localName))return document.createTextNode('');
+              const el=document.createElementNS(svgNS,node.localName);
+              for(const a of node.attributes)if(geometry.has(a.name)&&safeCSS(a.value))el.setAttribute(a.name,a.value);
+              for(const child of node.childNodes)el.appendChild(cleanShape(child));
+              return el;
+            }
+            function clean(node){
+              if(node.namespaceURI===svgNS)return cleanShape(node);
+              if(node.nodeType===3)return document.createTextNode(node.textContent);
+              if(node.nodeType!==1 || !(permitted.has(node.tagName)||Object.hasOwn(inert,node.tagName)))return document.createTextNode('');
+              const el=document.createElement(Object.hasOwn(inert,node.tagName)?inert[node.tagName]:node.tagName.toLowerCase());
+              for(const a of node.attributes){
+                if(a.name==='id' && !reservedIDs.has(a.value) && !(a.value in window) && !(a.value in document))el.id=a.value;
+                if(a.name==='name' && el.matches('input,textarea,select,button'))el.name=a.value;
+                if(attributes.has(a.name) && (a.name!=='style'||safeCSS(a.value)))el.setAttribute(a.name,a.value);
+              }
+              if(el.type==='radio' && !el.name && el.dataset.field)el.name=el.dataset.field;
+              for(const name of Array.from(el.style)){
+                if(el.style.getPropertyPriority(name) && /^(?:all|display|animation|transition)(?:-|$)/.test(name))el.style.setProperty(name,el.style.getPropertyValue(name));
+              }
               if(el.tagName==='BUTTON')el.type='button';
-              if(el.tagName==='INPUT'&&!['text','number','range','checkbox','date','time'].includes(el.type))el.type='text';
+              if(el.tagName==='INPUT'&&['file','image','submit'].includes(el.type))el.disabled=true;
               for(const ch of node.childNodes)el.appendChild(clean(ch));return el;
             }
             for(const ch of template.content.childNodes)document.querySelector('#surface').appendChild(clean(ch));
@@ -471,7 +666,7 @@ struct HTMLCardView: NSViewRepresentable {
                     }
                     for (const option of prior) if (![...select.options].some(o=>o.value===option.value)) select.add(option);
                 }
-                if (select.options.length > 1) installPicker(select);
+                if (Array.isArray(rows) && !select.hidden && !select.matches(':disabled') && select.options.length > 1) installPicker(select);
             }
             function installPicker(select) {
                 const trigger = document.createElement('button');
@@ -489,7 +684,7 @@ struct HTMLCardView: NSViewRepresentable {
                     dialog.className = 'choice-dialog';
                     dialog.setAttribute('aria-label',trigger.getAttribute('aria-label'));
                     search.type = 'search';
-                    search.placeholder = payload.locale.startsWith('zh') ? '搜索' : 'Search';
+                    search.placeholder = 'Search';
                     search.setAttribute('aria-label', search.placeholder);
                     function filter() {
                         list.replaceChildren();
@@ -508,7 +703,7 @@ struct HTMLCardView: NSViewRepresentable {
                             });
                             list.append(button);
                         }
-                        if (!list.childElementCount) list.textContent = payload.locale.startsWith('zh') ? '没有匹配项' : 'No matches';
+                        if (!list.childElementCount) list.textContent = 'No matches';
                     }
                     search.oninput = filter;
                     search.onkeydown = e => { if (e.key==='ArrowDown') { e.preventDefault(); list.firstElementChild?.focus(); } };
@@ -524,23 +719,11 @@ struct HTMLCardView: NSViewRepresentable {
                     });
                 });
             }
-            const hostGlance = document.querySelector('#surface > .calm-glance .calm-value') !== null;
-            let customStyle;
             if(safeCSS(payload.css)){
-              const style=document.createElement('style');style.textContent=payload.css;document.head.appendChild(style);customStyle=style;
-              const harmonizeRules=rules=>{for(const rule of rules){if(rule.style)harmonize(rule.style);if(rule.cssRules)harmonizeRules(rule.cssRules)}};
-              if(style.sheet)harmonizeRules(style.sheet.cssRules);
+              const style=document.createElement('style');style.textContent=payload.css;document.head.appendChild(style);
             }
-            const hostStyle=document.createElement("style");hostStyle.textContent=payload.hostCSS;document.head.appendChild(hostStyle);
             \(CardVisuals.script)
-            function compactTimestamp(value) {
-                // ISO wall time belongs to the source zone. Preserve it when shortening a capsule.
-                const match = /^(\\d{4})-(\\d{2}-\\d{2})T(\\d{2}:\\d{2}):\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:?\\d{2})?$/.exec(value);
-                return match ? match[2] + ' ' + match[3] : value;
-            }
-            // A long secondary reading should not displace the primary result or its controls.
-            // Retain the original bound node so a live update respects the user's disclosure state.
-            const supportingReadings = Array.from(document.querySelectorAll('.calm-form .form-details > .calm-result')).flatMap(group => {
+            const supportingReadings = Array.from(document.querySelectorAll('[data-fold-long] > .calm-result')).flatMap(group => {
               const label = group.querySelector(':scope > small.calm-label');
               const body = group.querySelector(':scope > div');
               const value = body?.querySelector('.form-value[data-bind]');
@@ -569,7 +752,6 @@ struct HTMLCardView: NSViewRepresentable {
               for(const unit of document.querySelectorAll('.preset-unit,.preset-unit-suffix')){
                 const value=unit.previousElementSibling?.textContent.trim()||'';
                 const suffix=unit.textContent.trim();
-                // Formatted readings may put the unit before the number or inside a short status.
                 const words=value.toLocaleLowerCase().split(/[^\\p{L}\\p{N}°%]+/u);
                 if(unit.classList.contains('raw-value-unit')){
                   unit.hidden=!/^[+−-]?[0-9][0-9.,'\\s]*$/.test(value);
@@ -606,20 +788,155 @@ struct HTMLCardView: NSViewRepresentable {
                 row.append(value,stamp);list.append(row);
               }
             }
-            window.updateCard=({values:s,view})=>{if(customStyle && hostGlance)customStyle.disabled=view.compact==='true';document.documentElement.dataset.reduceMotion=view.reduceMotion||'false';window.measureContent=view.measureContent==='true';window.formMode=view.formMode==='true';if(window.formMode)for(const el of document.querySelectorAll('[data-field]'))if(Object.hasOwn(s,el.dataset.field)&&document.activeElement!==el&&!el.dataset.dirty){if(el.type==='checkbox')el.checked=s[el.dataset.field]==='true'||s[el.dataset.field]==='1';else el.value=s[el.dataset.field];el.syncLabel?.()};document.documentElement.style.setProperty('--glance-inset',view.compactHasGlyph==='false'?'0px':'26px');window.isCompact=view.compact==='true';document.documentElement.dataset.compact=String(window.isCompact);for(const el of document.querySelectorAll('[data-bind]')){el.textContent=Object.hasOwn(s,el.dataset.bind)?(window.isCompact?compactTimestamp(s[el.dataset.bind]):s[el.dataset.bind]):'—';el.dataset.longValue=String(el.textContent.length>48)};updateUnitSuffixes();updateSupportingReadings();updateVisuals(s);updateJournal(s.journalRecent);const playing=s.mediaPlaying==='true';for(const [id,op] of Object.entries(JSON.parse(view.mediaActions||'{}'))){if(!['toggle','play','pause','mute','unmute','toggleMute'].includes(op))continue;for(const b of document.querySelectorAll('button[data-action]')){if(b.dataset.action!==id)continue;if(['mute','unmute','toggleMute'].includes(op)){const muted=s.mediaMuted==='true',label=op==='unmute'||(op==='toggleMute'&&muted)?'Unmute':'Mute';b.textContent=label;b.setAttribute('aria-label',label);b.title=label;b.disabled=op==='mute'?muted:op==='unmute'?!muted:false;continue}const pause=op==='pause'||(op==='toggle'&&playing),label=pause?'Pause':'Play';b.classList.add('calm-transport');b.dataset.playing=String(pause);b.setAttribute('aria-label',label);b.title=label;b.disabled=op==='pause'?!playing:op==='play'?playing:false;b.replaceChildren();const icon=document.createElement('span');icon.className='calm-transport-icon';icon.setAttribute('aria-hidden','true');const text=document.createElement('span');text.textContent=label;b.append(icon,text)}}document.documentElement.style.colorScheme=view.appearance==='system'?'light dark':view.appearance;document.documentElement.style.setProperty('--accent',view.accent||'#a49bdf');reportHeight();requestAnimationFrame(reportHeight);};
-            let lastHeight=0;
-            function reportHeight(){if(!window.measureContent||window.isCompact||document.querySelector('#surface').clientWidth===0)return;const surface=document.querySelector('#surface'),top=surface.getBoundingClientRect().top,style=getComputedStyle(document.body);const height=Math.ceil(Math.max(0,...[...surface.children].map(n=>n.getBoundingClientRect().bottom-top+(parseFloat(getComputedStyle(n).marginBottom)||0)))+parseFloat(style.paddingTop)+parseFloat(style.paddingBottom));if(Math.abs(height-lastHeight)>1){lastHeight=height;window.webkit.messageHandlers.card.postMessage({height})}}
+            window.showImages=images=>{
+              const target=document.querySelector('#surface [data-images="attachments"]');
+              if(!target)return;
+              target.replaceChildren(...images.map(bytes=>{
+                const image=new Image();image.alt='';image.src='data:image/png;base64,'+bytes;return image;
+              }));
+            };
+            const outputs=[...document.querySelectorAll('#surface [data-output]')];
+            let previousOutput;
+            function renderOutput(text) {
+              if(!outputs.length || text===previousOutput)return;
+              previousOutput=text;
+              let fields;
+              try { const parsed=JSON.parse(text); if(parsed && typeof parsed==='object')fields=parsed } catch {}
+              const display=v=>typeof v==='string'?v:JSON.stringify(v);
+              const entries=fields && !Array.isArray(fields)?Object.entries(fields):
+                (fields || text.split(/\\r?\\n/).filter(Boolean)).map((v,i)=>[String(i+1),v]);
+              for(const el of outputs) {
+                el.replaceChildren();
+                if(el.dataset.output==='text')el.textContent=text;
+                if(el.dataset.output==='field' && fields && Object.hasOwn(fields,el.dataset.key))el.textContent=display(fields[el.dataset.key]);
+                if(el.dataset.output==='entries') {
+                  if(entries.length>256){el.textContent=text;el.style.whiteSpace='pre-wrap';continue}
+                  for(const [key,value] of entries){
+                    const item=document.createElement(el.matches('ol,ul')?'li':'div');
+                    const label=document.createElement('span'),body=document.createElement('span');
+                    item.className='output-item';label.className='output-key';body.className='output-value';
+                    label.textContent=key;body.textContent=display(value);
+                    item.append(label,body);el.append(item);
+                  }
+                }
+              }
+            }
+            const mediaButtons = Array.from(document.querySelectorAll('button[data-action]'), button => ({
+              button, disabled:button.disabled, label:button.hasAttribute('aria-label'), title:button.hasAttribute('title')
+            }));
+            \(CardFieldScript.read)
+            \(CardFieldScript.restore)
+            const dirtyFields = new Set();
+            window.updateCard=({values:s,view})=>{
+              window.protectedProcess=Object.hasOwn(s,'workflowStatus');
+              renderOutput(s.$output || '');
+              document.documentElement.dataset.runtime=s.runtimeStatus||'';
+              document.documentElement.dataset.reduceMotion=view.reduceMotion||'false';window.measureContent=view.measureContent==='true';window.formMode=view.formMode==='true';if(window.formMode)restoreFields(s,dirtyFields);
+              document.documentElement.style.setProperty('--glance-inset',view.compactHasGlyph==='false'?'0px':'26px');window.isCompact=view.compact==='true';document.documentElement.dataset.compact=String(window.isCompact);for(const el of document.querySelectorAll('[data-bind]')){el.textContent=Object.hasOwn(s,el.dataset.bind)?(window.isCompact?(s[el.dataset.bind]||(el.classList.contains('calm-value')?'—':'')):s[el.dataset.bind]):'—';el.dataset.longValue=String(el.textContent.length>48)};updateUnitSuffixes();updateSupportingReadings();updateVisuals(s);updateJournal(s.journalRecent);
+              const playing = s.mediaPlaying === 'true', muted = s.mediaMuted === 'true';
+              for (const [id, op] of Object.entries(JSON.parse(view.mediaActions || '{}'))) {
+                const sound = ['mute','unmute','toggleMute'].includes(op);
+                if (!sound && !['toggle','play','pause'].includes(op)) continue;
+                const pause = op === 'pause' || (op === 'toggle' && playing);
+                const unmute = op === 'unmute' || (op === 'toggleMute' && muted);
+                const label = sound ? (unmute ? 'Unmute' : 'Mute') : (pause ? 'Pause' : 'Play');
+                for (const {button:b,disabled,label:hasLabel,title:hasTitle} of mediaButtons) {
+                  if (b.dataset.action !== id) continue;
+                  b.dataset.playing = String(playing);
+                  b.dataset.muted = String(muted);
+                  if (!hasLabel) b.setAttribute('aria-label',label);
+                  if (!hasTitle) b.title = label;
+                  b.disabled = disabled || (op === 'mute' ? muted : op === 'unmute' ? !muted :
+                    op === 'pause' ? !playing : op === 'play' ? playing : false);
+                }
+              }
+              document.documentElement.style.colorScheme=view.appearance==='system'?'light dark':view.appearance;document.documentElement.style.setProperty('--accent',view.accent||'#a49bdf');reportHeight();requestAnimationFrame(reportHeight);};
+            let lastHeight=0,lastWidth=0;
+            function reportHeight(){
+              const surface=document.querySelector('#surface');
+              if(!window.measureContent||window.isCompact||!surface.clientWidth)return;
+              const top=surface.getBoundingClientRect().top-surface.scrollTop,style=getComputedStyle(document.body);
+              let bottom=0;
+              for(const child of surface.children){
+                const box=child.getBoundingClientRect();
+                if(box.height)bottom=Math.max(bottom,box.bottom-top+(parseFloat(getComputedStyle(child).marginBottom)||0));
+              }
+              const height=Math.ceil(bottom+parseFloat(style.paddingTop)+parseFloat(style.paddingBottom));
+              const overflow=surface.scrollWidth-surface.clientWidth;
+              const requiredWidth=overflow>2?innerWidth+overflow:0;
+              if(Math.abs(height-lastHeight)>1||requiredWidth!==lastWidth){
+                lastHeight=height;lastWidth=requiredWidth;
+                window.webkit.messageHandlers.card.postMessage({height,requiredWidth});
+              }
+            }
             const sizeObserver=new ResizeObserver(reportHeight);sizeObserver.observe(document.querySelector('#surface'));for(const child of document.querySelector('#surface').children)sizeObserver.observe(child);
-            function submitAction(id,automatic=false){const fields=[...document.querySelectorAll('[data-field]')];if(!automatic&&window.formMode&&fields.some(n=>!n.reportValidity()))return;const value=window.formMode?JSON.stringify(Object.fromEntries(fields.map(n=>[n.dataset.field,n.type==='checkbox'?String(n.checked):n.value]))):fields.find(n=>n.dataset.field===id)?.value||null;for(const field of fields)delete field.dataset.dirty;window.webkit.messageHandlers.card.postMessage({action:id,value})}
-            let inputTimer;document.addEventListener('input',e=>{if(e.target.dataset.field)e.target.dataset.dirty='true';if(e.target.dataset.input&&!e.isComposing){clearTimeout(inputTimer);const id=e.target.dataset.input;inputTimer=setTimeout(()=>submitAction(id,true),220)}});document.addEventListener('change',e=>{if(e.target.dataset.change){clearTimeout(inputTimer);submitAction(e.target.dataset.change,true)}});
-            document.addEventListener('click',e=>{const b=e.target.closest('[data-action]');if(!b){if(window.isCompact&&!['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName))window.webkit.messageHandlers.card.postMessage({action:'expand'});return;}submitAction(b.dataset.action)});
+            function submitAction(id,automatic=false,trusted=false,control=null){
+              if(id==='process' && window.protectedProcess && (automatic || !trusted))return;
+              if(!automatic) cancelPendingInput();
+              const fields=readFields(window.formMode && !automatic && !control?.hasAttribute('formnovalidate'));
+              if(!fields)return;
+              const value=window.formMode ? JSON.stringify(fields) : fields[id] ?? null;
+              dirtyFields.clear();
+              window.webkit.messageHandlers.card.postMessage({action:id,value});
+            }
+            const inputTimers=new Map();
+            function cancelPendingInput(){
+              for(const timer of inputTimers.values())clearTimeout(timer);
+              inputTimers.clear();
+            }
+            document.addEventListener('input',e=>{
+              if(e.target.dataset.field)dirtyFields.add(e.target.dataset.field);
+              if(e.target.dataset.input&&!e.isComposing){
+                const field=e.target, id=field.dataset.input;
+                clearTimeout(inputTimers.get(id));
+                inputTimers.set(id,setTimeout(()=>{
+                  inputTimers.delete(id);
+                  if(field.isConnected && !field.matches(':disabled') && field.dataset.input===id)submitAction(id,true);
+                },220));
+              }
+            });
+            document.addEventListener('change',e=>{
+              if(e.target.dataset.change){cancelPendingInput();submitAction(e.target.dataset.change,true)}
+            });
+            function activeControl(el) {
+              return el && !el.closest(':disabled,[hidden],[inert],[aria-disabled=true]') &&
+                cardVisible(el) && el.getClientRects().length;
+            }
+            document.addEventListener('click',e=>{
+              const b=e.target.closest('[data-action]');
+              if(!b){if(window.isCompact&&!['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName))window.webkit.messageHandlers.card.postMessage({action:'expand'});return;}
+              if(!activeControl(b)) return;
+              if(window.protectedProcess && b.dataset.action==='process' && !b.matches('button,[role=button],input[type=button]'))return;
+              submitAction(b.dataset.action,false,e.isTrusted,b);
+            });
             let drag=null;
             document.addEventListener('mousedown',e=>{if(e.button!==0||e.altKey||e.target.closest('button,input,textarea,select,summary,[data-action],[data-field]'))return;const surface=document.querySelector('#surface');if(surface.scrollHeight>surface.clientHeight&&e.clientX>=surface.getBoundingClientRect().right-12)return;drag={x:e.screenX,y:e.screenY,moved:false};window.webkit.messageHandlers.card.postMessage({drag:'start',x:e.screenX,y:e.screenY})});
             document.addEventListener('mousemove',e=>{if(!drag)return;if(!drag.moved&&Math.hypot(e.screenX-drag.x,e.screenY-drag.y)<5)return;drag.moved=true;window.getSelection()?.removeAllRanges();window.webkit.messageHandlers.card.postMessage({drag:'move',x:e.screenX,y:e.screenY})});
-            document.addEventListener('mouseup',()=>{if(!drag)return;drag=null;window.webkit.messageHandlers.card.postMessage({drag:'end'})});
-            document.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.tagName==='INPUT'&&e.target.dataset.field){const id=window.formMode?(e.target.dataset.input||e.target.dataset.change||document.querySelector('button[data-action]')?.dataset.action):e.target.dataset.field;if(id){e.preventDefault();clearTimeout(inputTimer);submitAction(id)}}});
+            document.addEventListener('mouseup',e=>{
+              if(!drag)return;
+              const doubleClick=e.detail===2 && !drag.moved && !window.getSelection()?.toString();
+              drag=null;
+              window.webkit.messageHandlers.card.postMessage({drag:'end',doubleClick});
+            });
+            document.addEventListener('keydown',e=>{
+              if(!e.isTrusted || e.defaultPrevented || e.isComposing || e.keyCode===229 || e.repeat ||
+                 e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
+              const field=e.target;
+              if(field.matches('[role=button][data-action]:not(button,input)') && (e.key==='Enter'||e.key===' ') && activeControl(field)){
+                e.preventDefault(); submitAction(field.dataset.action,false,true,field);return;
+              }
+              if(e.key!=='Enter' || !field.matches('input[data-field],textarea[data-field]'))return;
+              const id=field.dataset.enter || (field.tagName==='INPUT' &&
+                (window.formMode ? field.dataset.input || field.dataset.change : field.dataset.field));
+              if(!id)return;
+              const control=[...document.querySelectorAll('[data-action]')].find(b=>b.dataset.action===id && activeControl(b));
+              if(!control && (field.dataset.enter || (id==='process' && window.protectedProcess)))return;
+              e.preventDefault();submitAction(id,false,true,control);
+            });
             document.addEventListener('focusin',e=>{if(['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName))window.webkit.messageHandlers.card.postMessage({focus:true})});
             document.addEventListener('focusout',e=>{if(['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName))window.webkit.messageHandlers.card.postMessage({focus:false})});
+            if(payload.initialState.view)window.updateCard(payload.initialState);
+            \(scene?.script ?? "")
             </script></body></html>
             """
     }

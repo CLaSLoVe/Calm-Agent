@@ -1,4 +1,4 @@
-"""Own a private directory and process group for one Orvlet build or test run."""
+"""Own a private directory and process group for one Ferrila build or test run."""
 from contextlib import contextmanager
 import ctypes
 import fcntl
@@ -22,6 +22,26 @@ def use_workspace():
         os.execv(sys.executable, [sys.executable, __file__, sys.executable, *sys.argv])
 
 
+def user_temp_dir():
+    # Each workspace overrides TMPDIR. macOS still exposes the per-user directory.
+    return Path(subprocess.check_output(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR'], text=True).strip())
+
+
+def acquire_build_slot():
+    """Hold one slot across check.py and its nested build, including other checkouts."""
+    if os.environ.get('ORVLET_BUILD_SLOT') == os.environ[RUN_ENV]:
+        return
+    fd = os.open(user_temp_dir() / 'orvlet-build.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print('Waiting for the current Ferrila build or check to finish…', file=sys.stderr, flush=True)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    # The entry process owns the descriptor until exit, including exec into build.sh.
+    os.set_inheritable(fd, True)
+    os.environ['ORVLET_BUILD_SLOT'] = os.environ[RUN_ENV]
+
+
 def group_alive(group):
     try:
         os.killpg(group, 0)
@@ -34,8 +54,7 @@ def group_alive(group):
 
 def native_profile_path(directory):
     # The native harness requires a direct child of Foundation's per-user temp directory.
-    system_tmp = subprocess.check_output(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR'], text=True).strip()
-    return Path(system_tmp) / ('orvlet-native-check-' + directory.name)
+    return user_temp_dir() / ('orvlet-native-check-' + directory.name)
 
 
 @contextmanager
@@ -119,7 +138,8 @@ def keep_debug_app(source, destination):
         if not destination.exists():
             source.rename(destination)
         else:
-            if destination.is_symlink() or not (destination / 'Contents/MacOS/Orvlet').is_file():
+            if destination.is_symlink() or not any(
+                    (destination / 'Contents/MacOS' / name).is_file() for name in ('Ferrila', 'Orvlet')):
                 raise ValueError(f'Unexpected Debug product at {destination}')
             # macOS RENAME_SWAP puts the previous product in this run's scratch directory.
             if ctypes.CDLL(None, use_errno=True).renamex_np(os.fsencode(source), os.fsencode(destination), 2):
@@ -134,6 +154,12 @@ if __name__ == '__main__':
         sys.exit('Usage: build_workspace.py COMMAND [ARG ...]')
     if sys.argv[1] == '--worker':
         worker(sys.argv[2:])
+    elif sys.argv[1] == '--locked':
+        if len(sys.argv) < 3:
+            sys.exit('Usage: build_workspace.py --locked COMMAND [ARG ...]')
+        use_workspace()
+        acquire_build_slot()
+        os.execvp(sys.argv[2], sys.argv[2:])
     elif sys.argv[1] == '--keep-debug':
         keep_debug_app(Path(sys.argv[2]), Path(sys.argv[3]))
     else:

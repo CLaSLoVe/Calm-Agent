@@ -34,6 +34,29 @@ class BuildWorkspaceTests(unittest.TestCase):
             time.sleep(.02)
         self.fail(f'Worker did not create {path.name}')
 
+    def test_build_slot_queues_other_workspaces_and_allows_nested_build(self):
+        setup = ("import sys,time,pathlib; sys.path.insert(0,'scripts'); import build_workspace as w; "
+                 "w.user_temp_dir = pathlib.Path.cwd; ")
+        first = self.launch(setup + "w.acquire_build_slot(); w.acquire_build_slot(); "
+                            "pathlib.Path('holding').touch(); time.sleep(30)")
+        self.addCleanup(self.stop_worker, first)
+        self.wait_for_file(self.root / 'holding')
+        second = self.launch(setup + "pathlib.Path('waiting').touch(); w.acquire_build_slot(); "
+                             "pathlib.Path('entered').touch()")
+        self.addCleanup(self.stop_worker, second)
+        self.wait_for_file(self.root / 'waiting')
+        with self.assertRaises(subprocess.TimeoutExpired):
+            second.wait(timeout=.25)
+        self.assertFalse((self.root / 'entered').exists())
+        self.stop_worker(first)
+        self.assertEqual(second.wait(timeout=10), 0)
+        self.assertTrue((self.root / 'entered').exists())
+
+    def stop_worker(self, job):
+        if job.poll() is None:
+            job.terminate()
+            job.wait(timeout=10)
+
     def test_success_failure_and_active_neighbor(self):
         holding = self.launch("import os,time,pathlib; "
                               "pathlib.Path('holding').write_text(os.environ['TMPDIR']); time.sleep(30)")

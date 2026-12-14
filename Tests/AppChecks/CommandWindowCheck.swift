@@ -207,7 +207,7 @@
                 _ = try await model.endTask(receipt, action: .cancel)
                 try check(
                     model.sideTasks.first(where: { $0.id == receipt })?.status == "Cancelled"
-                        && model.dragAppearance(receipt).closeLabel == "Release to close"
+                        && model.dragAppearance(receipt).detachLabel == "Release to open in window"
                         && model.progressText("Thinking…") == "Choosing the next step…",
                     "Chinese requests retain English receipt, drag and progress UI labels")
                 model.collapse()

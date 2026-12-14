@@ -283,8 +283,7 @@
                     "An unrelated origin does not inherit the listening role")
                 model.selectTask(clockID, expanded: true)
                 try check(model.showingWeb, "Non-media tasks retain their direct source interaction")
-                let held = BrowserController(model: model)
-                model.parkedBrowsers[held.id] = held
+                let held = try model.browserSessions.openBackground()
                 model.browserRevision += 1
                 try await pause()
                 held.waitForInterface()

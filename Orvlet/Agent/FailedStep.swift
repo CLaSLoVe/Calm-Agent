@@ -1,6 +1,6 @@
 import Foundation
+import CryptoKit
 
-/// Retain only a failed, replayable tool definition within the current request revision.
 struct FailedStep {
     static let tools: Set<String> = ["present_ui", "query_api", "build_data_tool", "run_code", "compose_ui"]
     let name: String
@@ -20,7 +20,7 @@ struct FailedStep {
         else if let encoded = input["changes"] as? String, encoded.utf8.count <= 120_000 {
             changes = try JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: Any]
         } else { changes = nil }
-        guard let changes, !changes.isEmpty, JSONText.encode(changes).utf8.count <= 120_000 else { throw ToolArgumentError(path: "$.changes", issue: "supply the corrected argument(s) as a JSON object") }
+        guard let changes, JSONText.encode(changes).utf8.count <= 120_000 else { throw ToolArgumentError(path: "$.changes", issue: "supply the corrected argument(s) as a JSON object") }
         func merge(_ previous: [String: Any], _ patch: [String: Any]) -> [String: Any] {
             var result = previous
             for (key, value) in patch {
@@ -33,12 +33,27 @@ struct FailedStep {
         }
         var fields: [String: Any] = [:]
         var paths: [String: Any] = [:]
+        var bindings = Set<String>()
         for (key, value) in changes {
+            let name = key.hasPrefix("$.") ? String(key.dropFirst(2)) : key.hasPrefix(".") ? String(key.dropFirst()) : key
+            if ["goal","additionalGoals"].contains(name), !bindings.insert(name).inserted {
+                throw ToolArgumentError(path:"$." + name,issue:"Supply the binding once in changes.",reasonCode:"duplicate_binding")
+            }
             if key.hasPrefix("$.") { paths[key] = value }
             else if key.hasPrefix(".") { paths["$" + key] = value }
             else if key.contains(".") || key.contains("[") { paths["$." + key] = value }
             else { fields[key] = value }
         }
+        // The model may bind the repair itself. Never silently reuse a different retained index.
+        for key in ["goal","additionalGoals"] {
+            guard let value = input[key], !(value is NSNull) else { continue }
+            let path = "$." + key
+            guard fields[key] == nil, paths[path] == nil, !paths.keys.contains(where: { $0.hasPrefix(path + "[") }) else {
+                throw ToolArgumentError(path:path,issue:"Supply this binding once, on the repair or in changes.",reasonCode:"duplicate_binding")
+            }
+            fields[key] = value
+        }
+        guard !fields.isEmpty || !paths.isEmpty else { throw ToolArgumentError(path:"$.changes",issue:"Supply a correction.") }
         var patched = merge(arguments, fields)
         for path in paths.keys.sorted() {
             guard path.range(of: #"^\$(?:\.[A-Za-z_][A-Za-z0-9_-]*|\[[0-9]{1,4}\])+$"#, options: .regularExpression) != nil else {
@@ -67,55 +82,123 @@ struct FailedStep {
     }
 }
 
-/// Acquisition failed before a usable response existed. Keep this distinct from a
-/// bad pointer, calculation or layout: those can reuse the response already fetched.
 struct SourceReadFailure: LocalizedError {
     let url: String
     let reason: String
     var allowsCorrection = false
     var hostUnavailable = false
     var accessStatus: Int? = nil
+    struct Failure {
+        let url:String
+        let category:String
+        let detail:String
+        // nil means the transport or access check failed for the whole URL.
+        var representation:String? = nil
+    }
+    var failures: [Failure] = []
     var errorDescription: String? { reason }
     static func route(_ raw: String) -> String {
         guard let url = URLComponents(string: raw) else { return raw }
-        return (url.host?.lowercased() ?? "") + url.percentEncodedPath
+        let query = url.percentEncodedQuery.map { value in
+            "?" + SHA256.hash(data:Data(value.utf8)).prefix(12).map { String(format:"%02x",$0) }.joined()
+        } ?? ""
+        let port = url.port.flatMap { $0 == 443 ? nil : ":" + String($0) } ?? ""
+        return (url.host?.lowercased() ?? "") + port + (url.percentEncodedPath.isEmpty ? "/" : url.percentEncodedPath) + query
     }
 }
 
-/// Acquisition, definition repair and execution keep separate bounded failure counts.
-/// A valid source remains usable while independent definition errors are corrected.
 struct RequestRecovery {
     var siteDestination: String?
     private var failures: [String: Int] = [:]
+    private var observedSteps = Set<String>()
+    private var observedFacts = Set<Data>()
+    private(set) var progressCount = 0
+    private(set) var replanned = false
+    private var skippedObservationAt: Int?
+
+    mutating func skipUnavailableObservation() -> Bool {
+        guard skippedObservationAt != progressCount, !replanned else { return false }
+        skippedObservationAt = progressCount
+        return true
+    }
+
+    mutating func observed(_ tool: AgentToolName, signature: String, result: [String: Any],
+                           proof: ToolVerification?, facts: Set<Data>? = nil) -> Bool {
+        // Reading back a project cannot change an already declared binding or
+        // earn another retry for the same failed assignment.
+        if repairingBinding && replanned && (tool == .inspectResults || (tool == .controlTask && proof == nil)) { return false }
+        guard tool != .finish, tool != .loadTools, tool != .discoverTools,
+              result["superseded"] as? Bool != true, result["status"] as? String != "unchanged" else { return false }
+        if let facts {
+            guard !facts.isSubset(of:observedFacts) else { return false }
+            observedFacts.formUnion(facts)
+        } else {
+            let confirmed = proof?.needsInput == false || result["verified"] as? Bool == true ||
+                result["observation"] is String || result["run_id"] is String ||
+                (result["context_kind"] as? String == "page" && result["error"] == nil) ||
+                result["passed"] as? Bool == true || (result["exit"] as? NSNumber)?.intValue == 0
+            guard confirmed, observedSteps.insert(signature).inserted else { return false }
+        }
+        progressCount += 1
+        replanned = false
+        repairingBinding = false
+        return true
+    }
+    private var unavailableExecutables = Set<String>()
+    // Four failed rounds leave room for two blocked routes and an independent
+    // third attempt. This allowance is never renewed by progress or tool changes.
+    private(set) var remainingExploration = 4
+    mutating func noteUnavailable(source:SourceReadFailure?, executable:UnavailableExecutable?) -> Bool {
+        guard remainingExploration > 0 else { return false }
+        if let source {
+            // Changing a decoder or offset uses the shared repair, never a new acquisition allowance.
+            if !source.failures.isEmpty && source.failures.allSatisfy({ $0.representation != nil }) { return false }
+            let urls = source.failures.isEmpty ? [source.url] : source.failures.map(\.url)
+            guard urls.contains(where:{ !sourceUnavailable($0) }) else { return false }
+        } else if let executable {
+            guard unavailableExecutables.insert(executable.identity).inserted else { return false }
+        } else { return false }
+        remainingExploration -= 1
+        return true
+    }
+
+    private var unavailableReads = Set<String>()
     private var unavailableSources = Set<String>()
     private var unavailableHosts = Set<String>()
-    private var recoveredSource = false
-    private var alternativePageAttempted = false
+    private var failedReads = [[String:String]]()
     var sourceRecoveryContext: [String: Any]? {
-        guard !unavailableSources.isEmpty else { return nil }
-        return ["unavailableRoutes": unavailableSources.sorted(), "unavailableHosts": unavailableHosts.sorted()]
+        guard !unavailableSources.isEmpty || !failedReads.isEmpty else { return nil }
+        return ["unavailableRoutes": unavailableSources.sorted(), "unavailableHosts": unavailableHosts.sorted(), "failedReads":failedReads]
     }
     private(set) var definitionFailures = 0
-    private(set) var lastDefinitionIssue: String?
-    private(set) var repeatedDefinitionField = 0
-    private var definitionField: String?
-    mutating func definitionFailed(_ reason: String, field: String?) {
-        definitionFailures += 1
-        repeatedDefinitionField = field == definitionField ? repeatedDefinitionField + 1 : 1
-        definitionField = field
-        lastDefinitionIssue = reason
-    }
-    var needsAlternativeSource: Bool { unavailableSources.count == 1 && !recoveredSource && !alternativePageAttempted }
+    var lastDefinitionIssue: String?
+    var repairingBinding = false
     mutating func sourceFailed(_ failure: SourceReadFailure) {
-        unavailableSources.insert(SourceReadFailure.route(failure.url))
+        recordSourceFailures(failure.failures.isEmpty
+            ? [.init(url:failure.url,category:"source",detail:failure.reason)] : failure.failures)
         if failure.hostUnavailable, let host = URL(string: failure.url)?.host?.lowercased() { unavailableHosts.insert(host) }
-        recoveredSource = false
         switched = true
     }
-    mutating func attemptingPage(_ raw: String) {
-        if !unavailableSources.isEmpty, !sourceUnavailable(raw) { alternativePageAttempted = true }
+    private mutating func recordSourceFailures(_ failures:[SourceReadFailure.Failure]) {
+        for entry in failures {
+            let route = SourceReadFailure.route(entry.url)
+            if let representation = entry.representation { unavailableReads.insert(route + "#" + representation) }
+            else { unavailableSources.insert(route) }
+            var detail = ["route":route, "category":entry.category, "detail":String(entry.detail.prefix(180))]
+            detail["representation"] = entry.representation
+            failedReads.append(detail)
+        }
+        failedReads = Array(failedReads.suffix(32))
     }
-    mutating func sourceSucceeded() { recoveredSource = true }
+    mutating func sourceSucceeded(partialFailures:[SourceReadFailure.Failure] = []) {
+        recordSourceFailures(partialFailures)
+    }
+    static func representation(_ input:[String:Any]) -> String {
+        input["raw"] as? Bool == true ? "raw" : "document@" + String(input["byteOffset"] as? Int ?? 0)
+    }
+    func readUnavailable(_ url:String, _ input:[String:Any]) -> Bool {
+        sourceUnavailable(url) || unavailableReads.contains(SourceReadFailure.route(url) + "#" + Self.representation(input))
+    }
     func sourceUnavailable(_ raw: String) -> Bool {
         unavailableSources.contains(SourceReadFailure.route(raw)) || URL(string: raw)?.host.map { unavailableHosts.contains($0.lowercased()) } == true
     }
@@ -145,31 +228,21 @@ struct RequestRecovery {
         }
     }
     private var rejectedMethod: String?
-    var awaitingAlternative: Bool { rejectedMethod != nil }
-
-    mutating func starting(_ tool: String, _ arguments: [String: Any]) {
-        guard let rejectedMethod, !["load_tools", "finish"].contains(tool),
+    @MainActor mutating func starting(_ tool: String, _ arguments: [String: Any]) {
+        guard let rejectedMethod, !["load_tools", "discover_tools", "finish"].contains(tool),
             method(tool, arguments) != rejectedMethod else { return }
         self.rejectedMethod = nil
     }
     var requiresVerifiedResult: Bool { lastTool != nil }
 
-    private func method(_ tool: String, _ arguments: [String: Any]) -> String {
-        let source = arguments["source"] as? [String: Any] ?? arguments
-        let endpoint = (source["url"] as? String).flatMap(URLComponents.init(string:))
-        let site = endpoint?.host ?? ""
-        let resource = site + (endpoint?.percentEncodedPath ?? "")
-        switch tool {
-        case "build_data_tool": return tool + "/" + (arguments["source"] as? String ?? resource)
-        case "query_api": return tool + "/" + resource + (source["calculation"] is String ? "/calculation" : "/binding")
-        case "inspect_api", "read_value", "navigate": return tool + "/" + resource
-        case "present_ui": return tool + (arguments["markup"] == nil ? "/components" : "/markup")
-        case "finish": return tool + "/" + (arguments["outcome"] as? String ?? "")
-        default: return tool
-        }
+    @MainActor private func method(_ tool: String, _ arguments: [String: Any]) -> String {
+        RequestExecutionLedger.signature(tool, ToolContract.normalizedCardArguments(tool, arguments), goal:nil)
     }
 
-    func exhausted(_ tool: String, _ arguments: [String: Any]) -> Bool {
+    @MainActor func exhausted(_ tool: String, _ arguments: [String: Any]) -> Bool {
+        if let executable = arguments["executable"] as? String, unavailableExecutables.contains((executable as NSString).lastPathComponent),
+           LocalProgram.executable(executable) == nil { return true }
+        if let urls = arguments["urls"] as? [String], !urls.isEmpty, urls.allSatisfy({ readUnavailable($0,arguments) }) { return true }
         if ["query_api", "read_value", "inspect_api"].contains(tool) {
             let source = arguments["source"] as? [String: Any] ?? arguments
             var raw = source["url"] as? String ?? ""
@@ -181,12 +254,11 @@ struct RequestRecovery {
         return rejectedMethod == method(tool, arguments)
     }
 
-    mutating func record(_ tool: String, _ arguments: [String: Any], definitionIssue: Bool = false) -> Int {
-        // Independent corrections are progress, not evidence that a healthy source
-        // is unavailable. Bound repetitions of the exact invalid definition instead.
+    @MainActor mutating func record(_ tool: String, _ arguments: [String: Any], definitionIssue: Bool = false) -> Int {
         let key = method(tool, arguments) + (definitionIssue ? "/definition/" + JSONText.encode(arguments) : "")
         failures[key, default: 0] += 1
-        if !definitionIssue { total += 1; lastDefinitionIssue = nil; definitionField = nil; repeatedDefinitionField = 0 }
+        replanned = true
+        if definitionIssue { definitionFailures += 1 } else { total += 1 }
         if ["read_value", "query_api", "build_data_tool", "inspect_api"].contains(tool) {
             needsSourceReading = true
             let source = arguments["source"] as? [String: Any] ?? arguments
@@ -203,19 +275,47 @@ struct RequestRecovery {
             }
         }
         if !["finish", "load_tools", "arguments"].contains(tool) { lastTool = tool }
-        if failures[key, default: 0] >= 2 && !definitionIssue {
+        if !definitionIssue && !["finish","load_tools","arguments"].contains(tool) {
+            rejectedMethod = method(tool,arguments)
             switched = true
-            if ["query_api", "build_data_tool", "read_value", "inspect_api", "compose_ui", "present_ui", "reuse_saved_ui", "navigate"].contains(tool) {
-                rejectedMethod = key
-            }
         }
+
         return failures[key, default: 0]
     }
 }
 
 extension AgentController {
+    func recoverOrPause(_ error:Error, tool:String, arguments:[String:Any]) async throws -> String {
+        if executionLedger.awaitingReceipt { throw EffectUnconfirmed() }
+        try Task.checkCancellation()
+        // A withheld observation is a result of the inspection. No work was submitted for repair.
+        if (error as? ToolArgumentError)?.observationUnavailable == true,
+           DecisionLimit.budget?.retried != true,
+           recovery.skipUnavailableObservation() {
+            failedStep = nil
+            Diagnostics.record("observation_unavailable", ["name":tool,"stage":"withheld"])
+            return "The optional observation is unavailable. Do not repeat it or infer its contents. Continue with permitted evidence and verify the actual result. No action was applied."
+        }
+        return try recover(error,tool:tool,arguments:arguments)
+    }
+
+    private static func definitionRejected(_ error: Error) -> Bool {
+        error is ToolArgumentError || error is DecodingError || error is CardLayoutFailure || error is TaskCodeError
+    }
+
     func recover(_ error: Error, tool: String, arguments: [String: Any]) throws -> String {
+        if error is ProviderStop { throw error }
+        // Only an actual failed read or a failed capability lookup can establish
+        // an independent dead end. A proposed tool or changed payload cannot.
         let acquisition = (error as? SourceReadFailure).flatMap { $0.allowsCorrection ? nil : $0 }
+        let novel = recovery.noteUnavailable(source:acquisition, executable:error as? UnavailableExecutable)
+        let repairAvailable = !recovery.replanned && DecisionLimit.budget?.retried != true
+        guard repairAvailable || novel else {
+            try Task.checkCancellation()
+            throw RecoveryLimit(tool: tool, cause: error)
+        }
+        if repairAvailable { try DecisionLimit.claimRetry() }
+        else { Diagnostics.record("independent_observation",["name":tool,"remaining":recovery.remainingExploration]) }
         var earlierDenial = false
         if let acquisition {
             if let status = acquisition.accessStatus {
@@ -225,58 +325,35 @@ extension AgentController {
             }
             recovery.sourceFailed(acquisition)
         }
-        let definitionIssue = error is ToolArgumentError || error is DecodingError
+        let definitionIssue = Self.definitionRejected(error)
+        recovery.repairingBinding = (error as? ToolArgumentError)?.path == "$.goal"
+        recovery.lastDefinitionIssue = definitionIssue ? String(error.localizedDescription.prefix(480)) : nil
         let attempt = recovery.record(tool, arguments, definitionIssue: definitionIssue)
-        if definitionIssue { recovery.definitionFailed(error.localizedDescription, field: (error as? ToolArgumentError)?.path) }
-        if recovery.total >= 8 || recovery.definitionFailures >= 8 || definitionIssue && attempt >= 3 { throw RecoveryLimit(tool: recovery.lastTool ?? tool) }
         if definitionIssue {
-            model.activity = model.userText("正在修正这一步的定义…", "Correcting this step…")
-            return "Correct the reported definition field with repair_step when available. This is not a failed source: keep the acquired response, its identity and the same task. Do not switch providers or rebuild the tool solely because separate definition fields need correction."
+            model.activity = model.userText("正在调整方案…", "Adjusting the approach…")
+            return "The proposed definition was rejected before publication. Preserve verified data and source identity. Fix the field or choose another implementation that satisfies the entire request."
         }
-        if attempt == 1 && acquisition == nil {
+        if acquisition == nil {
             model.activity = model.userText("正在重新核对这一步…", "Checking this step again…")
-            return failedStep == nil ? "Correct the step or use another method. Preserve verified work." :
-                "Use repair_step for a targeted correction, or choose a simpler method."
+            return failedStep == nil ? "This method did not deliver. Choose an independent feasible path with the available tools, preserve verified work and the requested destination. Never resend an uncertain operation." :
+                "Preserve verified work. Repair the cause or switch methods without reducing the requested outcome."
         }
         failedStep = nil
         model.activity = model.userText("正在换一种方法…", "Trying another approach…")
         if acquisition != nil {
-            // A source outage does not invalidate the API renderer or recipe tools.
-            // Keep them available so a new response can go straight onto the card.
             loadedToolFamilies.formUnion(["data", "reading", "source_lookup"])
             Diagnostics.record("recovery_switch", ["name": tool, "attempt": attempt, "category": "source", "requestID": model.activeRequest?.id.uuidString ?? ""])
-            return (earlierDenial ? "This exact public API operation also denied an earlier task. " : "") + "No usable response was acquired. This endpoint is unavailable for the request. Choose another public endpoint/provider or inspect an accessible page in the owned browser. After inspecting an alternative JSON source, use build_data_tool with its observation handle, parameters and result expressions. The host assembles the executable recipe and card. For a direct page reading, use finish(page_ready,source_only:true) with a short title, primaryKey, observed readings and exact readingValues instead of generating markup. Keep the goal, units and requested interactions. Do not ask the human to retry an internal source failure."
+            return (earlierDenial ? "The same route was denied previously. " : "") + "No usable source was obtained. Preserve verified work, the intended destination and required interactions. Consider independent methods only within the original scope. When the permitted evidence is exhausted, report the blocker or ask for a specific missing user decision."
         }
-        let next: String
-        switch tool {
-        case "inspect_api", "read_value", "query_api", "build_data_tool":
-            loadedToolFamilies.remove("data")
-            loadedToolFamilies.formUnion(["reading", "source_lookup"])
-            if observations.hasSeveralSources && RequestRun.current?.assignment == nil {
-                next = "Keep all contributing sources for a combined result. Use run_code.bindings with actual values and requested source qualifiers, then present_ui. For independent results use separate_cards. Do not publish only the last reading."
-            } else {
-                next = "Use read_value for directly reported data, a different public source, or navigate and verify the reading on its page. For required calculations load data for a new source or use a verified computation. Preserve identity, freshness and units."
-            }
-        case "present_ui", "run_code", "reuse_saved_ui":
-            loadedToolFamilies.formUnion(["workspace", "custom_layout"])
-            next = "Switch between a verified host form, a saved method or a minimal custom interface. Preserve requested interactions and use verified inputs."
-        case "compose_ui", "reuse_ui", "navigate", "observe":
-            loadedToolFamilies.formUnion(["web", "data"])
-            next = "Use another source or binding. For a snapshot, finish(page_ready,source_only:true) with exact observed readings. Preserve all requested behavior."
-        default:
-            next = "Load another applicable capability, use a different method, or verify the existing effect. Never repeat an uncertain write."
-        }
-        Diagnostics.record("recovery_switch", ["name": tool, "attempt": attempt, "category": Diagnostics.category(error), "requestID": model.activeRequest?.id.uuidString ?? ""])
-        return "This method is exhausted for this request. " + next
+        throw RecoveryLimit(tool: tool, cause: error)
     }
 }
 
 struct RecoveryLimit: Error {
     let tool: String
+    let cause: Error
 }
 
-/// Receipts live only through the attempted definition and its repairs. Editing code, inputs or
-/// upstream state gives a different key. Normal user actions always execute the real worker.
 @MainActor
 final class DefinitionChecks: TaskCodeExecuting {
     let worker: TaskCodeRuntime

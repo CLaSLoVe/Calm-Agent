@@ -3,22 +3,71 @@ import WebKit
 
 @MainActor
 extension AgentController {
+    private func resolveAppDependencies(_ input:inout [String:Any]) async throws {
+        for key in ["app","appEdit"] {
+            guard var app = input[key] as? [String:Any], let raw = app["dependencies"] else { continue }
+            let locks = try await observations.resolveDependencies(raw,python:false)
+            try Task.checkCancellation()
+            app["dependencies"] = try JSONSerialization.jsonObject(with:JSONEncoder().encode(locks))
+            input[key] = app
+        }
+    }
+
     func executeWorkspaceTool(_ name: String, _ input: [String: Any], revision: Int) async throws -> [String: Any] {
         switch name {
+        case "device_capabilities": return try DeviceCapability.execute(input,model:model)
+        case "discover_tools", "call_tool": return try await useLocalTool(name,input,revision:revision)
+        case "run_python", "run_command": return try await executeLocalProgram(name,input, revision: revision)
+        case "publish_files": return try await publishProgramFiles(input, revision: revision)
+        case "workspace_files": return try await executeFiles(input,revision:revision)
+        case "preview_card":
+            guard requestConnection?.endpoint.vision == true else { throw PipelineFailure.targetUnavailable }
+            var draft = input
+            let resources = draft.removeValue(forKey:"resourceBindings") == nil ? nil : try observations.resources(input,use:.preview)
+            try await resolveAppDependencies(&draft)
+            try CardProgram.expand(&draft,resources:resources)
+            guard let raw = draft["markup"] else {
+                throw ToolArgumentError(path: "$.markup", issue: "Supply a draft markup or app to inspect.")
+            }
+            let markup = try JSONDecoder().decode(CardMarkup.self, from: JSONSerialization.data(withJSONObject: raw)).validated()
+            let image = try await CardPreview.jpeg(markup, settings: model.settings)
+            try Task.checkCancellation()
+            guard revision == steeringRevision else { throw CancellationError() }
+            return ["image": image, "published": false]
+        case "program_library": return try managePrograms(input)
+        case "develop":
+            guard nativeRequestActive else { throw PipelineFailure.targetUnavailable }
+            let workspace = programs
+            let preview = try await workspace.develop(input, bindings:boundWorkerInput(input), worker:model.taskCode)
+            guard revision == steeringRevision, workspace === programs else { throw CancellationError() }
+            return preview
         case "load_tools":
-            guard let family = input["family"] as? String, let names = Self.toolFamilies[family] else {
-                throw AppError.message("Choose an available capability.")
+            guard let family = input["family"] as? String, Self.toolFamilies[family] != nil else {
+                throw ToolArgumentError(path: "$.family", issue: "Choose an available capability.")
             }
-            loadedToolFamilies.insert(family)
+            guard let additional = (input["additionalFamilies"] ?? [String]()) as? [String],
+                  additional.allSatisfy({ Self.toolFamilies[$0] != nil }) else {
+                throw ToolArgumentError(path: "$.additionalFamilies", issue: "Choose available capabilities.")
+            }
+            let requested = Set(additional).union([family])
+            let names = Set(requested.flatMap { Self.toolFamilies[$0] ?? [] })
+            loadedToolFamilies.formUnion(requested)
             let available = offeredTools(for: requestIntent).compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
-            var result: [String: Any] = ["tools": names.intersection(available).sorted()]
-            if family == "workspace" {
-                result["composition"] = "Use host form components by default. For each visual, put one aligned array per column key in state or return it from initialize. Do not generate scripts, SVG, HTML tables or CSS to draw host components. Prefer the minimum controls and outputs that fulfill this request."
+            let offered = names.intersection(available)
+            var result: [String: Any] = ["families": requested.sorted(), "tools": offered.sorted()]
+            var unavailable = AgentToolRegistry.unavailableReasons.filter { names.contains($0.key) }
+            for name in names.subtracting(offered) where unavailable[name] == nil {
+                unavailable[name] = unavailableReason(name)
             }
-            if ["workspace", "data", "web"].contains(family) {
-                result["saved_methods"] = model.interfaceMemory.catalogue(language: model.settings.preferredInterfaceLanguage)
+            if !unavailable.isEmpty { result["unavailable"] = unavailable }
+            if offered.contains("present_ui") {
+                result["composition"] = "Choose the layout and controls that fulfill the request. For host visuals supply aligned arrays keyed by column in state or initialize. For interactive documents use app with DOM script and interaction checks. For host markup use bindings and actions."
+            }
+            if offered.contains("reuse_saved_ui") {
+                result["saved_methods"] = model.interfaceMemory.catalogue(language: nil)
             }
             return result
+        case "card_library": return try await manageLibrary(input)
         case "manage_task":
             guard nativeRequestActive, let owner = model.activeRequest?.owner else {
                 throw PipelineFailure.targetUnavailable
@@ -27,16 +76,23 @@ extension AgentController {
                 guard let instruction = input["instruction"] as? String, !instruction.isEmpty else {
                     throw ToolArgumentError(path: "instruction", issue: "supply the requested appearance change")
                 }
-                let ticket = model.beginTaskRevision(owner.id, .interface)
-                defer { model.taskRevisions.finish(ticket) }
-                let key = try await model.loadModelKey(for: requestConnection)
-                try await model.reviseTaskInterface(
-                    owner.id, instruction: instruction, userEdit: true,
-                    ticket: ticket, connection: requestConnection ?? model.settings.mainConnection, key: key)
-                guard revision == steeringRevision else { throw CancellationError() }
-                verifyEffect(model.userText("已更新界面。", "Updated the view."))
-                if requestShape != .dependent { ToolExecutionScope.current?.verification?.finalCheck = true }
+                let borrowed = interfaceTicket.flatMap { $0.taskID == owner.id ? $0 : nil }
+                let ticket = borrowed ?? model.beginTaskRevision(owner.id, .interface)
+                defer { if borrowed == nil { model.taskRevisions.finish(ticket) } }
+                guard model.accepts(ticket) else { throw CancellationError() }
+                let key: String
+                #if DEBUG
+                if completionOverride != nil { key = "" } else { key = try await model.loadModelKey(for: requestConnection) }
+                #else
+                key = try await model.loadModelKey(for: requestConnection)
+                #endif
+                _ = try await reviseAndVerifyInterface(
+                    ticket, instruction: instruction, connection: requestConnection ?? model.settings.mainConnection,
+                    key: key, revision: revision)
             } else {
+                guard focusedEditID == nil else {
+                    throw ToolArgumentError(path: "$.operation", issue: "Use revise_view to edit this existing card.")
+                }
                 guard let raw = input["action"] as? String, let action = RequestIntent.TaskAction(rawValue: raw),
                     action != .perform
                 else {
@@ -45,115 +101,219 @@ extension AgentController {
                 ToolExecutionScope.current?.effectStarted = true
                 let reply = try await model.endTask(owner.id, action: action)
                 taskControlReceipt = (owner.id, reply)
-                verifyEffect(reply)
+                verifyOperation(reply)
             }
             return ["verified": true, "task_id": owner.id.uuidString]
+        case "create_text_card":
+            guard let title = input["title"] as? String, let body = input["text"] as? String,
+                  !title.isEmpty, !body.isEmpty, title.count <= 240, body.utf8.count <= 131072,
+                  let message = model.activeRequest?.messageID else { throw PipelineFailure.interpretation }
+            let references = try observations.references(input["references"] as? [[String:String]] ?? [])
+            let id = model.requestCardID ?? UUID()
+            var text = body
+            for reference in references {
+                for value in [reference.excerpt,reference.url].compactMap({ $0 }) where !text.contains(value) {
+                    text += "\n\n" + value
+                }
+            }
+            var card = SideTask(id:id,kind:.result,title:title)
+            recordReading(on: &card, message: message, answer: text, references: references)
+            card.status = model.userText("已保存","Saved")
+            try Task.checkCancellation()
+            guard revision == steeringRevision else { throw CancellationError() }
+            if let i = model.sideTasks.firstIndex(where:{ $0.id == id }) { model.sideTasks[i] = card }
+            else { model.sideTasks.append(card) }
+            model.adoptRequestTask(.init(id:id,kind:.result), keepingPreviousResult:true)
+            model.commitTaskChanges()
+            activeTaskID = id
+            guard model.sideTasks.first(where: { $0.id == id })?.reading?.messageID == message else { throw EffectUnconfirmed() }
+            verifyOperation(title)
+            return ["verified":true,"task_id":id.uuidString,"references":references.count]
         case "write_document":
             guard nativeRequestActive, let filename = input["filename"] as? String, let code = input["code"] as? String else {
                 throw AppError.message("Supply a document filename and a script.")
             }
-            var values = try observations.inputs(input)
+            let worker = try boundWorkerInput(input)
+            var values = worker.values
+            guard values["files"] == nil, values["sources"] == nil else {
+                throw ToolArgumentError(path:"$.input",issue:"Use a distinct binding name. files and sources belong to the host.")
+            }
             values["files"] = RequestRun.current?.attachments ?? [:]
+            values["sources"] = RequestRun.current?.sourceMaterial?.values ?? [String:String]()
             let result: [String: Any]
-            do { result = try await model.taskCode.run(code: code, input: values, state: [:]) }
+            var source = worker
+            source.values = values
+            do {
+                result = try await runBoundProgram(code:code, worker:source, state:[:],
+                    calls:input["hostCalls"] as? [[String:Any]] ?? [], document:true)
+            } catch let error as ToolArgumentError { throw error }
             catch is CancellationError { throw CancellationError() }
             catch {
-                // Script errors can quote user-selected file contents.
-                throw ToolArgumentError(path: "$.code", issue: "read the attached text from input.files and return {content: string}")
+                throw ToolArgumentError(path: "$.code", issue: "read all supplied input.files and input.sources values and return {content: string} within the 256 KiB worker budget")
             }
             guard let content = result["content"] as? String else {
                 throw ToolArgumentError(path: "$.code", issue: "return {content: string} with the complete document")
             }
             try Task.checkCancellation()
             guard revision == steeringRevision else { throw CancellationError() }
-            let file = try model.publishWorkFile(name: filename, content: content, id: activeTaskID, ticket: interfaceTicket)
+            let format = (filename as NSString).pathExtension.lowercased()
+            guard WorkFile.supportsText(format) else {
+                throw ToolArgumentError(path: "$.filename", issue: "choose a supported text document format")
+            }
+            if let run = RequestRun.current, run.submittedDraft?.processTextFiles == true,
+               run.localFiles.isEmpty || run.attachments.count != run.localFiles.count {
+                throw ToolArgumentError(path:"$.code",issue:"Read all submitted text files before writing the document.")
+            }
+            try Task.checkCancellation()
+            guard revision == steeringRevision else { throw CancellationError() }
+            if let ticket = interfaceTicket, !model.accepts(ticket) { throw CancellationError() }
+            let separate = model.work.view(activeTaskID) != nil || model.sideTasks.contains { $0.id == activeTaskID && $0.kind != .result }
+            let fileID = separate ? UUID() : activeTaskID
+            let file = try model.publishWorkFile(name:filename, content:content, id:fileID, ticket:separate ? nil : interfaceTicket,
+                                                 localOnly:RequestRun.current?.attachments.isEmpty == false)
+            ToolExecutionScope.current?.outcomes.append(.file(file.directoryID,name:file.name))
+            publishedFiles[fileID] = [file.name]
+            activeTaskID = fileID
             taskSurfaceReady = true
             verifyEffect(model.userText("文件已生成：", "Created ") + file.name)
-            ToolExecutionScope.current?.verification?.finalCheck = true
-            return ["verified": true, "filename": file.name]
+            return ["verified": true, "filename": file.name, "bytes": content.utf8.count, "task_id": fileID.uuidString,
+                    "visible":true,"next":"The file was saved, read back and delivered on its own openable view. Continue outstanding work, or finish(task_ready) if the entire goal is met."]
         case "run_code":
             guard nativeRequestActive, let code = input["code"] as? String else {
                 throw AppError.message("Code execution requires an active task and a function body.")
             }
-            let quote = (input["answerEvidence"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let answerOnly = requestedDelivery == .answer || !quote.isEmpty && currentRequest.contains(quote)
-            let mayReply = answerOnly && requestedDelivery != .card && requestIntent.behavior == .snapshot
-                && !unresolvedCalendar && !taskSurfaceReady && !interfaceAttempted && !operatedPage
-                && taskControlReceipt == nil && RequestRun.current?.assignment == nil
+            let mayReply = !executionLedger.awaitingReceipt && (ToolExecutionScope.current?.deliveryEvidence == .answer ||
+                (requestedDelivery != .card && RequestRun.current?.awaitingPresentation != true))
             let replyKey = mayReply ? input["replyKey"] as? String : nil
             if model.requestPageID == nil { attemptedTaskWork = true }
-            attemptedCode = true
             codeReceipt = nil
             taskSurfaceReady = false
-            let state = model.sideTasks.first(where: { $0.id == activeTaskID })?.liveValues ?? [:]
-            let values = try observations.inputs(input)
+            let active = model.sideTasks.first(where: { $0.id == activeTaskID })
+            let state = AgentContext.modelValues(active?.liveValues ?? [:], surface:active?.taskSurface)
+            let worker = try boundWorkerInput(input)
             let bindings = input["bindings"] as? [[String: String]] ?? []
             if unavailableTools.contains("read_value"), observations.hasSeveralSources,
-                RequestRun.current?.assignment == nil, bindings.isEmpty {
+                worker.sourceValues == nil {
                 throw ToolArgumentError(path: "$.bindings", issue: "bind the actual contributing measurements from the observed responses; do not copy source values into the code or literal input")
             }
-            let sourceValues = bindings.compactMap { $0["name"].flatMap { APIDataSpec.scalar(values[$0]) } }
-            if replyKey != nil, !bindings.isEmpty || recovery.needsSourceReading {
-                guard !bindings.isEmpty else {
+            if replyKey != nil, worker.sourceValues != nil || recovery.needsSourceReading {
+                guard let sourceValues = worker.sourceValues else {
                     throw ToolArgumentError(path: "$.bindings", issue: "use actual source inputs to answer this calculation")
                 }
                 try recovery.validateSnapshot(sourceValues, requirements: requestIntent.requirements)
             }
-            let result = try await model.taskCode.run(code: code, input: values, state: state)
-            if !bindings.isEmpty {
-                Diagnostics.record("calculation_bound_inputs", ["candidateCount": bindings.count, "requestID": model.activeRequest?.id.uuidString ?? ""])
+            let boundTextReply = replyKey != nil && RequestRun.current?.submittedDraft?.processTextFiles == true && RequestRun.current?.localFiles.isEmpty == false
+            let prior=input["priorDocuments"] as? [String] ?? []
+            if !prior.isEmpty || input["useLocalText"] as? Bool == true || boundTextReply {
+                guard let key = replyKey, let run = RequestRun.current, run.agent === self,
+                      let draft = run.submittedDraft,
+                      (!prior.isEmpty || (draft.processTextFiles != nil && !run.localFiles.isEmpty)),
+                      (run.localFiles.isEmpty || draft.localFileIDs == run.localFiles.map(\.id)),
+                      ToolExecutionScope.current?.closesGoal == true, run.context?.submittedTaskID == nil,
+                      worker.values["files"] == nil && worker.values["sources"] == nil else {
+                    throw ToolArgumentError(path:"$.useLocalText",issue:"Bind the submitted text files and choose a final conversation replyKey. For a file use write_document. For an interactive app use present_ui with localTextKey.")
+                }
+                let texts = draft.processTextFiles == true ? run.attachments : model.textAttachments(run.localFiles)
+                guard texts.count == run.localFiles.count else {
+                    throw ToolArgumentError(path:"$.useLocalText",issue:"This local text binding requires every submitted file to be UTF-8 text up to 64 KiB.")
+                }
+                var values = worker.values
+                var bound=texts
+                let handles=run.submission?.documents(in:model) ?? [:]
+                for handle in prior {
+                    guard let file=handles[handle], bound[handle]==nil else { throw ToolArgumentError(path:"$.priorDocuments",issue:"Use a current read-only handle from this conversation.") }
+                    let url=try file.existingURL()
+                    let info=try url.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
+                    guard info.isRegularFile==true,info.isSymbolicLink != true,let size=info.fileSize,size<=65536 else { throw PipelineFailure.execution }
+                    let data=try Data(contentsOf:url)
+                    guard data.count<=65536,let body=String(data:data,encoding:.utf8) else {throw PipelineFailure.execution}
+                    bound[handle]=body
+                }
+                values["files"] = bound
+                values["sources"] = run.sourceMaterial?.values ?? [:]
+                guard input["hostCalls"] == nil else { throw ToolArgumentError(path:"$.hostCalls",issue:"Resolve external inputs before processing private local text.") }
+                let output: [String:Any]
+                do { output = try await model.taskCode.document(code:code,input:values,requiredReads:worker.requiredReads) }
+                catch is CancellationError { throw CancellationError() }
+                catch { throw ToolArgumentError(path:"$.code",issue:"Read every bound input.files and input.sources value and return a scalar under replyKey. Local script output is private.") }
+                guard let raw = (output["state"] as? [String:Any] ?? output)[key], let scalar=APIDataSpec.scalar(raw) else {
+                    throw ToolArgumentError(path:"$.replyKey",issue:"Select a scalar from the local worker output")
+                }
+                let answer = scalar
+                try Task.checkCancellation()
+                guard revision == steeringRevision else { throw CancellationError() }
+                guard !answer.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty, answer.utf8.count<=32768 else {
+                    throw ToolArgumentError(path:"$.replyKey",issue:"The answer must be bounded and external links must have a checked source.")
+                }
+                let refs=try observations.citedDocuments(in:answer,declared:[])
+                run.answerReferences = refs
+                run.localReply = (draft.id,run.localFiles.map(\.id),answer)
+                replyKind = .information
+                verifyAnswer(answer)
+                return ["verified":true,"textFilesRead":texts.count]
+            }
+            let result = try await runBoundProgram(code:code, worker:worker, state:state, calls:input["hostCalls"] as? [[String:Any]] ?? [], dependencies:try await observations.resolveDependencies(input["dependencies"],python:false))
+            let boundCount = bindings.count + worker.requiredReads.count
+            if boundCount > 0 {
+                Diagnostics.record("calculation_bound_inputs", ["candidateCount": boundCount, "requestID": model.activeRequest?.id.uuidString ?? ""])
             }
             guard revision == steeringRevision else { return ["superseded": true] }
-            let id = UUID().uuidString
-            codeReceipt = (id, result, bindings.isEmpty ? nil : sourceValues, observations.sourceNotes(for: bindings))
-            if let run = RequestRun.current, let values = try? TaskValues.decode(result), !values.isEmpty {
-                let artifact = model.work.retain(title: String(currentRequest.prefix(80)), values: values,
-                    definition: WorkDefinition(), design: WorkDesign(), goalID: run.goalID,
-                    source: observations.sourceNotes(for: bindings))
-                run.retainResult(artifact, needsView: false)
-            }
-            if let key = input["replyKey"] as? String, !bindings.isEmpty {
-                _ = retainObservedSnapshot(["title": String(currentRequest.prefix(100)), "form": ["compactKey": key]])
-            }
+            try Task.checkCancellation()
+            let verifiedAnswer: String?
             if let key = replyKey {
                 guard let raw = (result["state"] as? [String: Any] ?? result)[key],
                     let answer = APIDataSpec.scalar(raw), !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 else { throw ToolArgumentError(path: "$.replyKey", issue: "choose a nonempty scalar output for a completed informational calculation; verify pending actions or readings separately") }
-                replyKind = .information
-                verifyEffect(answer)
-                ToolExecutionScope.current?.verification?.finalCheck = true
+                verifiedAnswer = answer
+            } else { verifiedAnswer = nil }
+            let calculation = RequestObservations.Calculation(result:result, sourceValues:worker.sourceValues,
+                sourceNotes:worker.sourceNotes, runCodeRevision:revision)
+            try observations.retainCalculation(calculation)
+            codeReceipt = calculation
+            if let run = RequestRun.current, let values = try? TaskValues.decode(result), !values.isEmpty {
+                let artifact = try model.work.retain(title: resultTitle(limit: 80), values: values,
+                    definition: WorkDefinition(), design: WorkDesign(), goalID: run.goalID,
+                    source: worker.sourceNotes)
+                run.retainResult(artifact, needsView: false)
             }
-            var receipt: [String: Any] = ["verified": true, "run_id": id, "result": result]
+            if let key = input["replyKey"] as? String, worker.sourceValues != nil {
+                _ = retainObservedSnapshot(["title": resultTitle(limit: 100), "form": ["compactKey": key]], receipt:calculation)
+            }
+            if let answer = verifiedAnswer {
+                guard let references = try? observations.citedDocuments(in:answer,declared:[]) else {
+                    return ["result":result,"next":"Continue from the calculation. Read and cite any proposed source, or use finish(answer) with authoredLinks for composition alone."]
+                }
+                RequestRun.current?.answerReferences = references
+                replyKind = .information
+                verifyAnswer(answer)
+            }
+            var receipt: [String: Any] = ["verified": true, "run_id": calculation.id, "result": result]
             if input["replyKey"] != nil && !mayReply {
-                receipt["next"] = wantsEditableTool ? "Use the verified result on the card and bind the next useful operation to a visible control." : "The calculation is verified. Use this receipt with present_ui for the requested card or continue the outstanding work. If the human explicitly requests text only, include verbatim answerEvidence for replyKey."
+                receipt["next"] = wantsEditableTool ? "Use the verified result on the card and bind the next useful operation to a visible control." : "The calculation is verified. Use the result in the next step, deliver the answer in the conversation, or present an interface according to the goal."
             }
             return receipt
         case "present_ui":
-            let verifiedSnapshot = retainObservedSnapshot(input)
+            let receipt = try boundCalculation(input)
+            let verifiedSnapshot = input["preview"] as? Bool == true ? nil : retainObservedSnapshot(input, receipt:receipt)
             if recovery.needsSourceReading && !freshSourceLoaded {
-                guard requestIntent.behavior == .snapshot, let values = codeReceipt?.sourceValues, input["initialize"] == nil else {
+                guard requestIntent.behavior == .snapshot, let values = receipt?.sourceValues, input["initialize"] == nil else {
                     throw AppError.message("The external reading is still unverified. Bind a live source or verify the observed page before presenting its values.")
                 }
                 try recovery.validateSnapshot(values, requirements: requestIntent.requirements)
-            } else if let values = codeReceipt?.sourceValues, input["initialize"] == nil {
+            } else if let values = receipt?.sourceValues, input["initialize"] == nil {
                 try recovery.validateSnapshot(values, requirements: requestIntent.requirements)
             }
             let specification = try TaskForm.expandingStateView(input)
-            if let view = input["stateView"] as? [String: Any] {
-                try await reviewLocalChoices(view)
-                try Task.checkCancellation()
-                guard revision == steeringRevision else { throw CancellationError() }
-            }
             do {
                 #if DEBUG
                 if verifiedSnapshot != nil && model.isLiveTest && CommandLine.arguments.contains("--reject-reading-layout") {
                     throw ToolArgumentError(path: "$.markup", issue: "Injected presentation failure after verification")
                 }
                 #endif
-                return try await presentWorkspace(specification, revision: revision, origin: .generated)
+                return try await presentWorkspace(specification, revision: revision, origin: .generated, stateView: input["stateView"] != nil)
             } catch {
                 try Task.checkCancellation()
-                guard revision == steeringRevision, let snapshot = verifiedSnapshot, let summary = retainedReading,
+                guard input["scene"] == nil, acceptanceIssue == nil, revision == steeringRevision, let snapshot = verifiedSnapshot, let summary = retainedReading,
                     requestIntent.behavior == .snapshot, requestShape != .dependent, !wantsEditableTool,
                     model.activeRequest?.owner == nil, model.requestPageID == nil,
                     (input["actions"] as? [[String: Any]] ?? []).isEmpty, input["runtime"] == nil,
@@ -164,10 +324,11 @@ extension AgentController {
                         (row["key"] as? String).flatMap { snapshot.state[$0] } != nil && row["sourceAction"] == nil
                     })
                 else { throw error }
-                try model.commitTaskSurface(snapshot, id: activeTaskID, ticket: interfaceTicket)
+                try await checkSurface(snapshot)
+                let committed = try model.commitTaskSurface(snapshot, id: activeTaskID, ticket: interfaceTicket)
                 taskSurfaceReady = true
                 freshSourceLoaded = true
-                verifyEffect(summary)
+                try verifyProject(committed, summary)
                 Diagnostics.record("verified_reading_fallback", ["taskID": activeTaskID.uuidString])
                 return ["verified": true, "task_id": activeTaskID.uuidString]
             }
@@ -178,8 +339,48 @@ extension AgentController {
             else {
                 throw AppError.message("Resolve an existing task before controlling it.")
             }
+            let controlled = model.work.view(owner.id)?.selected
+            func confirmControl(_ reply: String) throws {
+                if let controlled {
+                    guard model.work.view(owner.id)?.selected == controlled else { throw EffectUnconfirmed() }
+                    try verifyProject(controlled, reply)
+                } else { verifyOperation(reply) }
+            }
+            if operation == "preview" || operation == "interact" {
+                guard let surface = task.taskSurface, let program = surface.markup.program,
+                      let view = model.work.view(owner.id), view.closed != true,
+                      let item = model.work.artifact(view.selected) else {
+                    throw ToolArgumentError(path:"$.operation",issue:"Resolve a programmable card first.")
+                }
+                let preview = operation == "preview"
+                let steps = try JSONDecoder().decode([CardProgram.Check].self,
+                    from:JSONSerialization.data(withJSONObject:input["steps"] ?? []))
+                let result = try await CardAppProbe.operate(surface,steps:steps,preview:preview)
+                try Task.checkCancellation()
+                guard revision == steeringRevision, nativeRequestActive, model.activeRequest?.owner?.id == owner.id,
+                      let current = model.work.view(owner.id), current.selected == item.id, current.closed != true,
+                      current.draftInputs == view.draftInputs, model.work.artifact(item.id)?.revision == item.revision,
+                      preview || model.sideTasks.first(where:{ $0.id == owner.id })?.taskSurface?.state == surface.state,
+                      (current.markup ?? model.work.design(item.id)?.markup)?.program == program else {
+                    throw CancellationError()
+                }
+                if preview { return result.observation }
+                guard !steps.isEmpty, !result.patch.isEmpty, current.draftInputs?.isEmpty != false,
+                      model.workJobs[item.id] == nil, model.journalQueue[item.id] == nil else {
+                    throw ToolArgumentError(path:"$.steps",issue:"No local change to commit, or the card is busy. Preview the controls and inspect before continuing.")
+                }
+                ToolExecutionScope.current?.effectStarted = true
+                try model.work.saveAppChanges(result.patch, surface:surface, view:current, item:item)
+                model.projectWorkResult(item.id)
+                try verifyProject(item.id, model.userText("已更新。","Updated."))
+                taskControlReceipt = (owner.id,effectReply)
+                return result.observation.merging(["verified":true,"task_id":owner.id.uuidString]) { _,new in new }
+            }
             if operation == "inspect" {
                 return AgentContext.task(model.modelTaskDescription(task), definition: input["detail"] as? String == "definition")
+            }
+            if focusedEditID != nil, operation != "invoke" {
+                throw ToolArgumentError(path: "$.operation", issue: "Inspect the card or invoke an operation that applies the requested change.")
             }
             if let surface = task.taskSurface, surface.apiData != nil,
                 operation == "refresh" || operation == "invoke" {
@@ -191,24 +392,40 @@ extension AgentController {
                     throw ToolArgumentError(path: "$.action", issue: "choose an available action: " + registered.map(\.id).joined(separator: ", "))
                 }
                 let fields = input["fields"] as? [String: String] ?? [:]
-                guard let job = model.performDataAction(owner.id, action: action, fields: fields, requestID: request.id) else {
-                    throw ToolArgumentError(path: "$.fields", issue: "use valid inputs for this card: " + surface.fields.joined(separator: ", "))
+                if let view = model.work.view(owner.id) {
+                    guard view.closed != true, try await model.checkedWorkOperation(view.selected, action: action.id,
+                        fields: fields, owner: owner.id) != nil else { throw EffectUnconfirmed() }
+                } else {
+                    var applied = false
+                    guard let job = model.performDataAction(owner.id, action: action, fields: fields,
+                        requestID: request.id, onApplied: { applied = true }) else { throw PipelineFailure.targetUnavailable }
+                    await withTaskCancellationHandler(operation: { await job.value }, onCancel: { job.cancel() })
+                    guard !job.isCancelled, applied else { throw EffectUnconfirmed() }
                 }
-                await withTaskCancellationHandler(operation: { await job.value }, onCancel: { job.cancel() })
                 try Task.checkCancellation()
-                guard !job.isCancelled, revision == steeringRevision, model.activeRequest?.id == request.id,
-                    let updated = model.sideTasks.first(where: { $0.id == owner.id })
-                else { throw CancellationError() }
-                guard updated.status == "Ready", updated.dataIssue == nil else {
-                    throw AppError.message(updated.dataIssue ?? updated.state["resultStatus"] ?? "The update could not be verified.")
-                }
+                guard revision == steeringRevision, model.activeRequest?.id == request.id,
+                      let updated = model.sideTasks.first(where: { $0.id == owner.id }) else { throw CancellationError() }
                 freshSourceLoaded = freshSourceLoaded || task.dataUpdatedAt != updated.dataUpdatedAt
                 let reply = surface.apiData?.readingSummary(title: updated.title, state: updated.state) ?? updated.title
-                verifyEffect(reply)
+                try confirmControl(reply)
                 taskControlReceipt = (owner.id, reply)
                 return ["verified": true, "task_id": owner.id.uuidString, "state": AgentContext.displayState(updated.state, source: surface.apiData)]
             }
             if operation == "invoke" {
+                if let action = input["action"] as? String,
+                   let plan = task.taskSurface?.actions.first(where: { $0.id == action })?.workflow {
+                    guard !plan.usesModel else {
+                        throw AppError.message(model.userText("请在卡片上手动发送当前输入。","Send this input directly from the card."))
+                    }
+                    let fields = input["fields"] as? [String:String] ?? [:]
+                    guard let view = model.work.view(owner.id), view.closed != true,
+                          let after = try await model.checkedWorkOperation(view.selected, action: action, fields: fields, owner: owner.id),
+                          revision == steeringRevision, let file = after.workflowOutput else { throw EffectUnconfirmed() }
+                    let reply = model.userText("已生成图片或文件，可在卡片中预览、复制或保存。","The result is ready to preview, copy or save.")
+                    try verifyProject(after.id, reply)
+                    taskControlReceipt = (owner.id,reply)
+                    return ["verified":true,"task_id":owner.id.uuidString,"output":file.name]
+                }
                 guard let action = input["action"] as? String,
                     task.taskSurface?.actions.contains(where: { $0.id == action && $0.kind == .code }) == true
                 else {
@@ -228,10 +445,11 @@ extension AgentController {
                     owner.id, action: action, fields: fields, ticket: ticket)
                 ToolExecutionScope.current?.effectStarted = true
                 guard revision == steeringRevision else { throw CancellationError() }
-                verifyEffect(model.userText("已更新。", "Updated."))
+                try confirmControl(model.userText("已更新。", "Updated."))
                 taskControlReceipt = (owner.id, model.userText("已更新。", "Updated."))
                 return [
-                    "verified": true, "task_id": owner.id.uuidString, "state": state,
+                    "verified": true, "task_id": owner.id.uuidString,
+                    "state": AgentContext.modelValues(state, surface: task.taskSurface),
                     "next_step":
                         "The existing action succeeded. If all requested work is complete, use finish(task_ready); do not repeat it.",
                 ]
@@ -241,19 +459,10 @@ extension AgentController {
             else {
                 throw AppError.message("Use an available control for this task.")
             }
-            ToolExecutionScope.current?.effectStarted = true
             if task.kind == .timer {
                 guard operation != "refresh" else { throw AppError.message("A countdown updates automatically.") }
-                if (operation == "pause" && task.deadline != nil) || (operation == "resume" && task.deadline == nil) {
-                    model.timerAction(owner.id, action: "toggle")
-                } else if ["stop", "restart"].contains(operation) {
-                    model.timerAction(owner.id, action: operation)
-                }
-                guard let updated = model.sideTasks.first(where: { $0.id == owner.id }),
-                    operation != "pause" || updated.deadline == nil,
-                    operation != "resume" || updated.deadline != nil || updated.finished
-                else { throw AppError.message("The countdown did not confirm the change.") }
-                verifyEffect(model.userText("已更新计时器。", "Timer updated."))
+                guard model.timerAction(owner.id, action: operation) else { throw PipelineFailure.targetUnavailable }
+                verifyOperation(model.userText("已更新计时器。", "Timer updated."))
                 taskControlReceipt = (owner.id, effectReply)
                 return [
                     "verified": true, "task_id": owner.id.uuidString, "operation": operation,
@@ -262,10 +471,14 @@ extension AgentController {
                 ]
             }
             let runtimeID = model.work.view(owner.id)?.selected ?? owner.id
-            model.taskRuntime.control(runtimeID, operation: operation)
+            try await model.reauthorizeRuntimeIfNeeded(runtimeID, operation:operation)
+            try Task.checkCancellation()
+            guard revision == steeringRevision, (model.work.view(owner.id)?.selected ?? owner.id) == runtimeID else { throw CancellationError() }
+            ToolExecutionScope.current?.effectStarted = true
+            guard model.taskRuntime.control(runtimeID, operation: operation) else { throw EffectUnconfirmed() }
             if ["resume", "restart", "refresh"].contains(operation) { try await model.taskRuntime.verify(runtimeID) }
             guard revision == steeringRevision else { return ["superseded": true] }
-            verifyEffect(model.sideTasks.first(where: { $0.id == owner.id })?.status ?? "Updated.")
+            try confirmControl(model.sideTasks.first(where: { $0.id == owner.id })?.status ?? "Updated.")
             taskControlReceipt = (owner.id, effectReply)
             return [
                 "verified": true, "task_id": owner.id.uuidString, "operation": operation,
@@ -276,12 +489,18 @@ extension AgentController {
             guard nativeRequestActive else {
                 throw AppError.message("Reusing a task interface requires an active human request.")
             }
+            var input = input
+            if requestedDelivery == .answer || (RequestRun.current != nil && input["complete"] == nil) { input["complete"] = false }
             let raw = input["id"] as? String ?? ""
             let recipe = try model.interfaceMemory.recipe(raw)
+            let bound = try boundCalculation(input)
+            if bound != nil && (recipe.kind == .web || recipe.surface?.apiData != nil) {
+                throw ToolArgumentError(path:"$.run_id",issue:"Web and API recipes require their own source evidence.")
+            }
             if recipe.kind == .web && model.requestPageID == nil {
                 throw AppError.message("Open or resolve this request's source before reusing a webpage design.")
             }
-            guard recipe.markup.matchesLanguage(model.settings.preferredInterfaceLanguage) else {
+            guard recipe.kind == .workspace && input["complete"] as? Bool == false || recipe.markup.matchesLanguage(model.settings.preferredInterfaceLanguage) else {
                 return ["needs_localization": true, "instruction": "Use this method to generate a fresh presentation in the configured language. Use query_api for data, compose_ui for webpages or present_ui for a local tool.",
                         "method": try JSONSerialization.jsonObject(with: JSONEncoder().encode(recipe))]
             }
@@ -314,7 +533,6 @@ extension AgentController {
                 ownCurrentPage()
                 return ["ok": true, "reused": true, "pending": "Verify the webpage outcome with finish."]
             }
-            // A saved method is reusable regardless of which source resource was inspected.
             var state = input["state"] as? [String: String] ?? [:]
             if var spec = recipe.surface?.apiData {
                 let inputKeys = Set((spec.inputs ?? [:]).keys)
@@ -332,30 +550,28 @@ extension AgentController {
                     "query_api",
                     [
                         "title": title,
+                        "complete": input["complete"] as? Bool ?? true,
                         "source": try JSONSerialization.jsonObject(with: JSONEncoder().encode(spec)),
                         "markup": try JSONSerialization.jsonObject(with: JSONEncoder().encode(recipe.markup)),
                         "outcomeEvidence": input["outcomeEvidence"] as? [[String: Any]] ?? [],
                         "requirements": input["requirements"] as? [[String: Any]] ?? [],
-                    ], revision: revision)
+                    ], revision: revision, recipeID: recipe.id)
                 guard revision == steeringRevision else { return ["superseded": true] }
-                if let i = model.sideTasks.firstIndex(where: { $0.id == activeTaskID }) {
+                if input["complete"] as? Bool != false, let i = model.sideTasks.firstIndex(where: { $0.id == activeTaskID }) {
                     model.sideTasks[i].interfaceRecipeID = recipe.id
                 }
-                model.persistSideTasks()
+                model.commitTaskChanges()
                 return result.merging(["reused": true]) { _, new in new }
             }
-            if attemptedCode {
-                guard let receipt = codeReceipt else {
-                    throw AppError.message("Calculate fresh state successfully before reusing this interface.")
-                }
+            if let receipt = bound {
+                if let values = receipt.sourceValues { try recovery.validateSnapshot(values,requirements:requestIntent.requirements) }
                 state.merge(try TaskValues.decode(receipt.result)) { _, verified in verified }
             }
             guard var surface = recipe.surface, surface.apiData == nil else {
                 throw AppError.message("Refresh an API-backed recipe with query_api and current source evidence.")
             }
-            let handlers = surface.actions.filter { $0.kind == .code }
-            let initialize = input["initialize"] as? String ?? (surface.journal == nil && !surface.fields.isEmpty && handlers.count == 1 ? handlers[0].id : nil)
-            if initialize != nil {
+            let initialize = input["initialize"] as? String
+            if initialize != nil || (surface.onCreate != nil && creatingPresentation) {
                 guard Set(surface.fields).isSubset(of: Set(state.keys)) else {
                     throw AppError.message("Supply fresh values for every saved input field before recalculating.")
                 }
@@ -372,37 +588,39 @@ extension AgentController {
                 surface.markup.bindReusedGlanceTitle()
             }
             if let replacement = input["runtime"] {
-                guard surface.preset == "clock" else {
-                    throw AppError.message(
-                        "Runtime replacement is supported for the built-in clock. Use present_ui for a different running task."
-                    )
-                }
                 surface.runtime = try JSONDecoder().decode(
                     TaskRuntimeSpec.self, from: JSONSerialization.data(withJSONObject: replacement))
+                surface.state.merge(surface.runtimeDefaults) { _, current in current }
             }
-            surface.runID = nil
+            surface.runID = input["run_id"] as? String
             var specification = try JSONSerialization.jsonObject(with: JSONEncoder().encode(surface)) as! [String: Any]
             specification["initialize"] = initialize
             specification["complete"] = input["complete"] as? Bool ?? true
-            let result = try await presentWorkspace(specification, revision: revision, origin: .saved)
-            if let ticket = interfaceTicket, model.accepts(ticket),
+            let result = try await presentWorkspace(specification, revision: revision, origin: .saved, recipeID: recipe.id)
+            if input["complete"] as? Bool != false, let ticket = interfaceTicket, model.accepts(ticket),
                 let i = model.sideTasks.firstIndex(where: { $0.id == activeTaskID })
             {
                 model.sideTasks[i].interfaceRecipeID = recipe.id
                 model.sideTasks[i].customCompact = true
             }
-            model.persistSideTasks()
+            model.commitTaskChanges()
             return result.merging(["reused": true]) { _, new in new }
 
         default: throw AppError.message("Unsupported workspace tool.")
         }
     }
 
-    /// A source-backed observation can survive a broken layout or schedule.
-    /// Only a fully verified recipe may advertise continuing updates.
-    private func retainObservedSnapshot(_ input: [String: Any]) -> TaskSurface? {
-        guard let receipt = codeReceipt, let values = receipt.sourceValues, !receipt.sourceNotes.isEmpty,
-            input["initialize"] == nil, input["run_id"] == nil || input["run_id"] as? String == receipt.id,
+    private func boundCalculation(_ input:[String:Any]) throws -> RequestObservations.Calculation? {
+        guard let id = input["run_id"] as? String else { return nil }
+        guard let receipt = observations.calculation(id), receipt.runCodeRevision == steeringRevision else {
+            throw ToolArgumentError(path:"$.run_id",issue:"Bind a successful run_code from this instruction or omit run_id for independent state.")
+        }
+        return receipt
+    }
+
+    private func retainObservedSnapshot(_ input: [String: Any], receipt: RequestObservations.Calculation?) -> TaskSurface? {
+        guard let receipt, let values = receipt.sourceValues, !receipt.sourceNotes.isEmpty,
+            input["initialize"] == nil,
             (try? recovery.validateIdentity(values, requirements: requestIntent.requirements)) != nil,
             let verified = try? TaskValues.decode(receipt.result), let title = input["title"] as? String else { return nil }
         let form = input["form"] as? [String: Any]
@@ -415,8 +633,6 @@ extension AgentController {
         let summary = title + ": " + value + (unit.flatMap { value.hasSuffix($0) ? nil : " " + $0 } ?? "")
         retainedReading = summary + "\n" + receipt.sourceNotes
         let subject = String(title.prefix(100))
-        // A broken generated form may have invalid keys, duplicate rows or oversized labels.
-        // Keep a small, host-owned snapshot even if none of its proposed markup is usable.
         let basic = TaskForm(inputs: [], outputs: [.init(key: "observedValue",label: "")], buttons: [],
             compactUnit: unit, compactSubject: subject, compactKey: "observedValue")
         if var markup = try? basic.markup() {
@@ -443,137 +659,172 @@ extension AgentController {
         return surface
     }
 
-    /// Verify meaning independently of the mechanical reachability and action checks.
-    private func reviewLocalChoices(_ view: [String: Any]) async throws {
-        let decision = model.settings
-        guard decision.useFast, Date() >= model.fastTriageRetryAfter,
-            !model.isLiveTest || CommandLine.arguments.contains("--allow-live-services"),
-            let values = view["values"] as? [String], let buttons = view["buttons"] as? [[String: Any]],
-            JevRequestTriage.eligible(currentRequest), values.allSatisfy(JevRequestTriage.eligible),
-            decision.decisionAPI.allowsBackground(decision.fast)
-        else { return }
-        let controls = buttons.map { $0.filter { ["label", "to", "move", "targets"].contains($0.key) } }
-        guard controls.flatMap({ $0.values.compactMap { $0 as? String } }).allSatisfy(JevRequestTriage.eligible),
-            let key = try? await SecretStore.loadAvailable(decision.fastKeyAccount), !key.isEmpty else { return }
-        let scores = try? await DecisionClient.judge(endpoint: decision.fast, api: decision.decisionAPI, key: key,
-            state: ["request": currentRequest, "valuesInOrder": values, "buttons": controls] as [String: Any],
-            questions: ["contradiction": "Do the offered values or transitions clearly contradict the human's goal? Check that pressing a button visibly achieves its named effect, and that the workflow uses the human's supplied content. Differences in interface language alone are fine."], timeout: 2)
-        if let score = scores?["contradiction"], (0.9...1).contains(score) {
-            throw ToolArgumentError(path: "$.stateView", issue: "Rebuild the values around the actual requested result. Include a visible destination for each outcome. Map each button directly to what its label promises. Keep the human's supplied items and order.")
-        }
+    private var needsSeparateView: Bool {
+        presentationDestination() == nil && (activeTaskID == model.activeRequest?.browserResourceID
+            || resolvedResultView != nil || RequestRun.current?.publishedViewIDs.contains(activeTaskID) == true)
     }
 
-    private func presentWorkspace(_ input: [String: Any], revision: Int, origin: TaskVerification.DefinitionOrigin)
+    private var creatingPresentation: Bool {
+        needsSeparateView || model.work.view(presentationDestination() ?? activeTaskID) == nil
+    }
+
+    private func presentWorkspace(_ input: [String: Any], revision: Int, origin: TaskVerification.DefinitionOrigin, recipeID: UUID? = nil, stateView: Bool = false)
         async throws -> [String: Any]
     {
         guard nativeRequestActive else { throw AppError.message("A task interface requires an active user request.") }
-        // A browser is an execution resource, not the mandatory destination of
-        // every result produced after visiting it. Evidence checks still apply.
         attemptedTaskWork = true
         var specification = input
-        if let requiredScope = requestIntent.placement?.localPurpose?.journalScope,
-            (specification["journal"] as? [String: Any])?["scope"] as? String != requiredScope.rawValue {
-            throw ToolArgumentError(path: "$.journal", issue: "For this recording task attach journal:{valueKey,scope} to the numeric total with scope " + requiredScope.rawValue + ". Build a new form if the saved method lacks this behavior.")
+        let target = presentationDestination()
+        let previous = model.sideTasks.first { $0.id == target }?.taskSurface?.markup.program
+        let resources = specification.removeValue(forKey:"resourceBindings") == nil ? nil : try observations.resources(input,use:.save)
+        try await resolveAppDependencies(&specification)
+        // Resolving dependencies can suspend. Never expand an old program into a
+        // different project or take a new baseline over a concurrent edit.
+        if let binding = ToolExecutionScope.current?.deliveryTarget {
+            try verifyDestination(binding,tool:.presentUi,arguments:input,in:executionLedger)
         }
-        if (specification["actions"] as? [[String: Any]])?.contains(where: { $0["kind"] as? String == "openRecord" }) == true {
+        try CardProgram.expand(&specification, previous:previous, resources:resources)
+        let patch = recipeID != nil && input["complete"] as? Bool == false
+            ? nil : try LocalCardPatch(&specification, agent: self)
+        let preview = input["preview"] as? Bool == true
+        if preview, input["complete"] as? Bool == true || specification["app"] == nil || patch?.restoring == true {
+            throw ToolArgumentError(path:"$.preview",issue:"Preview an app or appEdit without completing the task.")
+        }
+        if let raw = input["fileView"] as? [String:Any] {
+            specification["attachmentTray"] = true
+            let components = ["form", "markup", "workflow", "scene", "runtime", "stateView", "preset", "journal"]
+            if patch == nil, components.allSatisfy({ specification[$0] == nil }) {
+                if let evidence = ToolExecutionScope.current?.deliveryEvidence, evidence != .effect {
+                    throw ToolArgumentError(path:"$.fileView",issue:"A standalone native view delivers an effect. For a project use an app, form or workflow with the required behavior")
+                }
+                guard let title = input["title"] as? String, !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+                      title.count <= 60, (input["actions"] as? [Any] ?? []).isEmpty,
+                      (input["fields"] as? [Any] ?? []).isEmpty, (input["state"] as? [String:Any] ?? [:]).isEmpty,
+                      input["initialize"] == nil, input["run_id"] == nil, input["reminder"] == nil,
+                      !executionLedger.hasUnconfirmed, !requestIntent.isNative, !requestIntent.requiresFreshData || freshSourceLoaded,
+                      RequestRun.current?.awaitingPresentation != true else {
+                    throw ToolArgumentError(path:"$.fileView",issue:"Combine additional behavior with a form, workflow or markup. For files alone provide only a short title, fileView and complete:true.")
+                }
+                let design = try JSONDecoder().decode(CollectionDesign.self,from:JSONSerialization.data(withJSONObject:raw))
+                try model.verifyAttachmentStorage()
+                try requireProcessedInputs()
+                try Task.checkCancellation()
+                guard revision == steeringRevision, let request = model.activeRequest,
+                      interfaceTicket.map(model.accepts) ?? true else { throw CancellationError() }
+                return try installFileView(title:title, design:design, files:[], request:request)
+            }
+        }
+        var scene: CardScene?
+        if let plan = input["scene"] as? [String:Any] {
+            let drawing = try await CardScene.compile(plan, worker:model.taskCode)
+            try Task.checkCancellation()
+            scene = drawing
+            if specification["form"] == nil, specification["markup"] == nil, specification["workflow"] == nil {
+                var state = specification["state"] as? [String:String] ?? [:]
+                state["sceneInfo"] = drawing.animated ? String(format:"%g s",drawing.duration) : "320 × 190"
+                specification["state"] = state
+                specification["fields"] = specification["fields"] ?? [String]()
+                specification["markup"] = [
+                    "html":"<small class='calm-label' data-bind='sceneInfo'></small>",
+                    "compactHTML":"<div class='calm-glance'><small class='calm-label' data-bind='title'></small><strong class='calm-value' data-bind='sceneInfo'></strong></div>",
+                    "height":260
+                ] as [String:Any]
+            }
+        }
+        if specification["app"] != nil, specification["fields"] == nil { specification["fields"] = [String]() }
+        if var flow = specification["workflow"] as? [String:Any], var steps = flow["steps"] as? [[String:Any]] {
+            for index in steps.indices where steps[index]["dependencies"] != nil {
+                let locks = try await observations.resolveDependencies(steps[index]["dependencies"],python:steps[index]["op"] as? String == "python")
+                steps[index]["dependencies"] = try JSONSerialization.jsonObject(with:JSONEncoder().encode(locks))
+            }
+            flow["steps"] = steps
+            specification["workflow"] = flow
+        }
+        try ProjectProgram.expand(&specification,model:model,
+                                replacing:patch?.original.definition.actions.compactMap(\.workflow).first)
+        if (input["actions"] as? [[String: Any]])?.contains(where: { $0["kind"] as? String == "openRecord" }) == true {
             throw ToolArgumentError(path: "$.actions", issue: "bind source destinations from observed records with read_value or show_readings")
         }
-        if specification["preset"] as? String == "clock" {
-            guard let runtime = specification["runtime"],
-                (specification["actions"] as? [[String: Any]] ?? []).allSatisfy({
-                    $0["id"] as? String == "configureClock" && $0["operation"] as? String == "configureClock"
-                        && $0["kind"] as? String == "runtime"
-                }),
-                (specification["fields"] as? [String] ?? []).allSatisfy({
-                    ["clockZone0", "clockZone1", "clockZone2", "clockHourStyle"].contains($0)
-                })
-            else {
-                throw AppError.message("The built-in clock needs live runtime sources and no form fields or actions.")
-            }
-            let spec = try JSONDecoder().decode(
-                TaskRuntimeSpec.self, from: JSONSerialization.data(withJSONObject: runtime)
-            )
-            .validated(fields: [], at: requestStartedAt)
-            specification["markup"] = try JSONSerialization.jsonObject(
-                with: JSONEncoder().encode(BuiltinCards.clock(spec)))
-            specification["fields"] = [String]()
-            specification["actions"] = [[String: Any]]()
-        }
         let formProposal = input["form"] as? [String: Any]
-        let tableProposed = (formProposal?["visuals"] as? [[String: Any]])?.contains { $0["kind"] as? String == "table" } == true
-        let joint = requestIntent.placement?.layout == .together || requestShape == .dependent || tableProposed
-        func supportedSubject(_ subject: String) -> Bool {
-            guard let title = specification["title"] as? String else { return true }
-            let name = subject.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty else { return false }
-            // A joint result may identify a winner or a pair in a different order from the full title.
-            if joint { return true }
-            // A result or an individual row can share words with the task title. Only the
-            // complete instance name can shorten that title on the collapsed card.
-            return title.range(of: name, options: [.anchored, .caseInsensitive]) != nil
-                || (title.localizedCaseInsensitiveContains(name) && currentRequest.localizedCaseInsensitiveContains(name))
-        }
-        if var markup = specification["markup"] as? [String: Any], var glance = markup["glance"] as? [String: Any],
-            let subject = glance["subject"] as? String, !supportedSubject(subject), let title = specification["title"] as? String {
-            glance["subject"] = String(title.prefix(40))
-            markup["glance"] = glance
-            specification["markup"] = markup
-        }
+        let processing = input["workflow"] != nil && input["form"] == nil
         var formVisuals: (form: TaskForm, blocks: [CardVisual], count: Int)?
         if specification["markup"] == nil, var form = specification["form"] as? [String: Any] {
             let proposed = CardVisual.decodeProposals(form.removeValue(forKey: "visuals"))
-            var composition = try JSONDecoder().decode(
+            let composition = try JSONDecoder().decode(
                 TaskForm.self, from: JSONSerialization.data(withJSONObject: form))
-            if let subject = composition.compactSubject, !supportedSubject(subject) {
-                composition.compactSubject = nil
-            }
-            specification["markup"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(composition.markup()))
-            if proposed.count > 0 || joint { formVisuals = (composition, proposed.blocks, proposed.count) }
+            var issues=[String]()
+            do { try TaskSurface.validateHeader(title:specification["title"] as? String ?? "", fields:composition.inputs.map(\.key),
+                actions:(specification["actions"] as? [[String:Any]] ?? []).compactMap { $0["id"] as? String },
+                state:specification["state"] as? [String:String] ?? [:], formInputs:true) } catch { issues.append(error.localizedDescription) }
+            let workflow = try (input["workflow"] as? [String:Any]).map { try JSONDecoder().decode(ProjectProgram.self,from:JSONSerialization.data(withJSONObject:$0)) }
+            do { specification["markup"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(composition.markup(processing:processing,inlineText:workflow?.hasTextPreview == true))) }
+            catch { issues.append(error.localizedDescription) }
+            guard issues.isEmpty else { throw ToolArgumentError(path:"$.form",issue:issues.joined(separator:" / ")) }
+            if proposed.count > 0 { formVisuals = (composition, proposed.blocks, proposed.count) }
             specification["fields"] = composition.inputs.map(\.key)
         }
+        if specification["state"] == nil { specification["state"] = [String:String]() }
         var surface = try JSONDecoder().decode(
             TaskSurface.self, from: JSONSerialization.data(withJSONObject: specification))
+        if let binding = patch?.original.definition.boundInputKey {
+            guard surface.markup.program != nil, !surface.fields.contains(binding), !surface.hostOutputKeys.contains(binding) else {
+                throw ToolArgumentError(path:"$.state",issue:"Keep the original local input separate from editable fields and other sources.")
+            }
+            surface.boundInputKey = binding
+        }
+        let localKey = input["localTextKey"] as? String
+        if let key = localKey {
+            guard let run = RequestRun.current, run.agent === self, !preview, recipeID == nil,
+                  let app = surface.markup.program, app.testState?[key] != nil,
+                  key.range(of:TaskSurface.idPattern,options:.regularExpression) != nil,
+                  surface.state[key]?.isEmpty != false, !surface.fields.contains(key), key != app.valueKey,
+                  !TaskSurface.hostIDs.contains(key), surface.runtime == nil, surface.actions.isEmpty,
+                  surface.runID == nil, surface.journal == nil, surface.reminder == nil, input["initialize"] == nil,
+                  input["workflow"] == nil, input["reminder"] == nil, patch == nil else {
+                throw ToolArgumentError(path:"$.localTextKey",issue:"Use an independent, local-only app with a fresh state key and a fictional JSON string array in app.testState for that key.")
+            }
+            surface.boundInputKey = key
+            surface.state[key] = try run.localTexts()
+            surface.privateState = true
+        }
+        if var app = surface.markup.program, patch?.restoring != true {
+            let readings = try app.readings(in:model.work,excluding:patch?.original.id)
+            for alias in readings.keys {
+                guard !surface.fields.contains(alias), surface.runtime?.keys.contains(alias) != true,
+                      surface.journal?.valueKey != alias, !["result","workflowStatus"].contains(alias),
+                      surface.state[alias]?.isEmpty != false else {
+                    throw ToolArgumentError(path:"$.app.sources",issue:"Use a new alias separate from local data and host controls.")
+                }
+                surface.state[alias] = ""
+            }
+            var fixture = surface.state.mapValues { _ in "" }
+            for key in surface.runtime?.keys ?? [] { fixture[key] = "" }
+            for (key,value) in app.testState ?? [:] where fixture[key] != nil { fixture[key] = value }
+            app.testState = fixture
+            surface.markup.program = app
+        }
+        try TaskSurface.validateHeader(title:surface.title, fields:surface.fields, actions:surface.actions.map(\.id),
+                                       state:surface.state, formInputs:formProposal != nil && input["markup"] == nil)
         guard surface.apiData == nil else {
             throw AppError.message(
                 "Use query_api to verify an API-backed task; present_ui cannot attach unverified remote data.")
         }
-        if origin == .generated, input["markup"] != nil, surface.preset == nil,
-            (input["markup"] as? [String: Any])?["glance"] == nil {
-            // Older model clients supply compactHTML. Preserve its selected live reading, but
-            // always render the compact surface with the same host component as a declared glance.
-            var shared = CardMarkup.bindingKeys(in: surface.markup.compactHTML)
-                .intersection(CardMarkup.bindingKeys(in: surface.markup.html)).subtracting(["title", "status", "detail"])
-            if shared.isEmpty {
-                let expanded = CardMarkup.bindingKeys(in: surface.markup.html)
-                if let preferred = (input["form"] as? [String: Any])?["compactKey"] as? String, expanded.contains(preferred) {
-                    shared = [preferred]
-                } else {
-                    shared = expanded.intersection(surface.state.keys).subtracting(surface.fields).subtracting(["title", "status", "detail"])
-                }
-            }
-            if shared.count == 1, let key = shared.first {
-                surface.markup.compactHTML = "<div class='calm-glance'><small class='calm-label' data-bind='title'></small><strong class='calm-value' data-bind='" + key + "'></strong></div>"
-            } else {
-                throw ToolArgumentError(path: "$.markup.glance", issue: "Add glance with subject (short object name) and valueKey (primary state field bound in html). Keep the verified expanded markup.")
-            }
+        if origin == .generated, input["markup"] != nil, surface.preset == nil, surface.markup.compactHTML.isEmpty {
+            surface.completeGlance(previous:patch?.checkpoint.markup, preferred:formProposal?["compactKey"] as? String)
         }
-        let initializes = input["initialize"] is String
-        // A self-contained handler is fresh evidence, independent of earlier exploration.
-        // An explicit run_id still binds the candidate to that exact successful run.
-        if surface.runID != nil || (attemptedCode && !initializes) {
-            guard let receipt = codeReceipt, surface.runID == nil || surface.runID == receipt.id else {
-                throw AppError.message(
-                    "Use the latest successful run_code receipt; a failed or old calculation cannot supply this interface."
-                )
-            }
+        let intermediate = recipeID != nil && input["complete"] as? Bool == false && RequestRun.current != nil && patch == nil
+        let creating = patch == nil && creatingPresentation
+        let initializer = input["initialize"] as? String ?? (creating ? surface.onCreate : nil)
+        let initializes = initializer != nil
+        if let receipt = try boundCalculation(input) {
             surface.runID = receipt.id
             surface.state.merge(try TaskValues.decode(receipt.result)) { _, verified in verified }
         }
-        if let initialize = input["initialize"] as? String {
+        if let initialize = initializer {
             guard surface.journal == nil else {
                 throw ToolArgumentError(path: "$.initialize", issue: "Initialize the recording total in state. Recording actions run only when the person logs an occurrence.")
             }
-            guard let action = surface.actions.first(where: { $0.id == initialize && $0.kind == .code }),
+            guard let action = surface.actions.first(where: { $0.id == initialize && $0.kind == .code && $0.folder == nil }),
                 let code = action.code
             else {
                 throw ToolArgumentError(
@@ -603,10 +854,8 @@ extension AgentController {
                 throw AppError.message("Initialization did not produce usable results.")
             }
             surface.state.merge(output) { _, verified in verified }
-            if let run = RequestRun.current {
-                // A successful initialization is evidence even if the proposed
-                // interface or a different action later fails validation.
-                let result = model.work.retain(title:surface.title,values:surface.state,definition:WorkDefinition(),
+            if !preview, !intermediate, patch == nil, let run = RequestRun.current {
+                let result = try model.work.retain(title:surface.title,values:surface.state,definition:WorkDefinition(),
                     design:WorkDesign(),goalID:run.goalID)
                 run.retainResult(result,needsView:false)
             }
@@ -621,130 +870,160 @@ extension AgentController {
             }
             form.visuals = Array(proposal.blocks.compactMap { $0.bound(to: columns) }.prefix(3))
             omittedVisuals = proposal.count - (form.visuals?.count ?? 0)
-            if joint, omittedVisuals > 0, (form.visuals ?? []).isEmpty {
-                throw ToolArgumentError(path: "$.form.visuals", issue: "The comparison layout has no usable data columns. Bind the table to existing array columns, or remove the visual and put every compared subject and measurement in form.outputs.")
-            }
-            if joint, let result = form.outputs.first(where: { $0.key == form.compactKey }),
-                let value = surface.state[result.key], value.contains(where: \.isNumber) {
-                // A numeric row labeled with a verified option carries its own identity.
-                // A generic compact title would detach the number from that option.
-                let names = surface.state.values.filter { name in
-                    name.count >= 2 && name.count <= 32 && name.contains(where: \.isLetter)
-                        && !value.localizedCaseInsensitiveContains(name)
-                        && (result.label.caseInsensitiveCompare(name) == .orderedSame ||
-                            result.label.range(of: NSRegularExpression.escapedPattern(for: name) + #"(?=[\s(（·—:])"#,
-                                options: [.anchored, .regularExpression, .caseInsensitive]) != nil)
-                }
-                if let name = names.max(by: { $0.count < $1.count }),
-                    form.compactSubject?.localizedCaseInsensitiveContains(name) != true { form.compactSubject = name }
-            }
-            surface.markup = try form.markup()
-            formVisuals = (form, proposal.blocks, proposal.count)
+            surface.markup = try form.markup(processing:processing)
         }
-        try surface.markup.validateLanguage(model.settings.preferredInterfaceLanguage, path: input["form"] == nil ? "$.markup" : "$.form")
-        surface.markup.interfaceLanguage = model.settings.preferredInterfaceLanguage
+        if let scene { surface.markup.scene = scene }
+        if !intermediate {
+            surface.markup.interfaceLanguage = model.settings.preferredInterfaceLanguage
+        }
         if let spec = surface.runtime {
             surface.runtime = try spec.validated(fields: surface.fields, at: requestStartedAt)
         }
-        if origin == .generated {
-            let markup = input["markup"] as? [String: Any]
-            let field = markup == nil && input["form"] != nil ? "$.form.compactKey"
-                : markup?["glance"] == nil ? "$.markup.compactHTML" : "$.markup.glance.valueKey"
-            try surface.markup.validateExpandedPurpose(state: surface.state, subject: surface.title, hasActions: !surface.actions.isEmpty || !surface.fields.isEmpty)
-            let shortcut = surface.capsuleAction.flatMap { CapsuleAction(id: $0.id, label: $0.compactLabel) }
-            let unit = formProposal?["compactUnit"] as? String ?? (markup?["glance"] as? [String: Any])?["unit"] as? String
-            try surface.markup.validateGlance(state: surface.state, fieldPath: field, runtimeKeys: Set(surface.runtime?.sources.map(\.key) ?? []),
-                width: shortcut?.textWidth ?? 82, unit: unit)
-
-            if let key = CardMarkup.bindingKeys(in: surface.markup.compactHTML).subtracting(["title", "status"]).first {
-                let form = input["form"] as? [String: Any]
-                let glance = (input["markup"] as? [String: Any])?["glance"] as? [String: Any]
-                if joint {
-                    let label = formVisuals?.form.compactSubject ?? glance?["subject"] as? String ?? surface.title
-                    let labelWidth = (label as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 9, weight: .medium)])
-                    if labelWidth.width > 82 {
-                        throw ToolArgumentError(path: form != nil ? "$.form.compactSubject" : "$.markup.glance.subject", issue: "Use a short identifiable subject or leader that fits 82px. Put the identifying words first.")
-                    }
-                    if let value = surface.state[key], Double(value) != nil,
-                        !surface.markup.compactHTML.contains("raw-value-unit"),
-                        surface.state.values.contains(where: { $0.range(of: #"(?<![\d.])"# + NSRegularExpression.escapedPattern(for: value) + #"\s*(?:[%‰°]|[\p{L}]+)"#, options: .regularExpression) != nil }) {
-                        throw ToolArgumentError(path: field, issue: "This result shows a bare number while the same measurement has a unit in state. Include the unit in the compact value or supply form.compactUnit / markup.glance.unit.")
-                    }
-                }
-                let outputs = form?["outputs"] as? [[String: Any]] ?? []
-                let labels = outputs.filter { $0["key"] as? String != key }.compactMap { $0["label"] as? String }
-                try surface.markup.validateMeasuredResult(primary: key, subjects: [surface.title] + labels, state: surface.state, fieldPath: field)
+        if origin == .generated, patch?.changesLayout != false, patch?.restoring != true, !surface.fields.isEmpty {
+            let outputs = Set((surface.checks ?? []).flatMap { $0.expected.keys }).subtracting(surface.fields)
+            for key in surface.markup.bindingKeys.intersection(outputs) where surface.state[key] == nil {
+                surface.state[key] = ""
             }
         }
         if let rule = try CardReminderRule.decode(input["reminder"]) { surface.reminder = rule }
-        surface = try surface.validated()
+        if let patch, !patch.restoring, surface.reminder == nil { surface.reminder = patch.view.reminder }
+        surface = try surface.validated(formInputs:input["form"] != nil && input["markup"] == nil)
+        if preview {
+            let size = target.flatMap { CardPreview.detachedSize(in: model.floatingWindows.panel(for: $0)?.contentView) }
+            let result = try await CardAppProbe.preview(surface, settings: model.settings, size: size)
+            try Task.checkCancellation()
+            guard revision == steeringRevision else { throw CancellationError() }
+            Diagnostics.record("card_preview", ["stage":"prepared"])
+            return result
+        }
         if let interval = requestIntent.updateIntervalSeconds, surface.runtime?.refresh?.intervalSeconds != interval {
             throw AppError.message(
                 "Use runtime.refresh.intervalSeconds=\(interval) for the requested schedule. The host owns the schedule; do not implement a second timer in code."
             )
         }
         let exercised = Set((surface.checks ?? []).map(\.action)).union(
-            [input["initialize"] as? String].compactMap { $0 })
-        // Running a handler also parses it. Only syntax-check code that has
-        // not already run and is not about to run its behavioral check.
+            [initializer].compactMap { $0 })
         try await model.taskCode.validate(
             surface.actions.filter { !exercised.contains($0.id) }.compactMap(\.code)
                 + [surface.runtime?.refresh?.code].compactMap { $0 })
-        try await TaskVerification.validateActions(
-            surface, runtime: definitionChecks, required: surface.actions.contains(where: { $0.kind == .code }),
+        var checked = surface
+        if patch?.restoring == true {
+            checked.actions.removeAll { $0.kind == .code }
+            checked.checks = nil
+        } else if let patch, patch.original.definition.fields == surface.fields {
+            let requested = patch.changedActions.union((surface.checks ?? []).map(\.action))
+            checked.actions.removeAll { $0.kind == .code && !requested.contains($0.id) }
+        }
+        _ = try await TaskVerification.validateActions(
+            checked, runtime: definitionChecks, required: checked.actions.contains(where: { $0.kind == .code }),
             origin: origin)
-        if [.live, .advancing].contains(requestIntent.behavior), surface.runtime == nil {
+        if requestIntent.behavior.requiresRuntime(for: surface) {
             throw AppError.message(
                 "A continuing task requires runtime data sources or a scheduled refresh; static state is not sufficient."
             )
         }
         try Task.checkCancellation()
         guard revision == steeringRevision else { return ["superseded": true] }
-        try await reviewAssignedReading(surface)
+        if intermediate, let run = RequestRun.current {
+            let result = try model.work.retain(title:surface.title,values:surface.state,definition:WorkDefinition(surface:surface),
+                design:WorkDesign(markup:surface.markup,card:surface.apiData?.card,preset:surface.preset),goalID:run.goalID)
+            run.retainResult(result,needsView:false)
+            return ["result":result.uuidString,"values":AgentContext.modelValues(surface.state, surface:surface),"actions":surface.actions.map(\.id),
+                    "next":"Use this result in the next step. No view was installed."]
+        }
+        if stateView { _ = try await TaskVerification.transitions(surface, runtime: definitionChecks) }
+        if patch?.restoring != true || surface.markup.program == nil || surface.markup.program?.testState != nil {
+            surface.markup.height = try await checkSurface(surface, retainedWorkflow: patch?.original.definition.actions.compactMap(\.workflow).first, localTextKey:localKey)
+        }
         try Task.checkCancellation()
         guard revision == steeringRevision else { return ["superseded": true] }
-        // Keep the original destination even after borrowing a page to do work.
-        let destination = presentationDestination()
+        try await model.authorizeRuntimeEvents(&surface, replacing:target)
+        try Task.checkCancellation()
+        guard revision == steeringRevision, target == presentationDestination(), creating == (patch == nil && creatingPresentation) else { throw CancellationError() }
+        try model.work.requirePrograms(ToolExecutionScope.current?.programVersions ?? [])
+        let destination = target
         if let destination, destination != activeTaskID {
             if let ticket = interfaceTicket { model.taskRevisions.finish(ticket) }
             activeTaskID = destination
             interfaceTicket = model.beginTaskRevision(destination,.interface)
-        } else if destination == nil && (activeTaskID == model.activeRequest?.browserResourceID
-            || resolvedResultView != nil || RequestRun.current?.publishedViewIDs.contains(activeTaskID) == true) {
+        } else if needsSeparateView {
             if let ticket = interfaceTicket { model.taskRevisions.finish(ticket) }
             activeTaskID = UUID()
             interfaceTicket = nil
         }
-        try model.commitTaskSurface(surface, id: activeTaskID, ticket: interfaceTicket)
-        if initializes && input["run_id"] == nil {
-            attemptedCode = false
+        let publication: LocalCardPatch.Publication?
+        let committed: UUID
+        if let patch {
+            let change = try patch.commit(surface, agent: self)
+            publication = change
+            committed = change.installed.id
+        } else {
+            publication = nil
+            committed = try model.commitTaskSurface(surface, id: activeTaskID, ticket: interfaceTicket)
+        }
+        if let key = localKey, let run = RequestRun.current, let message = run.submittedDraft?.id {
+            run.localProject = (message, committed, key, run.localFiles.map(\.id))
+            guard run.ownsLocalProject(activeTaskID) else { throw EffectUnconfirmed() }
+        }
+        if (initializes || localKey != nil || input["workflow"] != nil) && input["run_id"] == nil {
             codeReceipt = nil
         }
         taskSurfaceReady = true
-        if input["complete"] as? Bool == true {
-            model.transitionRequest(to: .verifying)
-            do { try await TaskVerification.verify(activeTaskID, intent: requestIntent, model: model) } catch {
-                // Verification failure does not roll back observed values. Keep the
-                // durable result and repair the execution or presentation separately.
+        let closing = input["complete"] as? Bool == true
+        if closing || patch != nil || ToolExecutionScope.current?.deliveryEvidence != nil || surface.runtime?.refresh?.document != nil {
+            if closing { model.transitionRequest(to: .verifying) }
+            do {
+                try await TaskVerification.verify(activeTaskID, intent: requestIntent, model: model,
+                                                  preserving: publication?.before.runtimeState?.phase)
+                try Task.checkCancellation()
+                guard revision == steeringRevision else { throw CancellationError() }
+                if let publication {
+                    try RequestRun.current?.confirmPresentation([publication.target])
+                }
+            } catch {
+                if let patch, let publication {
+                    taskSurfaceReady = false
+                    try patch.rollback(publication, in: model)
+                    throw error
+                }
                 if !(error is CancellationError), revision == steeringRevision,
                     let i = model.sideTasks.firstIndex(where: { $0.id == activeTaskID }) {
                     model.sideTasks[i].interfaceIssue = error.localizedDescription
-                    model.persistSideTasks()
+                    model.commitTaskChanges()
                     taskSurfaceReady = false
                 }
                 throw error
             }
             guard revision == steeringRevision else { return ["superseded": true] }
-            var reply = surface.runtime == nil
-                    ? "Your tool is ready."
-                    : ((surface.runtime?.refresh?.intervalSeconds ?? 1) > 3
-                        ? "Your task is scheduled." : "Your task is running.")
-            if omittedVisuals > 0 {
-                reply += "\n" + model.userText("部分图表无法与数据列匹配，已略过。", "Some visuals could not be matched to the data and were omitted.")
+            var reply: String
+            if let patch {
+                reply = patch.restoring ? model.userText("已恢复上一版。", "Previous version restored.")
+                    : model.userText("已更新原卡。", "Card updated.")
+            } else if let runtime = surface.runtime {
+                reply = (runtime.refresh?.intervalSeconds ?? 1) > 3
+                    ? model.userText("已安排任务。", "Your task is scheduled.")
+                    : model.userText("任务已启动。", "Your task is running.")
+            } else {
+                reply = model.userText("卡片已就绪。", "Your tool is ready.")
             }
-            verifyEffect(reply)
+            if omittedVisuals > 0 {
+                reply += "\n" + model.userText("部分图表未能绑定到数据列，已略过。", "Some visuals could not be bound to the data and were omitted.")
+            }
+            if patch != nil { taskControlReceipt = (activeTaskID, reply) }
+            try verifyProject(committed, reply)
+            if let publication, let run = RequestRun.current, run.editingCards.isEmpty {
+                run.verifiedCardEdits.insert(publication.target.id)
+            }
         }
         finishWorkPresentation(keeping:[activeTaskID])
-        return ["verified": true, "task_id": activeTaskID.uuidString, "actions": surface.actions.map(\.id)]
+        var receipt: [String:Any] = ["verified":true,"task_id":activeTaskID.uuidString,"actions":surface.actions.map(\.id)]
+        if let document = surface.runtime?.refresh?.document,
+           let item = model.work.artifact(committed),
+           let file = item.file, file.name == document.filename, let text = item.values[document.key],
+           let url = try? file.existingURL(), (try? Data(contentsOf:url)) == Data(text.utf8) {
+            ToolExecutionScope.current?.outcomes.append(.file(file.directoryID,name:file.name))
+            receipt["document"] = ["name":file.name,"verified":true,"bytes":text.utf8.count] as [String:Any]
+        }
+        return receipt
     }
 }

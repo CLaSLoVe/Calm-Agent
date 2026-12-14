@@ -1,9 +1,6 @@
 #if DEBUG
-    // Historical matching fixtures retained for reproducing the pre-refactor study.
-    // This implementation is not part of the production request pipeline.
     import Foundation
 
-    /// A bounded choice over saved methods and request-derived values, never generated code or an old answer.
     struct FastCardMatch {
         var recipeID: UUID
         var fingerprint: String
@@ -97,7 +94,6 @@
                 if let api = surface.apiData {
                     let sourceInputs = Set(
                         SavedMethod.matches(api.url, pattern: #"\{([a-zA-Z][a-zA-Z0-9_]*)\}"#, group: 1))
-                    // All changing source identities must be checked against actual response fields.
                     guard !sourceInputs.isEmpty,
                         sourceInputs.allSatisfy({ key in
                             api.expectations?.values.contains("{" + key + "}") == true
@@ -181,7 +177,6 @@
                 }
             }
             state["saved_methods"] = descriptors
-            // Anonymous associations are enough to check continued-task ownership.
             if var rows = state["candidates"] as? [[String: Any]] {
                 for i in rows.indices where tasks.indices.contains(i) {
                     if let index = candidates.firstIndex(where: { card in
@@ -260,11 +255,10 @@
         }
         static func judge(
             text: String, candidates: [SideTask], explicit: UUID?, endpoint: Endpoint, key: String,
-            timeout: TimeInterval = 1.2, cards: [FastCardReuse.Candidate], preferred: UUID? = nil
+            timeout: TimeInterval = 1.2, cards: [FastCardReuse.Candidate]
         ) async throws -> RequestTriage {
             try await judge(
-                text: text, candidates: candidates, explicit: explicit, endpoint: endpoint, key: key, timeout: timeout,
-                preferred: preferred)
+                text: text, candidates: candidates, explicit: explicit, endpoint: endpoint, key: key, timeout: timeout)
         }
     }
 #endif

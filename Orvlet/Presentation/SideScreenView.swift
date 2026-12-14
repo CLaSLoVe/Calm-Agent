@@ -1,7 +1,6 @@
 import SwiftUI
 import WebKit
 
-/// Coordinates stay local to the compact strip as the window moves across the screen.
 struct StripSourceBounds: ViewModifier {
     let task: UUID?
     var visible = true
@@ -20,8 +19,6 @@ struct StripSourceBounds: ViewModifier {
     }
 }
 
-/// Rounded shoulders join the task to the opening surface. The same outline
-/// runs backwards on close. All four edges use one coordinate system.
 struct ShellOutline: InsettableShape {
     let layout: ShellLayout
     var fullscreen = false
@@ -56,7 +53,6 @@ struct ShellOutline: InsettableShape {
         let frontLow = min(breadth, max(0, low + (sideways ? source.minY : source.minX))) * (1 - spread)
         let frontHigh = breadth - (breadth - min(breadth, max(0, low + (sideways ? source.maxY : source.maxX)))) * (1 - spread)
 
-        // Omit a flat shoulder so the outside corner keeps its full resting radius.
         var vertices = [CGPoint(x: 0, y: backLow)]
         if abs(frontLow - backLow) > 0.25 {
             vertices += [CGPoint(x: seam, y: backLow), CGPoint(x: seam, y: frontLow)]
@@ -74,8 +70,6 @@ struct ShellOutline: InsettableShape {
             let previous = vertices[(index + vertices.count - 1) % vertices.count]
             let next = vertices[(index + 1) % vertices.count]
             if current.x == seam {
-                // The two ends of one shoulder share their tangent. A shallow offset
-                // rolls across the same width as a deep one, without a vertical notch.
                 if previous.x != seam {
                     let end = vertices[(index + 2) % vertices.count]
                     let direction: CGFloat = end.x > previous.x ? 1 : -1
@@ -136,7 +130,6 @@ struct ContentView: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             if !model.sourceIsFullscreen && model.shellLayout.edge != nil && !compact.isEmpty {
-                // One shared surface, with the original compact controls kept in the same screen position.
                 Rectangle().fill(.primary.opacity(0.025 * stripOpacity))
                     .allowsHitTesting(false)
                     .frame(
@@ -150,6 +143,11 @@ struct ContentView: View {
                         y: verticalRail ? 0 : compact.minY)
             }
             DetailContentView(model: model)
+                .background {
+                    if !model.collapsed, !model.taskShelfVisible, model.visibleHandoff == nil, let task = model.selectedSideTask {
+                        ProjectSurface(model:model, id:task.id)
+                    }
+                }
                 .frame(
                     width: content.width > 0 ? content.width : model.preferredWebSize.width,
                     height: content.height > 0
@@ -168,16 +166,14 @@ struct ContentView: View {
                 .offset(x: viewport.minX, y: viewport.minY)
                 .allowsHitTesting(!model.collapsed && !model.taskShelfVisible)
                 .accessibilityHidden(model.collapsed || model.taskShelfVisible)
-            ZStack {
-                if model.taskShelfVisible { CalmTaskShelf(model: model).transition(.opacity) }
+            if model.taskShelfVisible && !model.sourceIsFullscreen {
+                CalmTaskShelf(model: model)
+                    .frame(width: content.width, height: content.height)
+                    .opacity(detailOpacity)
+                    .offset(x: content.minX - viewport.minX, y: content.minY - viewport.minY)
+                    .frame(width: viewport.width, height: viewport.height, alignment: .topLeading)
+                    .clipped().offset(x: viewport.minX, y: viewport.minY)
             }
-            .animation(CalmMotion.animation(reduced: model.motionReduced), value: model.taskShelfVisible)
-            .frame(width: content.width, height: content.height)
-            .opacity(detailOpacity)
-            .offset(x: content.minX - viewport.minX, y: content.minY - viewport.minY)
-            .frame(width: viewport.width, height: viewport.height, alignment: .topLeading).clipped()
-            .offset(x: viewport.minX, y: viewport.minY)
-            .allowsHitTesting(model.taskShelfVisible)
             if !model.sourceIsFullscreen, let feedback = model.feedback, content.width > 0, !model.taskShelfVisible {
                 RequestFeedbackView(model: model, feedback: feedback)
                     .id(feedback.id)
@@ -236,7 +232,6 @@ struct ContentView: View {
 
 struct DetailContentView: View {
     @ObservedObject var model: AppModel
-    @State private var inputActive = false
     @State private var showingExitHint = false
 
     private var toolbarHeight: CGFloat { model.hasWebAddressBar ? 52 : 30 }
@@ -311,16 +306,13 @@ struct DetailContentView: View {
                 } label: {
                     Image(systemName: "chevron.down").font(.system(size: 10)).frame(width: 24, height: 26)
                 }
-                .buttonStyle(.plain).help("Collapse (Esc)").accessibilityLabel("Collapse task details")
-                Button {
-                    model.editTaskList()
-                } label: {
-                    Image(systemName: "slider.horizontal.3").font(.system(size: 10)).frame(width: 24, height: 26)
-                }
-                .buttonStyle(.plain).help("Edit tasks").accessibilityLabel("Edit tasks")
+                .buttonStyle(.plain).help(model.userText("折叠", "Collapse")).accessibilityLabel(model.userText("折叠", "Collapse"))
                 Text(toolbarTitle)
+                .allowsHitTesting(false)
                 .font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary).lineLimit(1)
-                if let task = model.selectedSideTask, let activity = model.taskActivity(task),
+                if let task = model.selectedSideTask, let edit = model.cardEditStatus(task.id) {
+                    CardEditFeedback(model: model, status: edit)
+                } else if let task = model.selectedSideTask, let activity = model.taskActivity(task),
                     activity.statusSymbol != nil || activity == .stale,
                     activity != .succeeded || task.taskSurface?.hasEditableOperation != true {
                     if activity.statusSymbol != nil { TaskActivityGlyph(model: model, task: task) }
@@ -329,11 +321,14 @@ struct DetailContentView: View {
                 Spacer(minLength: 4)
 
                 if let card = model.selectedSideTask {
+                    if !model.showingWeb && model.visibleHandoff == nil {
+                        WorkflowOriginalButton(model: model, task: card).id(card.id)
+                    }
                     Menu {
-                        Button("Chat") { model.openTaskConversation(card.id) }
+                        CardCommands(model: model, id: card.id, includeOriginal: false)
                         if card.kind == .web || model.visibleHandoff != nil {
                             Button(model.showingWeb ? "Show card" : "Open source page") {
-                                if model.showingWeb { model.selectTask(card.id, expanded: true, preferSource: false) }
+                                if model.showingWeb { model.setContentPreference(card.id, source: false); model.selectTask(card.id, expanded: true, preferSource: false) }
                                 else { model.openTaskFromDoubleClick(card.id) }
                             }
                         }
@@ -353,9 +348,10 @@ struct DetailContentView: View {
                     .accessibilityLabel(model.pinned ? "Unpin card" : "Keep open")
                     .accessibilityIdentifier("keep-card-open")
                 }
-                if model.compactRailTucked { PinnedTasksButton(model: model) }
+                if model.compactRailTucked && !model.taskShelfVisible { PinnedTasksButton(model: model) }
             }.padding(.horizontal, 10).frame(height: 30).background {
                 WindowDragArea(
+                    cardCommands: model.selectedSideTask.map { CardCommands(model: model, id: $0.id) },
                     onDoubleClick: model.selectedSideTask.map { task in
                         { model.openTaskFromDoubleClick(task.id) }
                     })
@@ -369,7 +365,7 @@ struct DetailContentView: View {
 
     private var toolbarTitle: String {
         if model.visibleHandoff?.isBrowserManager == true { return "Browser extensions" }
-        guard let task = model.selectedSideTask else { return "Orvlet" }
+        guard let task = model.selectedSideTask else { return "Ferrila" }
         if task.kind == .timer { return "Timer" }
         return model.usesMusicCard(task) ? "Music" : task.title
     }
@@ -381,44 +377,8 @@ struct DetailContentView: View {
                 HandoffSourceView(source: source).id(ObjectIdentifier(source))
             } else if model.showingWeb {
                 Spacer(minLength: 0)
-            } else if let task = model.selectedSideTask, let label = task.terminalLabel,
-                ![.timer, .calendar].contains(task.kind)
-            {
-                HStack(spacing: 12) {
-                    Text(label).font(.system(size: 13, weight: .medium)).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    Button {
-                        model.closeTask(task.id)
-                    } label: {
-                        Image(systemName: "checkmark").frame(width: 28, height: 28)
-                    }
-                    .buttonStyle(.plain).accessibilityLabel("Acknowledge and close " + task.title)
-                }.padding(16)
-                Spacer(minLength: 0)
-            } else if let task = model.selectedSideTask, model.usesMusicCard(task) {
-                MusicCard(model: model, task: task).id(task.id)
-            } else if model.selectedSideTask?.kind == .timer {
-                TimerCard(model: model)
             } else if let task = model.selectedSideTask {
-                ZStack {
-                    HTMLCardView(
-                        markup: task.presentation, compact: false, state: task.expandedDisplayState,
-                        allowedActions: task.allowedActions,
-                        collectFields: task.kind == .workspace, measuresContent: true, mediaActions: task.mediaActions,
-                        appearance: model.settings.appearance, accent: model.settings.theme.hex,
-                        reduceMotion: model.motionReduced,
-                        action: { model.cardAction(task.id, action: $0, value: $1) },
-                        interaction: { active in
-                            if inputActive != active {
-                                inputActive = active
-                                model.controlInteraction(active)
-                            }
-                        },
-                        contentHeight: { height in
-                            model.fitCardSurface(task.id, height: height)
-                        }
-                    ).id(task.id).transition(.opacity)
-                }.animation(CalmMotion.animation(reduced: model.motionReduced), value: task.id)
+                ExpandedTaskCard(model: model, task: task).id(task.id)
             } else {
                 Button {
                     model.selectChat(true)
@@ -440,7 +400,7 @@ struct DetailContentView: View {
             let side: CGFloat = top > 0 ? 3 : 0
             let bottom: CGFloat = top > 0 ? 4 : 0
             ZStack {
-                ForEach(model.liveBrowsers, id: \.id) { browser in
+                ForEach(model.liveBrowsers.filter { !model.detachedIDs.contains($0.id) }, id: \.id) { browser in
                     Group {
                         if let page = browser.systemPage {
                             BrowserPageSurface(page: page, visible: model.visibleHandoff == nil && model.showingWeb && model.selectedSideTask?.id == browser.id)
@@ -478,200 +438,471 @@ private struct RevealingControls: ViewModifier {
     }
 }
 
+enum CommandBarLayout {
+    static let width: CGFloat = 480
+    static let inputHeight: CGFloat = 54
+    static let editorHeight: CGFloat = 24
+
+    static func draftHeight(_ draft: String, continuing: Bool, lineWidth: CGFloat) -> CGFloat {
+        guard !draft.isEmpty else { return editorHeight }
+        let font = NSFont.systemFont(ofSize: continuing ? 14 : 19)
+        let text = String(draft.prefix(1024)) + (draft.last?.isNewline == true ? " " : "")
+        let size = (text as NSString).boundingRect(with: CGSize(width: lineWidth, height: 160),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
+        return min(120, max(editorHeight, ceil(size.height) + 1))
+    }
+    static let rowHeight: CGFloat = 32
+    static let listInset: CGFloat = 5
+}
+
+private struct CommandLens: View {
+    var body: some View {
+        let stroke = StrokeStyle(lineWidth: 1.8, lineCap: .round)
+        ZStack {
+            Path { path in
+                path.move(to: CGPoint(x: 13.2, y: 13.2))
+                path.addLine(to: CGPoint(x: 18.6, y: 18.6))
+            }.stroke(style: stroke)
+            Circle().stroke(style: stroke).frame(width: 13.5, height: 13.5).offset(x: -2, y: -2)
+        }
+        .foregroundStyle(.secondary)
+        .frame(width: 20, height: 20)
+        .accessibilityHidden(true)
+    }
+}
+
 struct CommandWindowView: View {
     @ObservedObject var model: AppModel
     @Environment(\.colorScheme) private var systemScheme
     private var scheme: ColorScheme { model.settings.appearance.scheme ?? systemScheme }
     var body: some View {
-        CommandPanelView(model: model)
-            .background {
-                ZStack {
+        GeometryReader { geometry in
+            let size = geometry.size
+            let extra = max(0, size.height - CommandBarLayout.inputHeight)
+            let radius = min(27 - min(5, extra / 6), size.height / 2, size.width / 2)
+            let outline = RoundedRectangle(cornerRadius: radius, style: .continuous)
+            CommandPanelView(model: model)
+                .frame(width: size.width, height: size.height, alignment: .topLeading)
+                .background {
                     Rectangle().fill(.regularMaterial)
-                    LinearGradient(
-                        colors: scheme == .dark
-                            ? [
-                                Color(red: 0.14, green: 0.135, blue: 0.18).opacity(0.94),
-                                Color(red: 0.10, green: 0.095, blue: 0.14).opacity(0.94),
-                            ]
-                            : [
-                                Color(red: 0.98, green: 0.975, blue: 1).opacity(0.92),
-                                Color(red: 0.93, green: 0.925, blue: 0.965).opacity(0.9),
-                            ], startPoint: .topLeading, endPoint: .bottomTrailing)
+                        .overlay(CalmVisualStyle.windowFill(scheme).opacity(scheme == .dark ? 0.66 : 0.58))
                 }
-            }
-            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(model.accent.opacity(0.18), lineWidth: 0.5))
-            .clipShape(RoundedRectangle(cornerRadius: 16))
-            .environment(\.calmReducedMotion, model.motionReduced)
-            .environment(\.colorScheme, scheme)
-            .preferredColorScheme(model.settings.appearance.scheme)
+                .clipShape(outline)
+                .overlay(outline.strokeBorder(.primary.opacity(scheme == .dark ? 0.16 : 0.11), lineWidth: 0.5))
+        }
+        .environment(\.calmReducedMotion, model.motionReduced)
+        .environment(\.colorScheme, scheme)
+        .preferredColorScheme(model.settings.appearance.scheme)
     }
 }
 
 struct CommandPanelView: View {
     @ObservedObject var model: AppModel
-    @FocusState private var focused: Bool
-    @State private var confirmingClear = false
-    @State private var clearTaskID: UUID?
+    private struct HistoryDeletion {
+        let ids: Set<UUID>
+        let title: String
+        var permanent: [UUID: Date]?
+    }
+    @State private var deletion: HistoryDeletion?
+    @State private var hoveredSuggestion: String?
 
-    private var hasMessagesToClear: Bool {
-        if let id = model.conversationTaskID {
-            return model.messages.contains { $0.taskID == id }
-                || !(model.conversationDrafts[id] ?? "").isEmpty || !model.command.isEmpty
+    private var continuing: Bool {
+        (model.dialogue == nil || model.commandThinking) && model.conversationHistoryVisible && model.conversationTaskID != nil
+    }
+
+    private func label(_ chinese: String, _ english: String) -> String {
+        model.settings.commandBarLanguage.text(chinese, english)
+    }
+
+    private var commandMenu: some View {
+        Menu {
+            Button(label("添加附件…", "Attach files…")) { model.attachWorkFiles(to: model.commandAttachmentTarget) }
+            if let hint = model.inlineCommandSuggestion {
+                let preview = hint.count > 24 ? String(hint.prefix(24)) + "…" : hint
+                Button(label("删除建议「\(preview)」", "Delete suggestion “\(preview)”")) {
+                    model.deleteCommandSuggestion(hint)
+                }
+            }
+            Divider()
+            Button(label("设置…", "Settings…")) { model.onSettings?() }
+        } label: {
+            Image(systemName: "ellipsis").font(.system(size: 16, weight: .medium))
+                .frame(width: 24, height: 28).contentShape(Rectangle())
         }
-        return !model.messages.isEmpty || !model.conversationDrafts.isEmpty
-            || !model.newTaskDraft.isEmpty || !model.command.isEmpty
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(.secondary)
+        .foregroundStyle(.secondary).help(label("指令选项", "Command options")).accessibilityLabel(label("指令选项", "Command options"))
+    }
+
+    private var composer: some View {
+        VStack(spacing: 0) {
+            DraftAttachments(model: model)
+            composerInput
+        }
+        .acceptsFileDrop(model, target: model.commandAttachmentTarget)
+        .onChange(of: model.commandAttachmentTarget) { _, _ in model.inspectedDraftAttachment = nil }
+    }
+
+    private var composerInput: some View {
+        let height = CommandBarLayout.draftHeight(model.command, continuing: continuing, lineWidth: model.composerTextWidth)
+        return HStack(spacing: 10) {
+            if model.voiceInput.active {
+                DictationIndicator(voice: model.voiceInput, chinese: model.settings.commandBarLanguage.usesChinese()).frame(width: 20)
+            } else if model.barMode == .newTask {
+                Text(label("新任务", "New task"))
+                    .font(.system(size: 13, weight: .medium)).foregroundStyle(model.accent).fixedSize()
+                    .accessibilityIdentifier("bar-new-task")
+                Divider().frame(height: 18)
+            } else if !continuing {
+                CommandLens().frame(width: 20, height: 20)
+                 .help(label("按住 " + model.settings.shortcut.title + " 听写", "Hold " + model.settings.shortcut.title + " to dictate"))
+            }
+            CommandEditor(model: model, continuing: continuing).frame(maxWidth: .infinity).frame(height: height)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                    guard width > 0 else { return }
+                    let bounds = NSRect(x: 0, y: 0, width: width, height: height)
+                    let usable = (model.composerField?.cell?.titleRect(forBounds: bounds).width ?? width) - 4
+                    if usable > 0, model.composerTextWidth != usable { model.composerTextWidth = usable }
+                }
+                .allowsHitTesting(!model.commandThinking)
+            HStack(spacing: 10) {
+                if model.commandThinking { waitingControls }
+                else { composerControls }
+            }
+            .frame(minWidth: model.command.isEmpty ? 0 : 72, alignment: .trailing)
+        }.buttonStyle(.plain).padding(.leading, continuing ? 12 : 17).padding(.trailing, continuing ? 12 : 13)
+        .frame(height: (continuing ? 39 : CommandBarLayout.inputHeight) + height - CommandBarLayout.editorHeight)
+        .background {
+            if continuing { RoundedRectangle(cornerRadius: 11).fill(.primary.opacity(0.035)) }
+        }
+    }
+
+    private var waitingControls: some View {
+        Button { model.cancelDialogue() } label: {
+            Image(systemName: "xmark").font(.system(size: 13, weight: .medium))
+                .frame(width: 24, height: 28).contentShape(Rectangle())
+        }
+        .accessibilityLabel(label("取消", "Cancel"))
+        .accessibilityIdentifier("cancel-command-thinking")
+        .help(label("取消", "Cancel"))
+        .foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder private var composerControls: some View {
+        if model.busy && (model.conversationTaskID == nil || model.conversationTaskID.flatMap(model.runOwning) != nil) {
+            Button { model.cancel() } label: {
+                Image(systemName: "stop.circle").font(.system(size: 18))
+            }.help(label("停止当前请求", "Stop current request"))
+        }
+        if continuing {
+            Button { model.attachWorkFiles(to: model.commandAttachmentTarget) } label: {
+                Image(systemName: "paperclip").font(.system(size: 15))
+            }.help(label("添加附件", "Attach files")).accessibilityLabel(label("添加附件", "Attach files"))
+        }
+        if !model.voiceInput.active && model.selectedCommandSuggestion == nil && (continuing || !model.command.isEmpty) {
+            Button(action: send) {
+                Image(systemName: "return").font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.secondary).frame(width: 24, height: 26).contentShape(Rectangle())
+            }
+            .accessibilityLabel(label("发送", "Send"))
+            .disabled(model.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || (model.conversationTaskID != nil && model.mainServiceState == "checking"))
+            .help(label("发送（⌥↩ 新建任务）", "Send (⌥↩ starts a new task)"))
+        }
+        let drafts = model.predictionEngine.recoveries
+        let alternatives = model.availableConversationDrafts
+        if (!drafts.isEmpty || !alternatives.isEmpty) && model.selectedCommandSuggestion == nil {
+            Menu {
+                ForEach(alternatives) { draft in
+                    Button { model.recoverConversationDraft(draft.id) } label: {
+                        Text(verbatim: String(draft.text.prefix(48)))
+                    }
+                }
+                ForEach(drafts) { draft in
+                    Button {
+                        model.predictionEngine.recover(draft.id)
+                    } label: {
+                        Text(verbatim: draft.preview + "  ·  " + draft.date.formatted(date: .omitted, time: .shortened))
+                    }
+                }
+            } label: {
+                Image(systemName: "clock.arrow.circlepath").font(.system(size: 15))
+                    .frame(width: 24, height: 28).contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(.secondary)
+            .foregroundStyle(.secondary).help(label("恢复草稿和原内容", "Restore draft with original context"))
+            .accessibilityLabel(label("恢复草稿", "Restore draft")).accessibilityIdentifier("restore-draft")
+        }
+        if model.barContext.needsAccessibility && model.command.isEmpty && model.canSuggestCommands {
+            Button(label("允许读取选区…", "Enable selection access…")) {
+                Task {
+                    await model.selectionPermission.request(in: model)
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            }
+            .font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
+            .help(label("在系统设置的辅助功能中允许 Ferrila", "Allow Ferrila in System Settings → Accessibility"))
+        }
+        if !continuing {
+            if model.dialogue == nil || (model.dialogue?.choices.isEmpty == true && model.compactConversation != nil) {
+                let owner = model.compactConversation?.id
+                let title = owner == nil ? label("对话历史", "Chat history") : label("打开对话", "Open chat")
+                Button {
+                    if let owner { model.openTaskConversation(owner) }
+                    else { model.openTaskHistory() }
+                } label: {
+                    Image(systemName: "bubble.left.and.bubble.right")
+                        .font(.system(size: 15, weight: .regular))
+                        .frame(width: 24, height: 28).contentShape(Rectangle())
+                }
+                .foregroundStyle(.secondary).help(title).accessibilityLabel(title)
+                .accessibilityIdentifier("bar-chat")
+            }
+            commandMenu
+        }
+    }
+
+    private var suggestions: some View {
+        VStack(spacing: 0) {
+            Divider().opacity(0.45)
+            VStack(spacing: 0) {
+                ForEach(model.commandSuggestionRows, id: \.element) { index, suggestion in
+                    let selected = model.selectedCommandSuggestion == index
+                    let hovered = hoveredSuggestion == suggestion
+                    let highlighted = selected || (model.selectedCommandSuggestion == nil && hovered)
+                    HStack(spacing: 0) {
+                        Button {
+                            model.acceptCommandSuggestion(at: index, submit: false)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "arrow.up.left").font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.tertiary).frame(width: 20)
+                                Text(verbatim: suggestion).lineLimit(1).truncationMode(.tail)
+                                    .foregroundStyle(highlighted ? .primary : .secondary)
+                                Spacer(minLength: 0)
+                                if selected { Image(systemName: "return").font(.system(size: 11)).foregroundStyle(.secondary) }
+                            }
+                            .padding(.leading, 11).frame(height: CommandBarLayout.rowHeight)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel(suggestion)
+                        if hovered || selected {
+                            Button {
+                                hoveredSuggestion = nil
+                                model.deleteCommandSuggestion(suggestion)
+                            } label: {
+                                Image(systemName: "xmark").font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 34, height: CommandBarLayout.rowHeight)
+                                    .contentShape(Rectangle())
+                            }
+                            .help(label("删除建议", "Delete suggestion"))
+                            .accessibilityLabel(label("删除建议", "Delete suggestion") + " " + suggestion)
+                            .accessibilityIdentifier("delete-command-suggestion-\(index)")
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(.primary.opacity(highlighted ? 0.07 : 0)))
+                    .contentShape(Rectangle())
+                    .onHover { inside in
+                        if inside { hoveredSuggestion = suggestion; model.predictionEngine.freezeSuggestions() }
+                        else if hoveredSuggestion == suggestion { hoveredSuggestion = nil }
+                    }
+                }
+            }
+            .font(.system(size: 14)).padding(.horizontal, 6).padding(.vertical, CommandBarLayout.listInset)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .onDisappear { hoveredSuggestion = nil }
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            if model.conversationHistoryVisible && model.conversationTaskID == nil {
-                HStack {
-                    Text("Task history").font(.system(size: 17, weight: .medium, design: .rounded))
-                    Spacer()
-                    Button {
-                        model.selectChat(true)
-                    } label: {
-                        Image(systemName: "plus").frame(width: 28, height: 28)
-                    }.help("New task").accessibilityLabel("New task")
-                }.buttonStyle(.plain).padding(20)
-            } else {
-                HStack(spacing: 12) {
-                    Image(systemName: "sparkle").font(.system(size: 19, weight: .light)).foregroundStyle(model.accent)
-                    TextField(
-                        model.conversationTaskID == nil ? "What can I take care of?" : "Continue this task…",
-                        text: $model.command
-                    )
-                    .textFieldStyle(.plain).font(.system(size: 17)).focused($focused).onSubmit(send)
-                    if model.busy && (model.conversationTaskID == nil || model.conversationTaskID.flatMap(model.runOwning) != nil) {
-                        Button {
-                            model.cancel()
-                        } label: {
-                            Image(systemName: "stop.circle").font(.system(size: 18))
-                        }.help("Stop current request")
+            if let deletion {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(deletion.title).font(.system(size: 16, weight: .semibold, design: .rounded)).lineLimit(3)
+                    Text(deletion.permanent == nil
+                        ? label("可在任务历史的回收站中恢复。", "You can restore these items from Trash in Task history.")
+                        : label("将永久删除所选任务、对话和专属附件。此操作无法撤销。", "The selected tasks, conversations and their attachments will be permanently deleted. This cannot be undone."))
+                        .font(.system(size: 13)).lineSpacing(3).foregroundStyle(.secondary)
+                    HStack {
+                        Spacer()
+                        Button(label("取消", "Cancel")) { self.deletion = nil }
+                            .accessibilityIdentifier("cancel-history-deletion")
+                        Button(deletion.permanent == nil ? label("移入回收站", "Move to Trash") : label("永久删除", "Delete Permanently"), role: .destructive) {
+                            self.deletion = nil
+                            if let entries = deletion.permanent { model.permanentlyDelete(entries) }
+                            else { Task { await model.deleteHistoryTasks(deletion.ids) } }
+                        }
+                        .accessibilityIdentifier("confirm-history-deletion")
                     }
-                    Button { model.attachWorkFiles() } label: {
-                        Image(systemName: "paperclip").font(.system(size: 15))
-                    }.help("Attach local text files").accessibilityLabel("Attach local text files")
-                    Button(action: send) {
-                        Image(systemName: "arrow.up.circle.fill").font(.system(size: 22)).foregroundStyle(model.accent)
-                    }
-                    .disabled(
-                        model.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || model.mainServiceState == "checking"
-                    ).help("Send (⌥↩ starts a new task)")
-                }.buttonStyle(.plain).padding(20)
-            }
-            Divider().opacity(0.3)
-            if model.mainServiceState == "checking" {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Checking model connection…")
-                    Spacer()
                 }
-                .font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.vertical, 8)
-            }
-            if let error = model.lastActionError {
-                Text(error).font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 20).padding(
-                    .vertical, 6)
-            }
-            if model.conversationHistoryVisible {
-                TaskConversationHistoryView(model: model).frame(height: model.historyContentHeight)
-            } else if let task = model.editingInterfaceTask {
-                Text("Editing " + task.title).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.vertical, 12)
-            } else if model.busy {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Taking care of it…")
-                    Spacer()
-                    Text("You can add a message").foregroundStyle(.tertiary)
-                }
-                .font(.system(size: 11)).padding(.horizontal, 20).padding(.vertical, 12)
-            } else if let last = model.visibleConversation.last(where: { !$0.isUser }) {
-                ScrollView {
-                    Text(last.text).font(.system(size: 13)).lineSpacing(4).textSelection(.enabled).frame(
-                        maxWidth: .infinity, alignment: .leading
-                    ).padding(.horizontal, 20).padding(.vertical, 14)
-                }
-                .frame(maxHeight: 110)
+                .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             } else {
-                HStack(spacing: 8) {
-                    suggestion("Play some music", symbol: "music.note", label: "Music")
-                    suggestion("Timer 12 minutes", symbol: "timer", label: "Timer")
-                    suggestion("Add a calendar event", symbol: "calendar", label: "Calendar")
-                    Spacer(minLength: 0)
-                }.padding(.horizontal, 20).padding(.vertical, 14)
+                panelContents
             }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background { WindowDragArea() }
+        .preferredColorScheme(model.settings.appearance.scheme).tint(model.accent)
+        .onChange(of: model.commandWindowHeight) { _, height in
+            if model.commandPanelVisible { model.onCommandResize?(height) }
+        }
+        .onChange(of: model.commandFocusRequest) { _, _ in deletion = nil }
+        .onExitCommand {
+            if deletion != nil { deletion = nil }
+            else if model.showingTrash { model.showingTrash = false }
+            else if model.commandThinking { model.cancelDialogue() }
+            else { model.discardCommandPanel() }
+        }
+    }
+
+    @ViewBuilder private var panelContents: some View {
+        if model.dialogue == nil && model.conversationHistoryVisible && !continuing {
             HStack {
-                Text(model.settings.shortcut.title + " to summon").foregroundStyle(.tertiary).overlay {
-                    WindowDragArea()
+                if model.showingTrash {
+                    Button { model.showingTrash = false } label: {
+                        Image(systemName: "chevron.left").frame(width: 24, height: 28)
+                    }.accessibilityLabel(label("任务历史", "Task history")).accessibilityIdentifier("back-to-history")
+                }
+                Text(model.showingTrash ? label("回收站", "Trash") : label("任务历史", "Task history"))
+                    .font(.system(size: 17, weight: .semibold, design: .rounded))
+                Spacer()
+                if !model.showingTrash {
+                    Button(label("回收站", "Trash")) { model.showingTrash = true }
+                        .font(.system(size: 13)).foregroundStyle(.secondary).accessibilityIdentifier("open-task-trash")
+                    Button { model.openNewTask() } label: {
+                        Image(systemName: "plus").frame(width: 28, height: 28)
+                    }.help(label("新建任务", "New task")).accessibilityLabel(label("新建任务", "New task")).accessibilityIdentifier("history-new-task")
+                }
+            }.buttonStyle(.plain).padding(.horizontal, 20).frame(height: 62)
+            Divider().opacity(0.3)
+        } else if !continuing {
+            if let context = model.compactConversation {
+                ConversationHeading(title:context.title, bound:context.bound, language:model.settings.commandBarLanguage)
+                    .padding(.horizontal, 20).padding(.top, 8).frame(height: 30)
+            }
+            composer
+        }
+        if let dialogue = model.dialogue, !model.commandThinking {
+            DialoguePanel(model: model, dialogue: dialogue)
+        } else if !model.commandThinking || continuing {
+            commandDetails
+        }
+    }
+
+    @ViewBuilder private var commandDetails: some View {
+        if model.conversationTaskID != nil && model.mainServiceState == "checking" {
+            HStack(spacing: 8) {
+                if !model.commandThinking {
+                    ProgressView().controlSize(.small)
+                    Text(label("正在检查模型连接…", "Checking model connection…"))
                 }
                 Spacer()
-                Button {
-                    model.openTaskHistory()
-                } label: {
-                    Image(systemName: "clock.arrow.circlepath")
-                }.help("Task history").accessibilityLabel("Task history")
-                Button {
-                    clearTaskID = model.conversationTaskID
-                    confirmingClear = true
-                } label: {
-                    Image(systemName: "trash").frame(width: 24, height: 24).contentShape(Rectangle())
-                }
-                .disabled(!hasMessagesToClear || !model.canClearChatMessages)
-                .help(model.conversationTaskID == nil ? "Clear all chat messages…" : "Clear messages in this task…")
-                .accessibilityLabel(model.conversationTaskID == nil ? "Clear all chat messages" : "Clear task messages")
-                .accessibilityIdentifier("clear-chat-messages")
-                Button {
-                    model.onSettings?()
-                } label: {
-                    Image(systemName: "gearshape")
-                }.help("Settings")
-                Button {
-                    model.selectChat(false)
-                } label: {
-                    Text("esc").padding(.horizontal, 5).padding(.vertical, 2).background(
-                        .primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 4))
-                }.help("Return to your work")
-            }.font(.system(size: 10)).buttonStyle(.plain).padding(.horizontal, 20).padding(.bottom, 12)
-        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .animation(CalmMotion.animation(reduced: model.motionReduced), value: model.conversationHistoryVisible)
-            .background { WindowDragArea() }
-            .preferredColorScheme(model.settings.appearance.scheme).tint(model.accent)
-            .onAppear { focused = true }
-            .onChange(of: model.commandWindowHeight) { _, height in model.onCommandResize?(height) }
-            .onChange(of: model.commandFocusRequest) { _, _ in focused = true }
-            .onExitCommand { model.selectChat(false) }
-            .confirmationDialog(
-                clearTaskID == nil ? "Clear all chat messages?" : "Clear messages in this task?",
-                isPresented: $confirmingClear, titleVisibility: .visible
-            ) {
-                Button("Clear messages", role: .destructive) {
-                    if !model.clearChatMessages(taskID: clearTaskID) {
-                        model.lastActionError = "Wait for the current request to finish, then clear messages."
-                    }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text(
-                    clearTaskID == nil
-                        ? "Saved messages and drafts will be removed. Tasks and built-in tools stay. This cannot be undone."
-                        : "Only this task’s messages and draft will be removed. The task and other conversations stay. This cannot be undone."
-                )
             }
+            .font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 20).frame(height: 32)
+        }
+        if let error = model.lastActionError {
+            Text(error).font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 20).padding(
+                .vertical, 6)
+        }
+        if model.conversationHistoryVisible {
+            Group {
+                if model.showingTrash {
+                    TaskTrashView(model: model) { requestPurge([$0]) }
+                } else {
+                    TaskConversationHistoryView(model: model) { item in requestDeletion(item) }
+                }
+            }.frame(maxHeight: model.historyContentHeight)
+                .disabled(model.commandThinking)
+                .allowsHitTesting(!model.commandThinking)
+            if continuing {
+                composer.padding(.horizontal, 14).padding(.vertical, 6)
+            }
+        } else if let consent = model.selectionConsent {
+            VStack(alignment: .leading, spacing: 7) {
+                Text(verbatim: consent.preview).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                Text(label("将这 \(consent.count) 个字符发送至 \(consent.recipient)？",
+                           "Send \(consent.count) characters to \(consent.recipient)?"))
+                    .font(.system(size: 12)).lineLimit(2).truncationMode(.middle).help(consent.recipient)
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button(label("取消", "Cancel")) { model.selectionConsent = nil }
+                    if model.predictionEngine.selectionAvailable && consent.origin != nil && model.pendingSource?.selection != nil {
+                        Button(label("始终允许", "Always allow")) {
+                            model.sendCommand(confirming: consent, remember: true)
+                        }
+                        .accessibilityIdentifier("always-allow-selection")
+                        .help(label("仅对此服务生效，可在设置中撤销。", "Only for this service. Revoke in Settings → Data."))
+                    }
+                    Button(label("允许一次", "Allow once")) { model.sendCommand(confirming: consent) }
+                        .buttonStyle(.borderedProminent)
+                }.font(.system(size: 12)).controlSize(.small)
+            }.padding(.horizontal, 18).frame(height: AppModel.SelectionConsent.height)
+        } else if model.showsCommandList {
+            suggestions
+                .allowsHitTesting(!model.updatingSuggestions)
+                .accessibilityHidden(model.updatingSuggestions)
+                .opacity(model.updatingSuggestions ? 0.44 : 1)
+                .animation(CalmMotion.animation(reduced: model.motionReduced), value: model.updatingSuggestions)
+                .transition(.opacity.combined(with: .offset(y: -3)))
+                .animation(CalmMotion.animation(reduced: model.motionReduced), value: model.commandSuggestions)
+        }
+        if model.conversationHistoryVisible { historyFooter.disabled(model.commandThinking) }
     }
-    func suggestion(_ text: String, symbol: String, label: String) -> some View {
-        Button {
-            model.command = text
-            focused = true
-        } label: {
-            Label(label, systemImage: symbol).font(.system(size: 10)).padding(8).background(
-                .primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
-        }.buttonStyle(.plain)
+
+    private var historyFooter: some View {
+        HStack {
+            Text(model.settings.shortcut.title + label(" · 按住听写", " · hold to dictate")).foregroundStyle(.tertiary).overlay {
+                WindowDragArea()
+            }
+            Spacer()
+            if model.showingTrash {
+                Button(label("清空回收站…", "Empty Trash…")) { requestPurge(model.trashedTasks) }
+                    .disabled(model.trashedTasks.isEmpty).accessibilityIdentifier("empty-task-trash")
+            } else {
+                Button {
+                    if let id = model.conversationTaskID, let item = model.taskHistoryItems.first(where: { $0.id == id }) {
+                        requestDeletion(item)
+                    } else if model.conversationTaskID == nil {
+                        let ids = Set(model.taskHistoryItems.map(\.id))
+                        deletion = HistoryDeletion(ids: ids, title: label("将全部 \(ids.count) 个任务移入回收站？", "Move all \(ids.count) tasks to Trash?"))
+                    }
+                } label: {
+                    if continuing { Image(systemName: "trash").frame(width: 24, height: 24).contentShape(Rectangle()) }
+                    else { Text(label("全部移入回收站…", "Move All to Trash…")) }
+                }
+                .disabled(model.taskHistoryItems.isEmpty)
+                .accessibilityLabel(continuing ? label("移入回收站", "Move to Trash") : label("全部移入回收站", "Move All to Trash"))
+                .accessibilityIdentifier("delete-history-tasks")
+            }
+            Button {
+                model.onSettings?()
+            } label: {
+                Image(systemName: "gearshape")
+            }.help(label("设置", "Settings"))
+            Button {
+                model.discardCommandPanel()
+            } label: {
+                Text("esc").padding(.horizontal, 5).padding(.vertical, 2).background(
+                    .primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 4))
+            }.help(label("返回工作区", "Return to your work"))
+        }.font(.system(size: 10)).buttonStyle(.plain).padding(.horizontal, 20).padding(.bottom, 12)
+    }
+
+    private func requestDeletion(_ item: TaskHistoryItem) {
+        deletion = HistoryDeletion(ids: [item.id], title: label("将“" + item.title + "”移入回收站？", "Move “" + item.title + "” to Trash?"))
+    }
+    private func requestPurge(_ items: [TrashedTask]) {
+        guard let first = items.first else { return }
+        let title = items.count == 1 ? label("永久删除“" + first.title + "”？", "Permanently delete “" + first.title + "”?")
+            : label("永久删除这 \(items.count) 个任务？", "Permanently delete these \(items.count) tasks?")
+        deletion = HistoryDeletion(ids: Set(items.map(\.id)), title: title,
+            permanent: Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.date) }))
     }
     func send() {
         guard !model.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        focused = false
         model.sendCommand()
     }
 }

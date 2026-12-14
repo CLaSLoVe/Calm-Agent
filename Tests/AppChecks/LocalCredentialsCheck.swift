@@ -14,7 +14,12 @@
             let file = directory.appendingPathComponent("credentials-v1.json")
             let store = LocalCredentials(directory: directory)
             try check(try store.load("missing") == "", "A new local credential store starts empty")
+            let previous = try JSONEncoder().encode(["legacy":"profile-before-update"])
+            try previous.write(to:file)
+            try check(try store.load("legacy") == "profile-before-update" && Data(contentsOf:file) == previous,"Reading a saved account after an upgrade requires no migration")
             try store.save("synthetic-one", account: "profile-one")
+            let saved = try JSONDecoder().decode([String:String].self,from:Data(contentsOf:file))
+            try check(saved["legacy"] == "profile-before-update" && saved["profile-one"] == "synthetic-one","Updating one plaintext account preserves previous accounts")
             try store.save("synthetic-two", account: "profile-two")
             let reopened = LocalCredentials(directory: directory)
             try check(

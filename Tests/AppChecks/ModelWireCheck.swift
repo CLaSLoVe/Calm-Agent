@@ -29,6 +29,17 @@
                     return false
                 } catch { return true }
             }
+            // Exercise the final payload boundary without sending any billable traffic.
+            for path in ["responses","chat/completions","decisions"] {
+                let url = URL(string:"https://api.openai.com/v1/" + path)!
+                let input: [String:Any] = ["model":"gpt-6.2-astra","service_tier":"ultrafast","stream":true]
+                let pinned = try AcceptanceModel.payload(input,to:url)
+                try check(AcceptanceModel.active && pinned["model"] as? String == "gpt-6.2-sol" &&
+                    pinned["service_tier"] as? String == "default" && pinned["stream"] as? Bool == true,
+                    "Acceptance transport pins Sol Standard after overrides: " + path)
+            }
+            try check(rejects { _ = try AcceptanceModel.payload([:],to:URL(string:"https://example.org/v1/responses")!) },
+                      "An unverified model gateway cannot bill an acceptance run")
             let tool = ToolSchema.function("connection_check", "Check", ["ok": ["type": "boolean"]], required: ["ok"])
             let messages: [[String: Any]] = [
                 ["role": "system", "content": "Fixture instructions"], ["role": "user", "content": "Check tools"],
@@ -121,21 +132,55 @@
             )
             let heartbeat = Endpoint(baseURL:"http://127.0.0.1:19244/heartbeat/v1", model:"fixture")
             let started = Date()
+            let retry = DecisionLimit.Budget()
+            var notifications = 0
+            do {
+                _ = try await DecisionLimit.$budget.withValue(retry) {
+                    try await ModelClient.complete(endpoint:heartbeat, key:"", messages:messages, tools:[],
+                        reasoning:false, maximumWait:0.2, onStream:{ _,_ in notifications += 1 })
+                }
+                throw AppError.message("A heartbeat stream returned a result after its deadline")
+            } catch let error as URLError where error.code == .timedOut {
+                try check(Date().timeIntervalSince(started) < 0.8 && !retry.retried && notifications == 0,
+                    "Heartbeat-only inference respects the wall deadline without replay or a partial decision")
+            }
             let recovered = try await ModelClient.complete(endpoint:heartbeat, key:"", messages:messages, tools:[],
-                reasoning:false, maximumWait:0.2, onStream:{ _,_ in })
-            try check(recovered["content"] as? String == "recovered" && Date().timeIntervalSince(started) < 2,
-                "A heartbeat-only model stream hits its absolute deadline and recovers through one buffered decision without dispatching a tool")
-            let cachedStart = Date()
-            let cached = try await ModelClient.complete(endpoint:heartbeat, key:"", messages:messages, tools:[],
-                reasoning:false, maximumWait:1, onStream:{ _,_ in })
-            try check(cached["content"] as? String == "recovered" && Date().timeIntervalSince(cachedStart) < 0.8,
-                "After a stalled automatic stream, subsequent decisions temporarily use buffered transport without repeating the timeout")
+                reasoning:false, maximumWait:1)
+            try check(recovered["content"] as? String == "recovered" && notifications == 0,
+                "A fresh buffered request succeeds without a late callback from the timed-out stream")
             let terminal = Endpoint(baseURL:"http://127.0.0.1:19244/stream-finished/v1",model:"fixture")
             let terminalStart = Date()
             let completed = try await ModelClient.complete(endpoint:terminal,key:"",messages:messages,tools:[],
                 reasoning:false,maximumWait:1,onStream:{ _,_ in })
             try check(completed["content"] as? String == "complete" && Date().timeIntervalSince(terminalStart) < 0.8,
                 "A stream ending its choice completes immediately without waiting for gateway heartbeats or a trailing DONE marker")
+            do {
+                _ = try await ModelClient.complete(endpoint: terminal, key: "", messages: messages, tools: [],
+                    reasoning:false, maximumWait:1, responseByteLimit:16, onStream:{ _,_ in })
+                throw AppError.message("The streaming response exceeded its byte limit")
+            } catch let error as URLError where error.code == .dataLengthExceedsMaximum {
+                try check(true, "Streaming enforces the response byte cap before publishing an oversized event")
+            }
+            do {
+                let previous = ModelClient.interruptDecisionForCheck
+                defer { ModelClient.interruptDecisionForCheck = previous }
+                var finishes = 0
+                var paints = [String]()
+                ModelClient.interruptDecisionForCheck = { _ in
+                    finishes += 1
+                    return finishes == 1
+                }
+                let recovery = DecisionLimit.Budget()
+                let answer = try await DecisionLimit.$budget.withValue(recovery) {
+                    try await InferenceContinuation.$intake.withValue(InferenceContinuation()) {
+                        try await ModelClient.complete(endpoint:terminal, key:"", messages:messages, tools:[],
+                            reasoning:false, maximumWait:2, onStream:{ text,_ in paints.append(text) })
+                    }
+                }
+                try check(finishes == 2 && recovery.retried && answer["content"] as? String == "complete"
+                    && paints == ["complete", "", "complete"],
+                    "A cut response recovers once, replacing the partial stream without duplicating its text")
+            }
             var settings = AppSettings()
             settings.main = endpoint
             settings.ensureProfiles()
@@ -233,6 +278,7 @@
                     "HTTP errors show actionable provider details with credentials redacted")
             }
             checks += try await DecisionAPICheck.run()
+            checks += try await ScopedCardEditCheck.offline()
             return checks
         }
     }

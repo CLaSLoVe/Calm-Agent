@@ -51,15 +51,6 @@ extension AppModel {
             prompt.informativeText = "Enter a valid web address."
         }
     }
-    func navigateHistory(_ action: String) {
-        controlInteraction(true)
-        Task {
-            defer { controlInteraction(false) }
-            do { _ = try await performBrowserAction(["action": action]) } catch {
-                webError = error.localizedDescription
-            }
-        }
-    }
     static func externalPageURL(_ url: URL?) -> URL? {
         guard let url, ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
               url.host != nil, url.user == nil, url.password == nil else { return nil }
@@ -80,8 +71,6 @@ extension AppModel {
             let index = sideTasks.firstIndex(where: { $0.id == taskID }),
             sideTasks[index].musicSessionRole != nil || sideTasks[index].musicQueue != nil else { return }
         if let track = MusicTrack.videoID(previous.absoluteString), MusicTrack.videoID(destination.absoluteString) == track { return }
-        // The person repurposed this page. Old queue events and a later song request
-        // must not navigate it back to its former track.
         if let run = runOwning(taskID), run.context?.musicSessionRole != nil {
             run.context?.expectsPlayback = false
             run.context?.musicSessionRole = nil
@@ -98,7 +87,7 @@ extension AppModel {
         sideTasks[index].prefersSource = true
         if preferredMediaTaskID == taskID { preferredMediaTaskID = nil }
         if browser.id == taskID { endBackgroundListening() }
-        persistSideTasks()
+        commitNativeChanges()
     }
     func openURL(_ raw: String, background: Bool = false) {
         guard let url = Self.addressURL(raw) else {
@@ -148,9 +137,10 @@ extension AppModel {
         controlInteraction(true)
         let target = browser
         let useExternal = externalBrowser && browserConnected
-        Task {
+        directAction(trackTitle, detail: settings.commandBarLanguage.text("正在操作网页", "Updating page")) { [self] in
             defer { controlInteraction(false) }
             do {
+                try Task.checkCancellation()
                 var input = binding.dictionary
                 if let text { input["text"] = text }
                 if let value { input["value"] = value }
@@ -158,15 +148,19 @@ extension AppModel {
                     guard browser.id == target.id else { throw CancellationError() }
                     _ = try await bridge.externalAction(input)
                     if let submit {
+                        try Task.checkCancellation()
                         guard browser.id == target.id else { throw CancellationError() }
                         _ = try await bridge.externalAction(submit.dictionary)
                     }
                 } else {
                     _ = try await target.action(input)
+                    try Task.checkCancellation()
                     if let submit { _ = try await target.action(submit.dictionary) }
                 }
+                try Task.checkCancellation()
                 if browser.id == target.id { lastInteraction = binding.operation ?? binding.action }
             } catch is CancellationError {} catch {
+                guard !Task.isCancelled else { return }
                 if browser.id == target.id {
                     reportTaskIssue(target.id, source: .interface,
                                     detail: "The page control changed. Reconnecting it; your action has not been completed.")

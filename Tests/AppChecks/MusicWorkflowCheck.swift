@@ -45,7 +45,7 @@
                 guard !model.taskFailed else { throw AppError.message(model.messages.last?.text ?? "Request failed") }
             }
             func playing(_ id: UUID, expectedID: String? = nil, title: String? = nil) async throws -> [String: Any] {
-                guard let controller = model.musicBrowser(id) else { throw AppError.message("Owning player missing") }
+                guard let controller = model.browserSessions.page(id) else { throw AppError.message("Owning player missing") }
                 var state: [String: Any] = [:]
                 for _ in 0..<30 {
                     let first = try await controller.observe()
@@ -114,7 +114,7 @@
                     model.sideTasks.first { $0.id == id }?.musicQueue?.upcoming.first?.id == queue[0].id,
                     "Conversation previous returns the interrupted song to Up next")
                 try await submit("先停一下音乐", owner: id)
-                let paused = try await model.musicBrowser(id)!.observe()
+                let paused = try await model.browserSessions.page(id)!.observe()
                 try check(paused["playing"] as? Bool == false, "Paraphrased pause really pauses the owning player")
                 try await submit("接着放吧", owner: id)
                 _ = try await playing(id, expectedID: sunnyID)

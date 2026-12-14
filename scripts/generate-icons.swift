@@ -93,7 +93,7 @@ try manifest(status, at: assets.appendingPathComponent("StatusMark.imageset"), t
 try writePNG(render(size: 512), to: brand.appendingPathComponent("orvlet-icon.png"))
 let svg = """
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <title>Orvlet — a calm agent</title>
+  <title>Ferrila — a calm agent</title>
   <desc>A resting O drawn with one continuous fine line, folding inward like a quiet wing.</desc>
   <path d="\(svgPath)" fill="none" stroke="#302e3f" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
@@ -101,7 +101,7 @@ let svg = """
 try svg.write(to: brand.appendingPathComponent("orvlet-mark.svg"), atomically: true, encoding: .utf8)
 let statusSVG = """
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18">
-  <title>Orvlet menu bar mark</title>
+  <title>Ferrila menu bar mark</title>
   <g transform="translate(9 9) scale(0.02671875) translate(-520 -500)">
     <path d="\(svgPath)" fill="none" stroke="currentColor" stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
   </g>

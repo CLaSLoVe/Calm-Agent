@@ -36,6 +36,33 @@ enum AppAppearance: String, Codable, CaseIterable {
         }
     }
 }
+enum CommandBarLanguage: String, Codable, CaseIterable {
+    case automatic, english, chinese
+
+    func usesChinese(systemLanguages: [String] = Locale.preferredLanguages) -> Bool {
+        switch self {
+        case .automatic:
+            return systemLanguages.first.map { Locale(identifier: $0).language.languageCode == .chinese } ?? false
+        case .english: return false
+        case .chinese: return true
+        }
+    }
+
+    func text(_ chinese: String, _ english: String) -> String {
+        usesChinese() ? chinese : english
+    }
+
+    init(interfaceLanguage: String?) {
+        guard let interfaceLanguage, !interfaceLanguage.isEmpty,
+              let tag = CardMarkup.localeIdentifier(for: interfaceLanguage) else { self = .automatic; return }
+        switch Locale(identifier: tag).language.languageCode {
+        case .english: self = .english
+        case .chinese: self = .chinese
+        default: self = .automatic
+        }
+    }
+}
+
 enum CompactLayout: String, Codable, CaseIterable {
     case vertical, horizontal
     var title: String { self == .vertical ? "Vertical" : "Horizontal" }
@@ -46,13 +73,18 @@ enum TaskStartPolicy: String, Codable, CaseIterable {
 }
 struct AppSettings: Codable {
     static let defaultInterfaceLanguage = "English"
-    var interfaceLanguage = defaultInterfaceLanguage
-    var preferredInterfaceLanguage: String {
-        let name = interfaceLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
-        return name.isEmpty ? Self.defaultInterfaceLanguage : name
-    }
+    static let commandSuggestionRowCounts = 0...5
+    var commandSuggestionRowCount = 3
+    #if DEBUG
+    var commandBarLanguage: CommandBarLanguage { get { .english } set {} }
+    var interfaceLanguage: String { get { Self.defaultInterfaceLanguage } set {} }
+    #else
+    let commandBarLanguage = CommandBarLanguage.english
+    let interfaceLanguage = Self.defaultInterfaceLanguage
+    #endif
+    var preferredInterfaceLanguage: String { Self.defaultInterfaceLanguage }
     var interfaceLanguageInstruction: String {
-        "Generated interface language (user preference): " + JSONText.encode(["language": preferredInterfaceLanguage])
+        "Default to \(preferredInterfaceLanguage) for generated interface text. Honor the user's explicit language requests, preserve names and data, and keep existing labels when editing unrelated behavior. Respond in the user's language unless they request another language."
     }
     var taskStartPolicy = TaskStartPolicy.taskFirst
     var compactLayout = CompactLayout.vertical
@@ -64,7 +96,7 @@ struct AppSettings: Codable {
     var shortcut = SummonShortcut.optionSpace
     var main = Endpoint()
     var profiles: [ModelProfile] = []
-    var activeProfileID = "legacy"
+    var activeProfileID = "default"
     var preferredModelProfiles: [String: String] = [:]
     var fastCredentialID: String? = nil
     var fast = Endpoint(baseURL: "https://api.typesafe.ai/v1", model: "jev-latest")
@@ -75,7 +107,7 @@ struct AppSettings: Codable {
     var autoAdapt = true
     var allowAgents = false
     var theme = ThemeTone.iris
-    var appearance = AppAppearance.dark
+    var appearance = AppAppearance.system
     var alarmSound = ReminderSound.slowRise
     var messageSound = ReminderSound.bamboo
 
@@ -88,26 +120,28 @@ struct AppSettings: Codable {
     var resumePlaybackOnLaunch = false
     init() {}
     enum CodingKeys: String, CodingKey {
-        case fastKeyReference, decisionConfigurations, preferredModelProfiles
-        case interfaceLanguage, profiles, activeProfileID, fastCredentialID, taskStartPolicy, compactLayout, compactTaskLimit,
+        case fastKeyReference, decisionConfigurations, preferredModelProfiles, commandSuggestionRowCount
+        case profiles, activeProfileID, fastCredentialID, taskStartPolicy, compactLayout, compactTaskLimit,
             inactiveStackOpacity, blockAds, browserEngine, shortcut, main, fast, fastProtocol, useFast, autoAdapt, allowAgents, theme,
             appearance, alarmSound, messageSound, reduceMotion, expandOnHover, restoreLastSession, resumePlaybackOnLaunch
     }
-    private enum LegacySoundKey: String, CodingKey { case reminderSound }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        interfaceLanguage = try c.decodeIfPresent(String.self, forKey: .interfaceLanguage) ?? Self.defaultInterfaceLanguage
-        taskStartPolicy = try c.decodeIfPresent(TaskStartPolicy.self, forKey: .taskStartPolicy) ?? .taskFirst
+        if let count = try c.decodeIfPresent(Int.self, forKey: .commandSuggestionRowCount) {
+            let range = Self.commandSuggestionRowCounts
+            commandSuggestionRowCount = min(range.upperBound, max(range.lowerBound, count))
+        }
+        taskStartPolicy = .taskFirst
         compactLayout = try c.decodeIfPresent(CompactLayout.self, forKey: .compactLayout) ?? .vertical
         compactTaskLimit = min(6, max(1, try c.decodeIfPresent(Int.self, forKey: .compactTaskLimit) ?? 3))
         inactiveStackOpacity = min(
             1, max(0.1, try c.decodeIfPresent(Double.self, forKey: .inactiveStackOpacity) ?? 0.55))
-        blockAds = try c.decodeIfPresent(Bool.self, forKey: .blockAds) ?? true
+        blockAds = true
         browserEngine = try c.decodeIfPresent(BrowserEngine.self, forKey: .browserEngine) ?? .builtIn
         shortcut = try c.decodeIfPresent(SummonShortcut.self, forKey: .shortcut) ?? .optionSpace
         main = try c.decodeIfPresent(Endpoint.self, forKey: .main) ?? Endpoint()
         profiles = try c.decodeIfPresent([ModelProfile].self, forKey: .profiles) ?? []
-        activeProfileID = try c.decodeIfPresent(String.self, forKey: .activeProfileID) ?? "legacy"
+        activeProfileID = try c.decodeIfPresent(String.self, forKey: .activeProfileID) ?? "default"
         preferredModelProfiles = try c.decodeIfPresent([String: String].self, forKey: .preferredModelProfiles) ?? [:]
         fastCredentialID = try c.decodeIfPresent(String.self, forKey: .fastCredentialID)
         fast =
@@ -116,15 +150,13 @@ struct AppSettings: Codable {
         fastProtocol = try c.decodeIfPresent(String.self, forKey: .fastProtocol) ?? "jev"
         fastKeyReference = try c.decodeIfPresent(String.self, forKey: .fastKeyReference)
         decisionConfigurations = try c.decodeIfPresent([String: DecisionConfiguration].self, forKey: .decisionConfigurations) ?? [:]
-        useFast = true  // Migrate optional Jev configurations to the required dual-model setup.
-        autoAdapt = try c.decodeIfPresent(Bool.self, forKey: .autoAdapt) ?? true
+        useFast = true
+        autoAdapt = true
         allowAgents = try c.decodeIfPresent(Bool.self, forKey: .allowAgents) ?? false
         theme = try c.decodeIfPresent(ThemeTone.self, forKey: .theme) ?? .iris
-        appearance = try c.decodeIfPresent(AppAppearance.self, forKey: .appearance) ?? .dark
-        let old = try decoder.container(keyedBy: LegacySoundKey.self)
-        let sharedSound = try old.decodeIfPresent(String.self, forKey: .reminderSound).flatMap(ReminderSound.init(rawValue:))
-        alarmSound = try (c.decodeIfPresent(String.self, forKey: .alarmSound).flatMap(ReminderSound.init(rawValue:)) ?? sharedSound ?? .slowRise).alarmPreference
-        messageSound = try (c.decodeIfPresent(String.self, forKey: .messageSound).flatMap(ReminderSound.init(rawValue:)) ?? sharedSound ?? .bamboo).messagePreference
+        appearance = try c.decodeIfPresent(AppAppearance.self, forKey: .appearance) ?? .system
+        alarmSound = try (c.decodeIfPresent(String.self, forKey: .alarmSound).flatMap(ReminderSound.init(rawValue:)) ?? .slowRise).alarmPreference
+        messageSound = try (c.decodeIfPresent(String.self, forKey: .messageSound).flatMap(ReminderSound.init(rawValue:)) ?? .bamboo).messagePreference
         reduceMotion = try c.decodeIfPresent(Bool.self, forKey: .reduceMotion) ?? false
         expandOnHover = try c.decodeIfPresent(Bool.self, forKey: .expandOnHover) ?? false
         restoreLastSession = try c.decodeIfPresent(Bool.self, forKey: .restoreLastSession) ?? true
@@ -142,10 +174,8 @@ struct AppSettings: Codable {
     }
 }
 extension AppSettings {
-    // Each settings page owns its fields; an older draft must never undo an
-    // access choice or save unfinished model credentials from another page.
     mutating func applyPreferences(from draft: AppSettings) {
-        interfaceLanguage = draft.preferredInterfaceLanguage
+        commandSuggestionRowCount = draft.commandSuggestionRowCount
         shortcut = draft.shortcut
         compactLayout = draft.compactLayout
         compactTaskLimit = draft.compactTaskLimit

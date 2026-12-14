@@ -1,6 +1,5 @@
 import WebKit
 
-/// One presentation session per source, shared by the task and handoff browsers.
 @MainActor
 final class WindowPlayer: NSObject, WKScriptMessageHandler {
     static let script: String = {

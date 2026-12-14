@@ -2,6 +2,17 @@ import AVFoundation
 import AppKit
 import WebKit
 
+enum PageActionFailure: String, LocalizedError, ConfirmedOperationFailure {
+    case pageChanged = "The source page has changed."
+    case elementGone = "Page changed. Inspect before acting."
+    case bindingChanged = "Binding changed. Inspect the page again."
+    case missingTarget = "Pointer target not found."
+    case disabled = "This control is disabled."
+    case notEditable = "This element is not a text field."
+    case noForm = "No form to submit. Use the observed submit button."
+    var errorDescription: String? { rawValue }
+}
+
 struct PageReadUnavailable: LocalizedError {
     var errorDescription: String? { "The requested page data did not become available in time." }
 }
@@ -65,7 +76,6 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         return checked
     }
     var loading = false
-    // An in-flight login can return to the original owned entry after the human signs in.
     var pendingSignInEntry: String?
     private(set) var sourceAccessIssue: String?
     private(set) var userPausedPlayback = false
@@ -133,8 +143,6 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     }
     private var appliedPlaybackRevision: Int?
     private var playbackPolicyTask: Task<Void, Never>?
-    /// One writer owns WebKit's asynchronous playback gate. All callers wait
-    /// for the latest intent, so an older suspend cannot land after a new play.
     func applyPlaybackPolicy() async {
         if focusRequested && !userPausedPlayback && !waitingForInterface && !restoringPlayback {
             focusRequested = false
@@ -213,7 +221,6 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         Task { [weak self] in
             guard let self, !disposed, revision == coordinator.reminderRevision else { return }
             if let systemPage {
-                // Evaluate only in an existing connection. An alert must never open a page.
                 _ = try? await systemPage.evaluate(script)
             } else if webView.url != nil {
                 _ = try? await webView.evaluateJavaScript(script)
@@ -237,12 +244,21 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         }
         model.reportTaskIssue(id, source: .browser, detail: reason)
     }
-    func systemBrowserPlaybackGesture() {
-        guard !disposed, model.showingWeb, model.browser === self || model.handoffSource?.systemBrowser === self else { return }
+    func sourcePlaybackGesture() {
+        guard !disposed else { return }
+        let ownsTask = model.browserSessions.page(id) === self
+        let detachedSource = ownsTask && model.detachedIDs.contains(id)
+            && model.floatingWindows.panel(for: id)?.isVisible == true
+            && model.sideTasks.first(where: { $0.id == id })?.opensSourceByDefault == true
+        guard detachedSource || model.visibleWindowPlayer === windowPlayer else { return }
+        let navigation = navigationGeneration
         setUserPlaybackPaused(false, origin: "source_gesture")
         setRestorationHeld(false)
-        if model.browser === self { model.markPlaybackTask(id) }
-        Task { [weak self] in await self?.applyPlaybackPolicy() }
+        if ownsTask { model.markPlaybackTask(id, keepingSource: detachedSource) }
+        Task { [weak self] in
+            guard let self, !disposed, navigationGeneration == navigation else { return }
+            await applyPlaybackPolicy()
+        }
     }
     static var script: String {
         guard let url = Bundle.main.url(forResource: "browser", withExtension: "js") else { return "" }
@@ -299,18 +315,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     }
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         if message.name == "orvletPlayback" {
-            guard !disposed, model.browser === self, model.webExpanded, !model.collapsed,
-                model.handoffSource == nil else { return }
-            let navigation = navigationGeneration
-            // This handler exists only in the isolated world. A trusted gesture
-            // plus a media play request, not an arbitrary page click, reaches it.
-            setUserPlaybackPaused(false, origin: "source_gesture")
-            setRestorationHeld(false)
-            model.markPlaybackTask(id)
-            Task { [weak self] in
-                guard let self, !disposed, navigationGeneration == navigation else { return }
-                await applyPlaybackPolicy()
-            }
+            sourcePlaybackGesture()
             return
         }
         guard !disposed, !model.externalBrowser, message.frameInfo.isMainFrame,
@@ -320,8 +325,6 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         updateState(data)
     }
     func updateState(_ data: [String: Any]) {
-        // Click/scroll acknowledgements are not page snapshots. Keep the last
-        // verified media state until the page sends a complete observation.
         guard !disposed, let address = data["url"] as? String,
             address.components(separatedBy: "#").first != "about:blank" else { return }
         if (data["reminderMusicGain"] as? Double ?? 1) != model.playbackCoordinator.reminderMusicGain {
@@ -358,7 +361,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
                 failure.media == nil || failure.media == data["activeMediaSource"] as? String,
                 data["hasMedia"] as? Bool == true, lastState["hasMedia"] as? Bool == true,
                 displayedURL == page,
-                model.musicBrowser(id) === self {
+                model.browserSessions.page(id) === self {
                 failedPlayControl = nil
                 if model.musicErrors[id] == failure.detail { model.musicErrors[id] = nil }
                 model.resolveTaskIssue(id, source: .playback, messageID: failure.messageID)
@@ -504,6 +507,8 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         guard !disposed, navigation === activeNavigation else { return }
+        committedNavigation = nil
+        navigationCommitted = false
         loading = false
         if model.browser === self { model.webLoading = false }
         if (error as NSError).code != NSURLErrorCancelled {
@@ -541,9 +546,6 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         }
         return nil
     }
-    // A preparation hold prevents autoplay without disabling WebKit's ability to
-    // start fresh media after controls are ready. All holds share this document-start
-    // gate; native actions additionally require explicit new user playback intent.
     static func playbackGate(held: Bool) -> String {
         """
         (()=>{
@@ -551,6 +553,15 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
           let held=\(held);
           const pending=new Map();
           const play=HTMLMediaElement.prototype.play;
+          const pause=HTMLMediaElement.prototype.pause;
+          HTMLMediaElement.prototype.pause=function(){
+            const request=pending.get(this);
+            if(request){
+              pending.delete(this);
+              request.reject(new DOMException('Playback paused before handoff','AbortError'));
+            }
+            return pause.call(this);
+          };
           HTMLMediaElement.prototype.play=function(...args){
             if(!held){if(navigator.userActivation?.isActive)document.dispatchEvent(new Event('orvlet-request-playback'));return play.apply(this,args);}
             if(!navigator.userActivation?.isActive)return Promise.resolve();
@@ -605,7 +616,11 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         AdBlocker.installHelper(in: controller, enabled: model.settings.blockAds)
     }
     func configureAdBlocking() async {
-        guard !disposed, systemPage == nil else { return }
+        guard !disposed else { return }
+        if let systemPage {
+            if systemPage.host.native { try? await systemPage.updateGate() }
+            return
+        }
         installUserScripts()
         await adBlocker.update(webView, model: model)
     }
@@ -618,7 +633,6 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
             decisionHandler(.cancel)
             return
         }
-        // Install compiled rules before the first request, including restored pages.
         Task {
             if #available(macOS 15.4, *) { await model.extensions.ready() }
             if model.settings.blockAds && !adBlocker.hasRules {
@@ -653,9 +667,6 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         return result
     }
 
-    /// A host-owned data projection supplies its own readiness condition. No full
-    /// page observation or unrelated layout stability is needed to read that data.
-    /// The committed navigation identity prevents accepting the previous document.
     func navigateReading<Value>(
         to url: String, script: String, timeout: TimeInterval = 10,
         accept: (Any?) throws -> Value?
@@ -679,8 +690,6 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
             guard !disposed else { throw CancellationError() }
             if committedNavigation === navigation {
                 probes += 1
-                // The bridge is installed at document end; early/transitional
-                // documents are pending, not extraction failures.
                 let value = try await webView.evaluateJavaScript(
                     "(() => { if (!window.__orvlet) return null; return (" + script + "); })()")
                 try Task.checkCancellation()
@@ -747,16 +756,17 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
                 } catch is CancellationError { throw CancellationError() }
                 catch { if generation == navigationGeneration { systemBrowserFailed(error.localizedDescription) }; throw error }
             }
+            let previous = webView.backForwardList.currentItem
             let started = try await beginNavigation(raw)
-            return try await settledObservation(navigation: true, expectedNavigation: started)
+            return try await settledObservation(navigation: true, expectedNavigation: started, previousItem: previous)
         }
         if let operation = input["action"] as? String, ["back", "forward", "reload"].contains(operation) {
             if model.browser === self { model.cancelRestoration() }
             await applyPlaybackPolicy()
             guard !disposed else { throw CancellationError() }
             try Task.checkCancellation()
-            ToolExecutionScope.current?.effectStarted = true
             if let systemPage {
+                ToolExecutionScope.current?.effectStarted = true
                 if operation == "reload", !systemPage.host.isRunning || systemPage.client?.closed != false,
                     let url = currentURL, ["http", "https"].contains(url.scheme ?? "") {
                     return try await action(["action": "navigate", "url": url.absoluteString])
@@ -770,12 +780,18 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
                 loading = false
                 return try await settledObservation(navigation: true)
             }
+            let previous = webView.backForwardList.currentItem
+            let started: WKNavigation?
             switch operation {
-            case "back": webView.goBack()
-            case "forward": webView.goForward()
-            default: if input["fresh"] as? Bool == true { webView.reloadFromOrigin() } else { webView.reload() }
+            case "back": started = webView.goBack()
+            case "forward": started = webView.goForward()
+            default: started = input["fresh"] as? Bool == true ? webView.reloadFromOrigin() : webView.reload()
             }
-            return try await settledObservation(navigation: true)
+            guard let started else { throw PageReadUnavailable() }
+            ToolExecutionScope.current?.effectStarted = true
+            activeNavigation = started
+            return try await settledObservation(navigation: true, expectedNavigation: started,
+                                                previousItem: operation == "reload" ? nil : previous)
         }
         if input["action"] as? String == "observe" { return try await observe() }
         if input["action"] as? String == "media",
@@ -813,14 +829,28 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         guard !disposed else { throw CancellationError() }
         try Task.checkCancellation()
         if let state = result as? [String: Any] {
-            if let reason = state["orvletActionError"] as? String { throw AppError.message(reason) }
+            if let reason = state["orvletActionError"] as? String {
+                if let failure = PageActionFailure(rawValue: reason) { throw failure }
+                throw AppError.message(reason)
+            }
             updateState(state)
             return state
         }
         return ["ok": true]
     }
-    // Return evidence with each operation instead of making the agent spend a round observing again.
-    func settledObservation(navigation: Bool = false, expectedNavigation: WKNavigation? = nil) async throws -> [String: Any] {
+    func settledObservation(navigation: Bool = false, expectedNavigation: WKNavigation? = nil,
+                            previousItem: WKBackForwardListItem? = nil) async throws -> [String: Any] {
+        let generation = navigationGeneration
+        func arrived() throws -> Bool {
+            guard let expectedNavigation else { return true }
+            guard activeNavigation === expectedNavigation else { throw CancellationError() }
+            if committedNavigation === expectedNavigation { return true }
+            if loading || webView.isLoading { return false }
+            // Same-document history changes can advance the item without a new document commit.
+            if generation == navigationGeneration, let previousItem,
+               let current = webView.backForwardList.currentItem, current !== previousItem { return true }
+            throw PageReadUnavailable()
+        }
         let deadline = Date().addingTimeInterval(navigation ? 10 : 3)
         var latest: [String: Any] = [:]
         var previous = ""
@@ -829,9 +859,9 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         repeat {
             try await Task.sleep(for: .milliseconds(250))
             guard !disposed else { throw CancellationError() }
-            if let expectedNavigation, activeNavigation !== expectedNavigation { throw CancellationError() }
+            guard try arrived() else { continue }
             if let current = try? await observe() {
-                if let expectedNavigation, activeNavigation !== expectedNavigation { throw CancellationError() }
+                guard try arrived() else { continue }
                 latest = current
                 let items = current["elements"] as? [[String: Any]] ?? []
                 let fingerprint =

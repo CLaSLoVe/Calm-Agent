@@ -21,19 +21,14 @@ enum ReminderDelivery: String, Codable, CaseIterable {
         """
 }
 
-/// Generated handlers describe an outcome. Orvlet owns its window, sound and dismissal.
 struct GeneratedReminder: Codable, Equatable {
     let message: String
     var intensity: ReminderIntensity? = nil
-    var persistence: ReminderPersistence? = nil
     var delivery: ReminderDelivery? = nil
 
     func validate(condition: CardReminderRule.Condition? = nil) throws {
         guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, message.count <= 240 else {
             throw AppError.message("A reminder needs a message between 1 and 240 characters.")
-        }
-        guard delivery == nil || persistence == nil else {
-            throw AppError.message("Set delivery and omit the legacy persistence field.")
         }
         if delivery == .whileCondition, condition == nil || condition == .changed {
             throw AppError.message("whileCondition needs an equals, atLeast, or atMost rule on a saved value. For a one-time event, choose soundOnly, brief or untilAcknowledged.")
@@ -41,9 +36,10 @@ struct GeneratedReminder: Codable, Equatable {
     }
 
     static func fromAction(_ result: [String: Any]) throws -> Self? {
-        // Flat legacy outputs may have an ordinary scalar field called reminder.
         guard result["state"] is [String: Any], let object = result["reminder"], !(object is NSNull) else { return nil }
-        guard object is [String: Any] else { throw AppError.message("Return a reminder object beside state.") }
+        guard let fields = object as? [String: Any], fields["delivery"] != nil else {
+            throw AppError.message("Return a reminder object with a delivery choice beside state.")
+        }
         let reminder = try JSONDecoder().decode(Self.self, from: JSONSerialization.data(withJSONObject: object))
         try reminder.validate()
         return reminder
@@ -57,10 +53,9 @@ struct CardReminderRule: Codable, Equatable {
     var value: String? = nil
     let message: String
     var intensity: ReminderIntensity? = nil
-    var persistence: ReminderPersistence? = nil
     var delivery: ReminderDelivery? = nil
 
-    var reminder: GeneratedReminder { .init(message: message, intensity: intensity, persistence: persistence, delivery: delivery) }
+    var reminder: GeneratedReminder { .init(message: message, intensity: intensity, delivery: delivery) }
 
     func validate(available: Set<String>) throws {
         try reminder.validate(condition: condition)
@@ -86,7 +81,6 @@ struct CardReminderRule: Codable, Equatable {
         }
     }
 
-    /// Host countdowns stop at exactly zero. Other readings may happen to contain the same text.
     fileprivate func signalsCompletion(atZero zero: String) -> Bool {
         switch condition {
         case .equals: return value == zero
@@ -102,7 +96,9 @@ struct CardReminderRule: Codable, Equatable {
 
     static func decode(_ object: Any?) throws -> Self? {
         guard let object, !(object is NSNull) else { return nil }
-        guard let fields = object as? [String: Any] else { throw AppError.message("A reminder rule must be an object.") }
+        guard let fields = object as? [String: Any], fields["delivery"] != nil else {
+            throw AppError.message("A reminder rule must specify delivery.")
+        }
         return try JSONDecoder().decode(Self.self, from: JSONSerialization.data(withJSONObject: fields))
     }
 
@@ -122,9 +118,7 @@ struct CardReminderRule: Codable, Equatable {
     ] }
 
     fileprivate func resolvedDelivery(atDeadline: Bool) -> ReminderDelivery {
-        if atDeadline { return .untilAcknowledged }
-        if let delivery { return delivery }
-        return persistence == .persistent ? .whileCondition : .brief
+        atDeadline ? .untilAcknowledged : (delivery ?? .brief)
     }
 }
 
@@ -161,12 +155,11 @@ struct CardReminderObservation {
 
 extension AppModel {
     func deliverCardReminder(_ reminder: GeneratedReminder, to owner: UUID) {
-        let delivery = reminder.delivery ?? (reminder.persistence == .persistent ? .untilAcknowledged : .brief)
+        let delivery = reminder.delivery ?? .brief
         notifyFromGeneratedCard(owner, message: reminder.message, intensity: reminder.intensity ?? .standard,
                                 delivery: delivery)
     }
 
-    /// A rendered web view may be absent. Follow the committed task data, including hidden views.
     func observeCardReminders() {
         var owners = Set<UUID>()
         for card in sideTasks {
@@ -175,14 +168,12 @@ extension AppModel {
             guard view?.closed != true else { continue }
             owners.insert(card.id)
             let artifact = view.flatMap { work.artifact($0.selected) }
-            // A decorated native timer already delivers the alarm for this crossing.
             let native = artifact?.native ?? (card.kind == .timer ? card : nil)
             let nativeDeadline = view?.layout != .together && native?.kind == .timer && rule.signalsNativeTimerCompletion
             if nativeDeadline, let native, work.view(native.id)?.closed != true {
                 clearCardReminderObservation(card.id)
                 continue
             }
-            // A pending input draft is a preview; only saved results can cross a threshold.
             let committed = view?.layout == .together || artifact?.native != nil ? nil : artifact?.values[rule.key]
             guard view?.draftInputs == nil || (cardReminderValues[card.id] == nil && committed != nil) else { continue }
             let raw = committed ?? card.state[rule.key]
@@ -217,7 +208,6 @@ extension AppModel {
                 let event = notifyFromGeneratedCard(owner, message: rule.message, intensity: rule.intensity ?? .standard,
                                                     delivery: delivery,
                                                     condition: condition)
-                // A relaunch must see the sample that led to the saved receipt.
                 if delivery.persistence == .persistent, event != nil { work.save() }
                 if condition != nil, cardReminderValues[owner]?.revision == ticket {
                     cardReminderValues[owner]?.eventID = event

@@ -174,10 +174,10 @@ enum DetailViewportCheck {
         }
         try await Task.sleep(for: .milliseconds(100))
         try clickPinnedTasks(y: 15)
-        try check(model.taskShelfVisible && panel.frame.maxX == screen.maxX, "The right-hand task button opens the docked shelf")
+        try check(model.taskShelfVisible && panel.frame.maxX == screen.maxX, "Tasks opens the quick list without moving the pinned card")
         try await Task.sleep(for: .milliseconds(100))
-        try clickPinnedTasks(y: 26)
-        try check(!model.taskShelfVisible && panel.frame.maxX == screen.maxX, "The shelf returns directly to the pinned card")
+        try clickPinnedTasks(y: 23)
+        try check(!model.taskShelfVisible && panel.frame.maxX == screen.maxX, "Closing the quick list keeps the pinned card in place")
 
         model.openTaskFromDoubleClick(task.id)
         try await Task.sleep(for: .milliseconds(200))
@@ -362,9 +362,8 @@ enum DetailViewportCheck {
                   "Submitting the visible address field loads the address in the same task window")
         // The address bar can open an article while another Orvlet task is playing.
         for _ in 0..<60 where browser.loading { try await Task.sleep(for: .milliseconds(50)) }
-        let background = BrowserController(model: model)
-        model.parkedBrowsers[background.id] = background
-        defer { model.parkedBrowsers.removeValue(forKey: background.id); background.dispose() }
+        let background = try model.browserSessions.openBackground()
+        defer { model.browserSessions.close(background.id) }
         background.webView.loadHTMLString("<audio muted loop id='music' src='/tone.wav'></audio>",
                                           baseURL: URL(string: "http://127.0.0.1:19244/background-music"))
         for _ in 0..<60 {
@@ -434,9 +433,16 @@ enum DetailViewportCheck {
                 timestamp: 0, windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
             if type == .leftMouseDown { button.mouseDown(with: event) } else { button.mouseUp(with: event) }
         }
+        try check(model.barMode == .newTask && model.latestUnreadReply?.taskID == second,
+                  "The plus button starts a new task without reading pending replies")
+        let reader = FloatingTaskWindowsCheck.composer(model)
+        defer { reader.commandPanel?.orderOut(nil) }
+        model.openLatestUnreadReply()
+        try await GoalProtocolCheck.waitFor { model.latestUnreadReply?.taskID == first }
         try check(model.conversationTaskID == second && model.visibleConversation.last?.text == "Your timer is ready."
                   && model.latestUnreadReply?.taskID == first, "The badge opens its reply and preserves other unread replies")
-        model.openComposerOrUnreadReply()
+        model.openLatestUnreadReply()
+        try await GoalProtocolCheck.waitFor { !model.hasUnreadReply }
         try check(!model.hasUnreadReply && model.visibleConversation.last?.text == "Your note is ready.",
                   "Reading the last reply clears the badge")
         model.selectChat(false)
@@ -447,7 +453,7 @@ enum DetailViewportCheck {
         try check(!model.hasUnreadReply, "A resolved issue leaves no stale dot")
         model.deliverReply("Temporary reply", taskID: second)
         model.messages.removeAll { $0.taskID == second }
-        model.openComposerOrUnreadReply()
+        model.openNewTask()
         try check(!model.hasUnreadReply && model.conversationTaskID == nil && !model.conversationHistoryVisible,
                   "Deleting the unread message restores the ordinary new-task composer")
         panel.orderOut(nil)

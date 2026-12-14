@@ -24,7 +24,7 @@
             coverage.stepsComplete = true
             _ = try coverage.validated(for: "Pause then resume the timer")
             try check(true, "Partial and fully covered multi-goal plans retain their ordinary execution contract")
-            let objectPlan = #"{"tool":"timer_start","arguments":{"seconds":60,"title":"Tea \"break\""},"goal":0}"#
+            let objectPlan = #"{"tool":"timer_start","arguments":{"seconds":60,"authorization":"requested","title":"Tea \"break\""},"goal":0}"#
             let typed = try JSONDecoder().decode(RequestStep.self, from: Data(objectPlan.utf8))
             try check(
                 try typed.input()["seconds"] as? Int == 60 && typed.input()["title"] as? String == "Tea \"break\"",
@@ -177,7 +177,7 @@
                     "A repeated contract failure allows two repairs and never navigates")
             }
             script([[step("load_tools", ["family": "timer"])],
-                    [step("timer_start", ["seconds": 60, "title": "Tea", "request_evidence": "一分钟"])]])
+                    [step("timer_start", ["seconds": 60, "title": "Tea", "authorization": "requested"])]])
             _ = try await model.agent.run("倒计时一分钟")
             guard let timer = model.sideTasks.first(where: { $0.kind == .timer }) else {
                 throw AppError.message("The verified countdown was not created")

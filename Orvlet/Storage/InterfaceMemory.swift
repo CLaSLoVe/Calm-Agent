@@ -1,6 +1,16 @@
+import Combine
 import Foundation
 
-/// A verified or user-edited design, not a cached answer. Instance values are never replayed.
+extension CardPresentationRule {
+    @MainActor var normalized: Self? {
+        let subject = self.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        let instruction = self.instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard subject.count <= 120, instruction.count <= 500,
+              TaskMemory.safe(subject), TaskMemory.safe(instruction) else { return nil }
+        return Self(subject: subject, instruction: instruction)
+    }
+}
+
 struct InterfaceRecipe: Codable, Identifiable {
     var id: UUID
     var purpose: String
@@ -13,15 +23,26 @@ struct InterfaceRecipe: Codable, Identifiable {
 }
 
 @MainActor
-final class InterfaceMemory {
+final class InterfaceMemory: ObservableObject {
     private var userRecipes: [InterfaceRecipe]
+    @Published private(set) var cardRules: [CardPresentationRule]
+    private var quarantined: Set<String> {
+        Set(defaults.stringArray(forKey: "rejectedRecipes.v1") ?? [])
+    }
+    func quarantine(_ id: UUID) {
+        defaults.set(Array(quarantined.union([id.uuidString])), forKey: "rejectedRecipes.v1")
+    }
     var recipes: [InterfaceRecipe] {
         let ids = Set(userRecipes.map(\.id))
-        return userRecipes + BundledMethods.recipes.filter { !ids.contains($0.id) }
+        let denied = quarantined.union(InstalledProject.removed(in:defaults).map(\.uuidString))
+        return (userRecipes + BundledMethods.recipes.filter { !ids.contains($0.id) }).filter { !denied.contains($0.id.uuidString) }
     }
     private let defaults: UserDefaults
     init(defaults: UserDefaults) {
         self.defaults = defaults
+        cardRules = defaults.data(forKey: "cardPresentationRules.v1").flatMap {
+            try? JSONDecoder().decode([CardPresentationRule].self, from: $0)
+        }?.compactMap { $0.normalized } ?? []
         userRecipes =
             defaults.data(forKey: "interfaceRecipes.v1").flatMap {
                 try? JSONDecoder().decode([InterfaceRecipe].self, from: $0)
@@ -29,19 +50,16 @@ final class InterfaceMemory {
     }
     func remember(_ task: SideTask, purpose: String) {
         guard task.kind == .web || task.kind == .workspace else { return }
-        let id = task.interfaceRecipeID ?? task.id
-        var surface = task.taskSurface?.excludingJournalPresentation
-        surface?.state = [:]
-        surface?.runID = nil
-        if var spec = surface?.runtime {
-            // Saved appearance must not replay a previous stopwatch start.
-            for index in spec.sources.indices where spec.sources[index].kind == .elapsed {
-                spec.sources[index].anchor = nil
-            }
-            spec.refresh?.initialValues = nil
-            surface?.runtime = spec
-        }
-        let previous = recipes.first { $0.id == id }
+        guard task.taskSurface?.markup.program?.resources?.isEmpty != false, task.interfaceIssue == nil, task.awaitingInteractionRecovery != true,
+              task.workFile == nil, task.taskSurface?.actions.contains(where: { $0.kind == .openRecord }) != true
+        else { return }
+        let source = task.interfaceRecipeID ?? task.id
+        guard !quarantined.contains(source.uuidString), !quarantined.contains(task.id.uuidString) else { return }
+        let surface = task.taskSurface.map(SavedMethod.definition)
+        let previous = recipes.first { $0.id == source }
+        if task.kind == .workspace, source != task.id, let previous,
+           SavedMethod.signature(previous.surface) == SavedMethod.signature(surface) { return }
+        let id = task.id
         let stablePurpose =
             previous.flatMap { prior in
                 SavedMethod.signature(prior.surface) == SavedMethod.signature(surface) ? prior.purpose : nil
@@ -53,17 +71,59 @@ final class InterfaceMemory {
                 Set((task.liveValues ?? task.taskSurface?.state ?? [:]).keys).subtracting(
                     Set(surface?.runtime?.sources.map(\.key) ?? []).union(surface?.journal == nil ? [] : ["journalRecent"]))
             ).sorted(), sourceURL: task.sourceURL)
-        userRecipes.removeAll { $0.id == id }
-        userRecipes.insert(recipe, at: 0)
-        userRecipes = Array(userRecipes.prefix(16))
-        if let data = try? JSONEncoder().encode(userRecipes) { defaults.set(data, forKey: "interfaceRecipes.v1") }
+        let updated = [recipe] + userRecipes.filter { $0.id != id }
+        guard let data = try? JSONEncoder().encode(updated) else { return }
+        defaults.set(data, forKey: "interfaceRecipes.v1")
+        userRecipes = updated
     }
-    var storedBytes: Int { defaults.data(forKey: "interfaceRecipes.v1")?.count ?? 0 }
+    func remember(_ rule: CardPresentationRule) throws {
+        guard let entry = rule.normalized else {
+            throw AppError.message("Use a short card category and presentation preference without private instance data.")
+        }
+        var updated = cardRules
+        if let i = updated.firstIndex(where: { $0.subject.caseInsensitiveCompare(entry.subject) == .orderedSame }) {
+            updated[i] = entry
+        } else {
+            updated.append(entry)
+        }
+        guard updated != cardRules else { return }
+        try saveRules(updated)
+    }
+
+    func forget(_ rule: CardPresentationRule) throws {
+        try saveRules(cardRules.filter { $0 != rule })
+    }
+
+    private func saveRules(_ updated: [CardPresentationRule]) throws {
+        defaults.set(try JSONEncoder().encode(updated), forKey: "cardPresentationRules.v1")
+        cardRules = updated
+    }
+
+    func applyingCardRules(to messages: [[String: Any]]) -> [[String: Any]] {
+        guard !cardRules.isEmpty else { return messages }
+        let catalogue = cardRules.map { ["subject": $0.subject, "instruction": $0.instruction] }
+        let index = messages.prefix { $0["role"] as? String == "system" }.count
+        var result = messages
+        result.insert(contentsOf: [
+            ["role": "system", "content": """
+                These are the user's saved card presentation defaults. When creating or revising a card, match its purpose to each subject by meaning. Apply matching defaults to the design, including the real data bindings or controls needed. Reuse a method only when it fulfills them. Ignore unrelated subjects. The latest explicit request overrides a default for this use. Defaults never select a write target, authorize another action, or change a text-only request into a card.
+                """],
+            ["role": "user", "content": "Saved card presentation defaults (data): " + JSONText.encode(catalogue)],
+        ], at: index)
+        return result
+    }
+
+    var storedBytes: Int {
+        (defaults.data(forKey: "interfaceRecipes.v1")?.count ?? 0)
+            + (defaults.data(forKey: "cardPresentationRules.v1")?.count ?? 0)
+    }
     func resetUserRecipes() {
         userRecipes.removeAll()
+        cardRules.removeAll()
         defaults.removeObject(forKey: "interfaceRecipes.v1")
+        defaults.removeObject(forKey: "rejectedRecipes.v1")
+        defaults.removeObject(forKey: "cardPresentationRules.v1")
     }
-    /// Deduplicate methods in model context, never delete saved designs or IDs.
     static func methodGroups(_ recipes: [InterfaceRecipe]) -> [[InterfaceRecipe]] {
         var groups: [[InterfaceRecipe]] = []
         var indexes: [String: Int] = [:]
@@ -81,9 +141,8 @@ final class InterfaceMemory {
         return groups
     }
 
-    /// Selection needs input contracts, not HTML, code, old values or every tool schema.
     func planningCatalogue(preferredID: UUID? = nil) -> [[String: Any]] {
-        Self.methodGroups(recipes).compactMap { group -> [String: Any]? in
+        Self.methodGroups(recipes.filter { JevRequestTriage.eligible($0.purpose) }).compactMap { group -> [String: Any]? in
             let recipe = group.first(where: { $0.id == preferredID }) ?? group[0]
             guard recipe.kind == .workspace, let surface = recipe.surface,
                 surface.runtime == nil, let controls = SavedMethod.controls(surface), controls.count <= 6,
@@ -107,10 +166,18 @@ final class InterfaceMemory {
             $0.filter { ["id", "purpose", "fields", "actions", "state_keys", "journalScope"].contains($0.key) }
         }
     }
-    /// Semantic selection is made by the agent, never by title/keyword matching.
     var catalogue: [[String: Any]] { catalogue(language: nil) }
-    func catalogue(language: String?) -> [[String: Any]] {
-        recipes.filter { recipe in language.map { recipe.markup.matchesLanguage($0) } ?? true }.map {
+    func visibleMethods(language: String?, preferred: UUID? = nil) -> [InterfaceRecipe] {
+        let allowed = recipes.filter { recipe in
+            JevRequestTriage.eligible(recipe.purpose) && (language.map { recipe.markup.matchesLanguage($0) } ?? true)
+        }
+        return Self.methodGroups(allowed).compactMap { group in
+            group.first { $0.id == preferred } ?? group.first
+        }
+    }
+
+    func catalogue(language: String?, preferred: UUID? = nil) -> [[String: Any]] {
+        visibleMethods(language: language, preferred: preferred).map {
             var entry: [String: Any] = [
                 "id": $0.id.uuidString, "purpose": $0.purpose, "kind": $0.kind.rawValue, "state_keys": $0.stateKeys,
                 "fields": $0.surface?.fields ?? [], "interactive": $0.surface?.hasEditableOperation == true,
@@ -127,14 +194,17 @@ final class InterfaceMemory {
                             "reuse_saved_ui fetches fresh data. Supply every input in state; map requirements with outcomeEvidence.fieldKey. For a different acquisition method use query_api.",
                     ] as [String: Any]
             }
-            if $0.surface?.preset == "clock" {
-                entry["preset"] = "clock"
-                entry["instruction"] =
-                    "Supply runtime with the currently requested IANA time zones, and state:{}; the host rebuilds clock labels from those actual sources."
+            if let runtime = $0.surface?.runtime {
+                entry["runtimeKeys"] = runtime.keys.sorted()
+                entry["instruction"] = "Supply fresh inputs. Replace runtime when needed, matching the project's bindings."
             }
             return entry
         }
     }
+    func version(_ raw: String) throws -> String {
+        SavedMethod.digest(try recipe(raw))
+    }
+
     func recipe(_ raw: String) throws -> InterfaceRecipe {
         guard let id = UUID(uuidString: raw), let recipe = recipes.first(where: { $0.id == id }) else {
             throw AppError.message("That saved interface is no longer available.")
@@ -171,7 +241,6 @@ final class InterfaceMemory {
             }
             plan.actions = actions
         }
-        // Selector/action validation uses today's page, never the saved observation.
         return try plan.validated(observation: observation)
     }
     func taskSurface(_ raw: String, title: String, state: [String: String]) throws -> TaskSurface {
@@ -179,9 +248,7 @@ final class InterfaceMemory {
         guard recipe.kind == .workspace, var surface = recipe.surface else {
             throw AppError.message("This saved interface needs a webpage.")
         }
-        let required = Set(recipe.stateKeys).subtracting(
-            surface.preset == "clock"
-                ? Set(["clockZone0", "clockZone1", "clockZone2", "clockHourStyle", "clockLocationLabel"]) : [])
+        let required = Set(recipe.stateKeys).subtracting(surface.runtimeDefaults.keys)
         guard required.isSubset(of: Set(state.keys)) else {
             throw AppError.message(
                 "Supply fresh values for every saved state key. Old task results are never reused.")
@@ -190,7 +257,7 @@ final class InterfaceMemory {
         surface.state = state
         surface.markup = recipe.markup
         surface.runtime?.refresh?.initialValues = nil
-        if surface.preset == "clock" { surface = surface.withClockControls }
+        surface.state.merge(surface.runtimeDefaults) { current, _ in current }
         return try surface.validated()
     }
 }

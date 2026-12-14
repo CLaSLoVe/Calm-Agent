@@ -22,6 +22,7 @@
     enum StateMachineCheck {
         static func start() async {
             var checks: [String] = []
+            let coreOnly = CommandLine.arguments.contains("--core-only")
             let remindersOnly = CommandLine.arguments.contains("--card-reminders-only")
             if CommandLine.arguments.contains("--probe-reminder-policy") {
                 guard CommandLine.arguments.contains("--allow-live-services") else {
@@ -36,11 +37,91 @@
                     exit(1)
                 }
             }
-            let report = URL(fileURLWithPath: remindersOnly ? "/tmp/orvlet-card-reminders-checks.json" : "/tmp/orvlet-state-machine-checks.json")
+            let timersOnly = CommandLine.arguments.contains("--timer-cadence-only")
+            let cardsOnly = CommandLine.arguments.contains("--card-contracts-only")
+            let libraryOnly = CommandLine.arguments.contains("--library-only")
+            let windowsOnly = CommandLine.arguments.contains("--card-windows-only")
+            let suite = libraryOnly ? "library" : windowsOnly ? "card-windows" : cardsOnly ? "card-contracts" : timersOnly ? "timer-cadence" : coreOnly ? "core" : (remindersOnly ? "card-reminders" : "state-machine")
+            let report = URL(fileURLWithPath: "/tmp/orvlet-\(suite)-checks.json")
             do {
                 try require(
                     NSApplication.shared.windows.allSatisfy { !$0.isVisible },
                     "Background checks start before any app window is created", &checks)
+                if libraryOnly {
+                    checks += try await ProjectBoundaryCheck.run()
+                    checks += try await LibraryCheck.run()
+                    try require(NSApp.windows.allSatisfy { !$0.isVisible }, "Library checks leave no visible windows", &checks)
+                    try JSONSerialization.data(withJSONObject: ["ok": true, "checks": checks]).write(to: report)
+                    exit(0)
+                }
+                if windowsOnly {
+                    var failures = [String]()
+                    do {
+                        try await CardAppCheck.moveRunningCard()
+                        checks.append("A running card keeps its unsaved interaction and responds after a move and resize")
+                    } catch { failures.append(error.localizedDescription) }
+                    do { checks += try await FloatingTaskWindowsCheck.run() }
+                    catch { failures.append(error.localizedDescription) }
+                    if !failures.isEmpty { throw AppError.message(failures.joined(separator: " / ")) }
+                    try JSONSerialization.data(withJSONObject: ["ok": true, "checks": checks]).write(to: report)
+                    exit(0)
+                }
+                if cardsOnly {
+                    let previous = ModelClient.checkOutgoingBody
+                    defer { ModelClient.checkOutgoingBody = previous }
+                    var attempts = 0
+                    ModelClient.checkOutgoingBody = { _ in
+                        attempts += 1
+                        throw AppError.message("Offline card checks cannot contact a model")
+                    }
+                    try await TaskSurfaceUICheck.checkExpandedStyles()
+                    checks.append("Expanded styles render in both themes and hidden controls stay hidden")
+                    checks += try await DeliveryPerformanceCheck.activities()
+                    checks += try await CardAppCheck.run()
+                    checks += try await CardInteractionCheck.run()
+                    checks += try await CardPrivacyCheck.run()
+                    checks += try await AgentContinuityCheck.run()
+                    checks += try await WorkPublicationCheck.run()
+                    checks += try await BuiltinCardsCheck.background()
+                    checks += try await ScopedCardEditCheck.offline()
+                    try await GoalCompletionCheck.continuousDelivery(&checks)
+                    try require(attempts == 0, "No outbound model requests during offline card checks", &checks)
+                    let visible = NSApp.windows.filter(\.isVisible).map { String(describing:type(of:$0)) }
+                    try require(visible.isEmpty, "Card checks leave no visible windows \(visible)", &checks)
+                    try JSONSerialization.data(withJSONObject: ["ok": true, "checks": checks]).write(to: report)
+                    exit(0)
+                }
+                if timersOnly {
+                    checks += try TimerStateCheck.run()
+                    checks += try await ServiceBoundaryCheck.timing()
+                    checks += try await RuntimeLifecycleCheck.deadlineReminderChecks()
+                    checks += try await TimerStateCheck.cadence()
+                    try JSONSerialization.data(withJSONObject: ["ok": true, "checks": checks]).write(to: report)
+                    exit(0)
+                }
+                if CommandLine.arguments.contains("--web-session-only") {
+                    checks += try await webSessionChecks()
+                    try require(NSApp.windows.allSatisfy { !$0.isVisible }, "Web session leaves no visible windows", &checks)
+                    try JSONSerialization.data(withJSONObject: ["ok": true, "checks": checks]).write(to: report)
+                    exit(0)
+                }
+                if !remindersOnly {
+                    checks += try await ProjectBoundaryCheck.composition()
+                    checks += try await commandAttentionChecks()
+                    checks += try await goalLoopChecks()
+                    checks.append(try await GoalCompletionCheck.offlineFileDelivery())
+                    try await GoalCompletionCheck.editingWhileInUse(&checks)
+                }
+                if coreOnly {
+                    checks += try await DeliveryPerformanceCheck.run()
+                    checks += try await SetupCheck.quietLaunch()
+                    checks += try await TaskLifecycleCheck.requestCompletionChecks()
+                    checks += try await stateChecks()
+                    try require(NSApplication.shared.windows.allSatisfy { !$0.isVisible },
+                                "Core checks leave no visible windows" + NSApp.windows.filter(\.isVisible).map { " " + String(describing: type(of: $0)) }.joined(), &checks)
+                    try JSONSerialization.data(withJSONObject: ["ok": true, "checks": checks]).write(to: report)
+                    exit(0)
+                }
                 if !remindersOnly { checks += try await BuiltinCardsCheck.background() }
                 checks += try await CardReminderCheck.run()
                 checks += try await RuntimeLifecycleCheck.deadlineReminderChecks()
@@ -48,23 +129,18 @@
                     try JSONSerialization.data(withJSONObject: ["ok": true, "checks": checks]).write(to: report)
                     exit(0)
                 }
+                checks += try TimerStateCheck.run()
+                checks += try await PipelineCheck.offlineContracts()
+                checks += try await WorkshopCheck.run()
+                checks += try await ModuleBoundaryCheck.run()
                 checks += try await SetupCheck.quietLaunch()
-                checks += try await playbackRecoveryChecks()
                 checks += try SavedMusicPlayerCheck.run()
                 checks += try await TaskLifecycleCheck.requestCompletionChecks()
                 checks += try await stateChecks()
                 checks += try journalRecoveryChecks()
-                checks += try await DecisionAPICheck.render()
                 checks += try await LocalCredentialsCheck.run()
                 checks += try await ModelProfileRecoveryCheck.run()
-                checks += try await DetailViewportCheck.run()
-                checks += try await WindowDragCheck.run()
-                try await TaskDismissalCheck.run()
-                checks += try await CapsuleMotionCheck.run()
-                checks += try await PlaybackActivityCheck.run()
-                checks += try await MusicRequestCheck.routingChecks()
-                checks += try await RequestRoutingCheck.editableToolRouting()
-                if #available(macOS 15.4, *) { checks += try await extensionChecks() }
+                if !CommandLine.arguments.contains("--without-web-session") { checks += try await webSessionChecks() }
                 try require(
                     NSApplication.shared.windows.allSatisfy { !$0.isVisible },
                     "Offscreen render checks leave no visible windows", &checks)
@@ -78,11 +154,198 @@
                 exit(1)
             }
         }
+        private static func webSessionChecks() async throws -> [String] {
+            var checks = try await ReadingCheck.run()
+            checks += try await playbackRecoveryChecks()
+            checks += try await DetailViewportCheck.run()
+            checks += try await WindowDragCheck.run()
+            try await TaskDismissalCheck.run()
+            checks += try await CapsuleMotionCheck.run()
+            checks += try await PlaybackActivityCheck.run()
+            checks += try await MusicRequestCheck.routingChecks()
+            checks += try await CommandDestinationCheck.run()
+            checks += try await ReadingCheck.run()
+            checks += try await RequestRoutingCheck.editableToolRouting()
+            if #available(macOS 15.4, *) { checks += try await extensionChecks() }
+            return checks
+        }
         static func require(_ value: Bool, _ label: String, _ checks: inout [String]) throws {
             guard value else { throw AppError.message(label) }
             checks.append(label)
             print("PASS " + label)
         }
+        private static func commandAttentionChecks() async throws -> [String] {
+            var checks = [String]()
+            for (index, request) in ["帮我查珠海有什么好玩的", "想在厦门散步，去哪儿好？", "Set a timer for 12 minutes"].enumerated() {
+                let trial = FreshExperiment(), m = trial.model, focus = BackgroundFocusCheck()
+                let panel = ShellPanel(contentRect: NSRect(x: -18500, y: -18500, width: 480, height: 144),
+                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+                panel.alphaValue = 0
+                panel.ignoresMouseEvents = true
+                let strip = UserActivityStrip(model: m)
+                let shell = UserActivityCheck.mount(m)
+                defer {
+                    m.onCommandPanel = nil
+                    m.cancelDialogue()
+                    for task in m.sideTasks { m.removePresentation(task.id) }
+                    shell.orderOut(nil)
+                    shell.contentView = nil
+                    strip.details?.orderOut(nil)
+                    panel.endEditing(for: nil)
+                    panel.orderOut(nil)
+                    panel.contentView = nil
+                    trial.finish()
+                }
+                m.settings = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"commandBarLanguage":"chinese","interfaceLanguage":"中文"}"#.utf8))
+                m.settings.main = Endpoint(baseURL: "https://example.invalid/v1", model: AcceptanceModel.name)
+                m.settings.messageSound = .silent
+                let answer = index == 0 ? "可以去情侣路散步。" : "可以沿环岛路散步。"
+                m.commandUnderstandingCheck = { _ in
+                    if index == 1 { return #"{"action":"task","deliveries":[{"result":"Walking suggestion","evidence":"answer"}]}"# }
+                    try await Task.sleep(for: .milliseconds(650))
+                    if index == 2 { return #"{"action":"timer","seconds":720}"# }
+                    return JSONText.encode(["action": "answer", "message": answer])
+                }
+                m.agent.completionOverride = { _ in
+                    try await Task.sleep(for: .milliseconds(650))
+                    return ["tool_calls": [GoalSubmission.answerCall(answer)]]
+                }
+                m.selectChat(true)
+                var shows = [Bool]()
+                m.onCommandPanel = { visible, focus in
+                    shows.append(visible)
+                    if visible && !focus { panel.revealCommand(takingFocus: false) } else { panel.orderOut(nil) }
+                }
+                let host = NSHostingView(rootView: CommandWindowView(model: m))
+                host.sizingOptions = []
+                panel.contentView = host
+                panel.orderBack(nil)
+                try await Task.sleep(for: .milliseconds(140))
+                guard let field = m.composerField, panel.makeFirstResponder(field),
+                      let editor = field.currentEditor() as? NSTextView else { throw PipelineFailure.presentation }
+                editor.insertText(request, replacementRange: editor.selectedRange())
+                guard m.command == request, field.control(field, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:))) else {
+                    throw PipelineFailure.presentation
+                }
+                try await Task.sleep(for: .milliseconds(350))
+                let dots = strip.anchor?.window
+                let state = "bar=\(panel.isVisible) dots=\(dots?.isVisible == true) pending=\(m.commandThinking)"
+                print("Submitted #\(index + 1) " + state)
+                try require(!panel.isVisible && !m.commandPanelVisible && m.commandParked && m.commandThinking &&
+                    dots === shell && dots?.isVisible == true && !shell.isKeyWindow && m.showsRequestProgress, "Waiting leaves only dots. " + state, &checks)
+                if let dots { try await SideScreenCheck.snapshot(dots, path: "/tmp/orvlet-calm-dots.png") }
+                await m.dialogueJob?.value
+                for run in m.commandRuns { await run.job?.value }
+                try await Task.sleep(for: .milliseconds(140))
+                if index == 2 {
+                    try require(m.sideTasks.filter { $0.kind == .timer }.count == 1 && shows == [false] && !panel.isVisible &&
+                        !m.showsRequestProgress && !m.commandParked, "A delivered countdown clears the dots without recalling the bar.", &checks)
+                    continue
+                }
+                let reply = m.answerPreviewRows.first?.message
+                try require(reply?.text == answer && m.dialogue == nil && shows == [false] && !panel.isVisible &&
+                    !focus.tookFocus && !m.showsRequestProgress && m.sideTasks.isEmpty,
+                    "One corner reply replaces dots without recalling the editor or opening a task card.", &checks)
+                if index == 0 {
+                    let settings = NSHostingView(rootView: SettingsView(model: m))
+                    panel.setContentSize(NSSize(width: 520, height: 710))
+                    panel.contentView = settings
+                    try await Task.sleep(for: .milliseconds(160))
+                    settings.layoutSubtreeIfNeeded()
+                    try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-calm-settings.png")
+                }
+                try require(m.settings.preferredInterfaceLanguage == "English" && m.settings.commandBarLanguage.text("设置", "Settings") == "Settings" &&
+                    m.userText("已保存", "Saved") == "Saved", "English controls survive old preferences and a Chinese conversation.", &checks)
+            }
+            return checks
+        }
+
+        private static func goalLoopChecks() async throws -> [String] {
+            let trial = FreshExperiment()
+            defer { trial.finish() }
+            let model = trial.model
+            var checks = [String]()
+            let run = RequestRun(model: model, forceNewTask: true, submission: GoalSubmission(request: "Compute", history: []))
+            let agent = run.agent
+            let budget = DecisionLimit.Budget()
+            run.repairBudget = budget
+            try await RequestRun.$current.withValue(run) {
+                do {
+                    try agent.prepareDelivery("Done", run: run)
+                    throw AppError.message("An unverified action produced a delivery receipt")
+                } catch let error as ToolArgumentError {
+                    let notice = model.friendlyFailure(error)
+                    try require(error.path == "$.delivery" && !run.isStaged("Done") &&
+                        !notice.contains(error.path) && !notice.contains(error.issue),
+                        "Missing delivery evidence blocks success without exposing tool instructions", &checks)
+                }
+                try await DecisionLimit.$budget.withValue(budget) {
+                    var decisions = 0
+                    var handle = ""
+                    let obsolete = UUID().uuidString
+                    agent.completionOverride = { context in
+                        decisions += 1
+                        switch decisions {
+                        case 1:
+                            return ["tool_calls": [RequestStep(tool: "run_code", arguments: #"{"deliveries":[{"result":"Compute","evidence":"answer"}],"code":"return {value:19}","complete":false}"#).call]]
+                        case 2:
+                            guard let result = agent.codeReceipt else { throw AppError.message("Missing calculation. " + String(JSONText.encode(Array(context.suffix(2))).suffix(500))) }
+                            handle = result.id
+                            agent.steer("Use that result plus four")
+                            return ["tool_calls": [GoalSubmission.answerCall(obsolete)]]
+                        case 3:
+                            let packet = JSONText.encode(context)
+                            guard packet.contains(handle), packet.contains("Use that result plus four"),
+                                  !packet.contains(obsolete), agent.codeReceipt == nil else { throw AppError.message("Invalid continuation context: handle=\(packet.contains(handle)), obsolete=\(packet.contains(obsolete)), previous receipt=\(agent.codeReceipt != nil)") }
+                            let args: [String: Any] = ["deliveries":[["result":"Updated calculation","evidence":"answer"]],"code": "return {value:input.base+4}", "replyKey": "value",
+                                "runBindings": [["run_id": handle, "pointer": "/value", "name": "base"]]]
+                            return ["tool_calls": [RequestStep(tool: "run_code", arguments: JSONText.encode(args)).call]]
+                        default: throw AppError.message("Unexpected decision. " + String(JSONText.encode(Array(context.suffix(2))).suffix(500)))
+                        }
+                    }
+                    defer { agent.completionOverride = nil }
+                    let reply = try await agent.run("Compute")
+                    try require(reply == "23" && decisions == 3 && run.isStaged(reply) && run.completion.goal == .waiting,
+                        "An interrupted decision cannot publish. Its completed calculation remains bindable after steering.", &checks)
+                    let wrong = model.appendMessage("stale", isUser: false)
+                    run.acknowledge(wrong, reply: reply)
+                    try require(run.completion.goal == .waiting, "A different stored message cannot acknowledge the delivery.", &checks)
+                    let unrelated = model.appendMessage(reply, isUser: false, receipt: GoalReceipt(goal: run.goalID, attempt: UUID(), revision: agent.steeringRevision))
+                    run.acknowledge(unrelated, reply: reply)
+                    try require(run.completion.goal == .waiting, "Matching words from another attempt cannot acknowledge this result.", &checks)
+                    let saved = model.appendMessage(reply, isUser: false, receipt: run.receipt(for: reply))
+                    run.acknowledge(saved, reply: reply)
+                    try require(run.completion.goal == .completed, "The saved answer completes without another model call.", &checks)
+                    let token = agent.executionLedger.reserve(.unrestricted)
+                    agent.steer("Change the result")
+                    agent.executionLedger.settle(token, uncertain: true)
+                    agent.replyKind = .information
+                    do { try agent.prepareDelivery(reply, run: run); throw PipelineFailure.execution }
+                    catch is EffectUnconfirmed {}
+                    try require(!run.isStaged(reply) && run.completion.goal == .waiting,
+                        "A revision revokes old delivery and an unresolved effect prevents a new one.", &checks)
+                }
+            }
+            var recovery = RequestRecovery()
+            _ = recovery.record("arguments", [:], definitionIssue: true)
+            let discovered = recovery.observed(.loadTools, signature: "menu", result: ["verified": true], proof: nil)
+            try require(!discovered && recovery.replanned, "Tool discovery cannot reset recovery.", &checks)
+            let computed = recovery.observed(.runCode, signature: "step", result: ["run_id": "calculation"], proof: nil)
+            try require(computed && !recovery.replanned, "A distinct verified step allows a later independent correction.", &checks)
+            _ = recovery.record("arguments", [:], definitionIssue: true)
+            let repeated = recovery.observed(.runCode, signature: "step", result: ["run_id": "other"], proof: nil)
+            try require(!repeated && recovery.replanned, "An unchanged operation cannot buy another correction.", &checks)
+            var memory = GoalConversationMemory()
+            let ids = (0..<7).map { _ in UUID() }
+            let (ticket, _) = memory.begin(.bar, draft: [], new: false, existing: Set(ids))
+            for i in ids.indices { memory.delivered(ticket, .init(request: String(i), reply: "ok", messageID: ids[i])) }
+            let (_, recent) = memory.begin(.bar, draft: [], new: false, existing: Set(ids.dropFirst()))
+            let (_, isolated) = memory.begin(.task(UUID()), draft: [], new: false, existing: Set(ids))
+            try require(recent.map(\.request) == ["1","2","3","4","5","6"] && isolated.isEmpty,
+                "Earlier constraints survive short follow-ups, while deleted messages and other threads stay excluded.", &checks)
+            return checks
+        }
+
         static func journalRecoveryChecks() throws -> [String] {
             var checks: [String] = []
             let suite = "orvlet-journal-check-" + UUID().uuidString
@@ -94,7 +357,7 @@
             let evening = calendar.date(from: DateComponents(year: 2030, month: 7, day: 1, hour: 23, minute: 59))!
             let midnight = evening.addingTimeInterval(60)
             for scope in [ActionJournalSpec.Scope.day, .allTime] {
-                let id = repo.retain(title: "Print proofs", values: ["count": "10"],
+                let id = try repo.retain(title: "Print proofs", values: ["count": "10"],
                     definition: WorkDefinition(journal: .init(valueKey: "count", scope: scope)),
                     design: WorkDesign(), goalID: nil)
                 guard let initial = repo.artifact(id) else { throw AppError.message("Journal was not saved") }
@@ -152,30 +415,25 @@
                 if track.id == bad.id && failed { throw PlaybackSourceUnavailable() }
             })
             try require(visits == [bad.id, good.id], "A confirmed failure switches to a matching alternative in the same operation", &checks)
-            var style = bad
-            style.searchQuery = "ambient instrumentals"
-            style.styleSelection = true
-            var nextStyle = good
-            nextStyle.searchQuery = style.searchQuery
-            nextStyle.styleSelection = true
-            let queue = MusicQueue(upcoming: [good, nextStyle])
-            try require(queue.matchingReplacement(for: style, available: { !memory.avoids($0.url) }) == nextStyle &&
-                queue.matchingReplacement(for: bad, available: { _ in true }) == nil,
-                "Only another track selected for the same style can replace a failed source directly from the queue", &checks)
+            var unrelated = bad
+            unrelated.styleSelection = true
+            try require(memory.preferredReplacement(for: unrelated) == nil,
+                "Style requests never substitute a previously chosen recording by matching their words", &checks)
             let restarted = PlaybackSourceMemory(defaults)
             visits = []
             try await restarted.play(bad, replacement: { _ in throw MusicSelectionUnavailable() }, attempt: { visits.append($0.id) })
             try require(visits == [good.id] && restarted.avoids("https://youtu.be/" + bad.id + "?t=3") && !restarted.avoids(good.url),
                 "A later session skips the failed video and its URL aliases before navigation", &checks)
-            try require(restarted.preferredSong("  RECORDING   studio ")?.id == good.id &&
-                restarted.preferredSong("Recording live") == nil, "Repeat song requests reuse verified playback and preserve version qualifiers", &checks)
-            let migrationSuite = suite + "-migration"
-            let migration = UserDefaults(suiteName: migrationSuite)!
-            defer { migration.removePersistentDomain(forName: migrationSuite) }
-            migration.set([PlaybackSourceMemory.identity(bad.url)!: 1.0], forKey: "mediaSourceCooldowns.v1")
-            let migrated = PlaybackSourceMemory(migration)
-            try require(migrated.avoids(bad.url) && PlaybackSourceMemory(migration).avoids(bad.url),
-                "An old expired cooldown migrates to a lasting failure and survives restart", &checks)
+            var distinct = MusicTrack(id: "distinct123", title: "Recording")
+            distinct.searchQuery = bad.searchQuery
+            try require(restarted.preferredReplacement(for: distinct) == nil,
+                "A new recording with the same query stays distinct from a failed source", &checks)
+            let isolated = suite + "-isolated"
+            let store = UserDefaults(suiteName: isolated)!
+            defer { store.removePersistentDomain(forName: isolated) }
+            store.set([PlaybackSourceMemory.identity(bad.url)!: 1.0], forKey: "mediaSourceCooldowns.v1")
+            try require(!PlaybackSourceMemory(store).avoids(bad.url),
+                "Expired cooldown records cannot block a new playback request", &checks)
             do {
                 try await restarted.play(good, replacement: { _ in bad }, attempt: { _ in throw CancellationError() })
             } catch is CancellationError {}
@@ -186,12 +444,12 @@
                     MusicTrack(id: attempts == 1 ? "another0123" : "another0456", title: "Recording")
                 }, attempt: { _ in attempts += 1; throw PlaybackSourceUnavailable() })
             } catch is PlaybackSourceUnavailable {}
-            try require(attempts == 3, "An exhausted set of sources stops after three attempts", &checks)
+            try require(attempts == 2, "An exhausted set of sources stops after one replacement", &checks)
             let third = MusicTrack(id: "working0123", title: "Recording")
             visits = []
             try await restarted.play(bad, replacement: { _ in third }, attempt: { visits.append($0.id) })
-            try require(visits == [third.id] && PlaybackSourceMemory(defaults).preferredSong("Recording studio")?.id == third.id,
-                "A failed replacement stays excluded and verified playback updates the next song request", &checks)
+            try require(visits == [third.id] && PlaybackSourceMemory(defaults).preferredReplacement(for: bad)?.id == third.id,
+                "A failed replacement stays excluded and verified playback updates the exact failed source", &checks)
             let generic = WKWebView(frame: NSRect(x: 0, y: 0, width: 320, height: 220))
             generic.loadHTMLString("<video preload='none'></video>", baseURL: URL(string: "https://example.invalid/recording"))
             for _ in 0..<100 {
@@ -361,6 +619,16 @@
                 browser.dispose()
                 model.taskRuntime.stopAll()
             }
+            // Inject the same delegate sequence as a failure before WebKit commits a document.
+            let detached = WKWebView()
+            let failed = detached.loadHTMLString("<p>Never committed</p>", baseURL: nil)!
+            browser.webView(browser.webView, didStartProvisionalNavigation: failed)
+            browser.webView(browser.webView, didFailProvisionalNavigation: failed, withError: URLError(.cannotConnectToHost))
+            var refused = false
+            do { _ = try await browser.settledObservation(navigation: true, expectedNavigation: failed) }
+            catch is PageReadUnavailable { refused = true }
+            try require(refused, "An uncommitted navigation cannot return an empty or prior document as success", &checks)
+            try await checkHistory(model, checks: &checks)
             let first = browser.webView.loadHTMLString("<p>First</p>", baseURL: nil)!
             browser.webView(browser.webView, didStartProvisionalNavigation: first)
             let second = browser.webView.loadHTMLString("<p>Second</p>", baseURL: nil)!
@@ -411,7 +679,7 @@
             let goal = UUID()
             let run = UUID()
             repository.begin(goalID: goal, runID: run, request: "Audit fixture")
-            let interrupted = repository.retain(
+            let interrupted = try repository.retain(
                 title: "Counter", values: ["value": "8"], definition: WorkDefinition(), design: WorkDesign(),
                 goalID: goal)
             _ = repository.update(interrupted, expecting: repository.artifact(interrupted)!.revision) {
@@ -439,7 +707,7 @@
             let spec = APIDataSpec(
                 url: "https://example.org/audit", fields: [.init(key: "count", label: "Count", pointer: "/count")],
                 card: .init(kind: .reading, primaryKey: "count", subject: "Audit"))
-            let id = model.retainWorkResult(
+            let id = try model.retainWorkResult(
                 title: "Audit", values: ["count": "0", "resultStatus": "", "sourceHost": "example.org"], spec: spec)
             let action = try model.workSurface(repository.artifact(id)!).actions.first { $0.operation == "refresh" }!.id
             let old = model.performWorkOperation(id, action: action, fields: [:])!
@@ -464,6 +732,39 @@
                 "Only the current operation commits and releases its job slot", &checks)
             return checks
         }
+        private static func checkHistory(_ model: AppModel, checks: inout [String]) async throws {
+            let page = BrowserController(model: model)
+            defer { page.dispose() }
+            page.setUserPlaybackPaused(true)
+            let root = "http://127.0.0.1:19244"
+            func visit(_ path: String) async throws {
+                _ = try await page.action(["action": "navigate", "url": root + path])
+            }
+            try await visit("/fixture")
+            var unavailable = false
+            do { _ = try await page.action(["action": "back"]) }
+            catch is PageReadUnavailable { unavailable = true }
+            try require(unavailable && page.currentURL?.path == "/fixture",
+                        "Back with no history cannot report the current page as a new result", &checks)
+            try await visit("/data-form")
+            _ = try await page.action(["action":"back"])
+            try require(page.currentURL?.path == "/fixture", "Back reaches the earlier document", &checks)
+            _ = try await page.action(["action":"forward"])
+            try require(page.currentURL?.path == "/data-form", "Forward restores the second document", &checks)
+            _ = try await page.evaluate("window.beforeReload = 1; true")
+            _ = try await page.action(["action":"reload"])
+            let refreshed = try await page.evaluate("window.beforeReload === undefined && !!document.querySelector('form')")
+            try require(refreshed as? Bool == true, "Reload observes the new document at the same address", &checks)
+            try await visit("/data-form#units")
+            try require(page.currentURL?.fragment == "units", "Same-document navigation can update a fragment", &checks)
+            _ = try await page.action(["action":"back"])
+            try require(page.currentURL?.path == "/data-form" && page.currentURL?.fragment == nil,
+                        "Back also supports a history entry inside the same page", &checks)
+            try await visit("/site-memory/reset")
+            try await visit("/site-memory/favorites")
+            try require(page.currentURL?.path == "/site-memory/login", "A redirect can commit a different address", &checks)
+        }
+
         @available(macOS 15.4, *)
         static func extensionChecks() async throws -> [String] {
             var checks: [String] = []

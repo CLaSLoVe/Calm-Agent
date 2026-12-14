@@ -15,11 +15,15 @@ extension TaskSurface {
         return offsets
     }
 
+    var runtimeDefaults: [String:String] {
+        actions.contains { $0.kind == .runtime && $0.operation == "configureClock" } ? clockControlState : [:]
+    }
+
     var clockControlState: [String: String] {
         let clocks = runtime?.sources.filter { $0.kind == .clock && $0.format == .time } ?? []
         var values = Dictionary(
             uniqueKeysWithValues: clocks.enumerated().map {
-                ("clockZone\($0.offset)", $0.element.timeZone ?? TimeZone.current.identifier)
+                ("clockZone\($0.offset)", $0.element.timeZone ?? "Local")
             })
         values["clockHourStyle"] = clocks.first?.hour12 == true ? "12h" : "24h"
         values["clockLocationLabel"] =
@@ -44,29 +48,30 @@ extension TaskSurface {
 }
 
 extension AppModel {
-    func configureClock(_ id: UUID, fields: [String: String]) {
+    @discardableResult
+    func configureClock(_ id: UUID, fields: [String: String]) -> Bool {
         let artifact = work.artifact(id) ?? work.view(id).flatMap { work.artifact($0.selected) }
         let i = sideTasks.firstIndex(where: { $0.id == id })
         guard var surface = artifact.flatMap({ try? workSurface($0) }) ?? i.flatMap({ sideTasks[$0].taskSurface }),
             var runtime = surface.runtime, runtime.refresh == nil,
             runtime.sources.allSatisfy({ $0.kind == .clock && [.time, .date].contains($0.format) })
-        else { return }
+        else { return false }
         let clocks = runtime.sources.filter { $0.kind == .clock && $0.format == .time }
         let original = runtime.sources
         var assignedDates = Set<Int>()
         let style = fields["clockHourStyle"] ?? (clocks.first?.hour12 == true ? "12h" : "24h")
-        guard ["12h", "24h"].contains(style) else { return }
+        guard ["12h", "24h"].contains(style) else { return false }
         for (index, clock) in clocks.enumerated() {
-            let old = clock.timeZone ?? TimeZone.current.identifier
-            let zone = fields["clockZone\(index)"] ?? old
-            guard TimeZone(identifier: zone) != nil,
+            let selection = fields["clockZone\(index)"] ?? clock.timeZone ?? "Local"
+            let zone = selection == "Local" ? nil : selection
+            guard zone == nil || TimeZone(identifier: selection) != nil,
                 let timeIndex = original.firstIndex(where: { $0.key == clock.key })
-            else { return }
+            else { return false }
             runtime.sources[timeIndex].timeZone = zone
             runtime.sources[timeIndex].hour12 = style == "12h"
             if let dateIndex = original.indices.first(where: {
                 !assignedDates.contains($0) && original[$0].format == .date
-                    && (original[$0].timeZone ?? TimeZone.current.identifier) == old
+                    && original[$0].timeZone == clock.timeZone
             }) {
                 runtime.sources[dateIndex].timeZone = zone
                 assignedDates.insert(dateIndex)
@@ -80,27 +85,26 @@ extension AppModel {
             }.filter { seen.insert($0).inserted }.joined(separator: ", ")
         }
         surface.state.merge(surface.clockControlState) { _, fresh in fresh }
-        if surface.preset == "clock" { surface = surface.withClockControls }
         for source in runtime.sources { surface.state[source.key] = source.value(at: Date()) }
-        guard let checked = try? surface.validated() else { return }
+        guard let checked = try? surface.validated() else { return false }
         if let artifact {
-            if work.update(artifact.id, expecting: artifact.revision, {
+            guard work.update(artifact.id, expecting: artifact.revision, {
                 $0.definition = WorkDefinition(surface: checked)
                 $0.values = checked.state; $0.title = checked.title
-            }) {
-                projectWorkResult(artifact.id)
-                taskRuntime.attach(artifact.id)
-            }
-            persistSideTasks()
-            return
+            }) else { return false }
+            projectWorkResult(artifact.id)
+            taskRuntime.attach(artifact.id)
+            commitTaskChanges()
+            return true
         }
-        guard let i else { return }
+        guard let i else { return false }
         taskRuntime.detach(id)
         sideTasks[i].title = checked.title
         sideTasks[i].taskSurface = checked
         sideTasks[i].markup = checked.markup
         sideTasks[i].liveValues = checked.state
         taskRuntime.attach(id)
-        persistSideTasks()
+        commitTaskChanges()
+        return true
     }
 }

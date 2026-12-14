@@ -1,29 +1,79 @@
 import AppKit
 import Foundation
+import CryptoKit
+
+struct FileVersion: Codable, Equatable {
+    let size: Int
+    let digest: Data
+
+    init(_ data: Data) {
+        size = data.count
+        digest = Data(SHA256.hash(data:data))
+    }
+
+    func check(_ url:URL) throws {
+        let handle = try FileHandle(forReadingFrom:url)
+        defer { try? handle.close() }
+        guard try handle.seekToEnd() == UInt64(size) else { throw EffectUnconfirmed() }
+        try handle.seek(toOffset:0)
+        var hash = SHA256()
+        var remaining = size
+        while remaining > 0 {
+            guard let chunk = try handle.read(upToCount:min(remaining,65_536)), !chunk.isEmpty else { throw EffectUnconfirmed() }
+            hash.update(data:chunk)
+            remaining -= chunk.count
+        }
+        guard Data(hash.finalize()) == digest, try handle.seekToEnd() == UInt64(size) else { throw EffectUnconfirmed() }
+    }
+}
 import UniformTypeIdentifiers
 
-/// A host-owned document reference. Scripts return text; they never choose a directory.
 struct WorkFile: Codable {
     let directoryID: UUID
     let name: String
     let preview: String
-    static let formats = ["txt", "md", "csv", "json"]
+    var localOnly: Bool?
+    var version: FileVersion?
 
-    private static func validName(_ name: String) -> Bool {
+    func verifyContents() throws {
+        let url = try existingURL()
+        guard let version else { throw EffectUnconfirmed() }
+        try version.check(url)
+    }
+
+    static func supportsText(_ suffix: String) -> Bool {
+        if ["txt", "md", "csv", "json"].contains(suffix) { return true }
+        guard suffix.range(of: #"^[a-z0-9]+$"#, options:.regularExpression) != nil,
+              let type = UTType(filenameExtension:suffix), type.isDeclared,
+              !type.conforms(to:.executable), !type.conforms(to:.sourceCode),
+              !type.conforms(to:.script), !type.conforms(to:.html), !type.conforms(to:.xml) else { return false }
+        return type.conforms(to:.delimitedText) || type.conforms(to:.plainText)
+    }
+
+    static func validName(_ name: String) -> Bool {
         let ext = (name as NSString).pathExtension.lowercased()
-        return formats.contains(ext) && !name.hasPrefix(".") && !name.contains("/")
+        return supportsText(ext) && !name.hasPrefix(".") && !name.contains("/")
             && !name.contains(":") && !name.contains("\\") && !name.contains(where: { $0.isNewline })
             && name.utf8.count <= 100 && name.rangeOfCharacter(from: .controlCharacters) == nil
     }
 
     private var directory: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        #if DEBUG
+        if let path = ProcessInfo.processInfo.environment["ORVLET_CHECK_STATE"] {
+            return URL(fileURLWithPath:path).appendingPathComponent(directoryID.uuidString,isDirectory:true)
+        }
+        #endif
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Orvlet/Documents", isDirectory: true)
             .appendingPathComponent(directoryID.uuidString, isDirectory: true)
     }
 
     func existingURL() throws -> URL {
         guard Self.validName(name) else { throw AppError.message("Invalid document name.") }
+        let folder = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard folder.isDirectory == true, folder.isSymbolicLink != true else {
+            throw AppError.message("The document folder is no longer available.")
+        }
         let url = directory.appendingPathComponent(name)
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
         guard values.isRegularFile == true, values.isSymbolicLink != true else {
@@ -34,14 +84,15 @@ struct WorkFile: Codable {
 
     func write(_ content: Data) throws {
         guard Self.validName(name) else {
-            throw ToolArgumentError(path: "$.filename", issue: "supply a single .txt, .md, .csv or .json filename")
+            throw ToolArgumentError(path: "$.filename", issue: "supply one safe plain text, delimited text or JSON filename")
         }
         if (name as NSString).pathExtension.lowercased() == "json" {
             guard (try? JSONSerialization.jsonObject(with: content, options: [.fragmentsAllowed])) != nil else {
                 throw ToolArgumentError(path: "$.code", issue: "return a valid JSON document")
             }
         }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: directory.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         do {
             try content.write(to: directory.appendingPathComponent(name), options: .atomic)
             guard try Data(contentsOf: existingURL()) == content else { throw AppError.message("Could not verify the written document.") }
@@ -52,44 +103,18 @@ struct WorkFile: Codable {
 }
 
 extension AppModel {
-    func attachWorkFiles() {
+    func attachWorkFiles(to target: UUID?) {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
-        panel.allowedContentTypes = WorkFile.formats.compactMap { UTType(filenameExtension: $0) }
         guard panel.runModal() == .OK else { return }
-        do { try attachWorkFiles(panel.urls) }
-        catch { lastActionError = error.localizedDescription }
+        do { try importAttachments(panel.urls, to: target) }
+        catch { attachmentIssue = (target, error.localizedDescription) }
     }
 
-    func attachWorkFiles(_ urls: [URL]) throws {
-        var attachments: [(String, String)] = []
-        for url in urls {
-            let granted = url.startAccessingSecurityScopedResource()
-            defer { if granted { url.stopAccessingSecurityScopedResource() } }
-            let stream = try FileHandle(forReadingFrom: url)
-            defer { try? stream.close() }
-            let data = try stream.read(upToCount: 65537) ?? Data()
-            let ext = url.pathExtension.lowercased()
-            guard WorkFile.formats.contains(ext), data.count <= 65536, let content = String(data: data, encoding: .utf8) else {
-                throw AppError.message(userText("请选择不超过 64 KB 的 UTF-8 文本文件。", "Choose a UTF-8 text file of up to 64 KB."))
-            }
-            let handle = "[file-" + UUID().uuidString.prefix(8) + "." + ext + "]"
-            attachments.append((handle, content))
-        }
-        // Submitted commands own their attachment snapshot. Retain only the current draft here.
-        if globalRoutingTask == nil && queuedTaskRequests.isEmpty && pendingRoutingRequests.isEmpty && commandRuns.isEmpty {
-            attachedWorkFiles = attachedWorkFiles.filter { command.contains($0.key) }
-        }
-        for (handle, content) in attachments {
-            attachedWorkFiles[handle] = content
-            command += " " + handle
-        }
-    }
-
-    func publishWorkFile(name: String, content: String, id: UUID, ticket: TaskRevisionLedger.Ticket?) throws -> WorkFile {
+    func publishWorkFile(name: String, content: String, id: UUID, ticket: TaskRevisionLedger.Ticket?, localOnly: Bool = false) throws -> WorkFile {
         let data = Data(content.utf8)
-        let file = WorkFile(directoryID: UUID(), name: name, preview: String(content.prefix(600)))
+        let file = WorkFile(directoryID:UUID(), name:name, preview:localOnly ? "" : String(content.prefix(600)), localOnly:localOnly ? true : nil, version:FileVersion(data))
         let english = settings.preferredInterfaceLanguage.caseInsensitiveCompare("English") == .orderedSame
         let size = ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
         let form = TaskForm(inputs: [], outputs: [.init(key: "preview", label: english ? "Preview" : "预览")],
@@ -101,7 +126,12 @@ extension AppModel {
         if let ticket, !accepts(ticket) { throw CancellationError() }
         try file.write(data)
         do { try commitTaskSurface(surface, id: id, ticket: ticket, workFile: file) }
-        catch { file.discardUnpublished(); throw error }
+        catch {
+            if !work.snapshot.artifacts.values.contains(where: { $0.file?.directoryID == file.directoryID }) {
+                file.discardUnpublished()
+            }
+            throw error
+        }
         return file
     }
 }

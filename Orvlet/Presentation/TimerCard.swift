@@ -1,18 +1,48 @@
+import Combine
 import SwiftUI
 
 struct TimerCard: View {
     @ObservedObject var model: AppModel
+    let windowSize: CGSize?
+    let windowID: UUID?
     @Environment(\.colorScheme) private var scheme
-    @State private var amount = "5"
-    @State private var unit = Unit.minutes
-    @State private var clockTime = Date.now.addingTimeInterval(300)
-    @State private var name = ""
+    @ObservedObject private var draft: Draft
     @State private var startError: String?
 
-    private enum Unit: String, CaseIterable {
+    final class Draft: ObservableObject {
+        @Published var amount = "5"
+        @Published var unit = Unit.minutes
+        @Published var clockTime = Date.now.addingTimeInterval(300)
+        @Published var name = ""
+    }
+
+    init(model: AppModel, windowSize: CGSize? = nil, windowID: UUID? = nil) {
+        self.model = model
+        self.windowSize = windowSize
+        self.windowID = windowID
+        let anchor = windowID ?? model.timerTool?.id
+        if let anchor, let saved = model.timerDrafts[anchor] {
+            draft = saved
+        } else {
+            let initial = Draft()
+            if let anchor { model.timerDrafts[anchor] = initial }
+            draft = initial
+        }
+    }
+
+    enum Unit: String, CaseIterable {
         case seconds, minutes, hours, days
         case clock = "At time"
 
+        var chinese: String {
+            switch self {
+            case .seconds: "秒"
+            case .minutes: "分钟"
+            case .hours: "小时"
+            case .days: "天"
+            case .clock: "指定时间"
+            }
+        }
         var multiplier: Double? {
             switch self {
             case .seconds: 1
@@ -24,13 +54,15 @@ struct TimerCard: View {
         }
     }
 
+    private func label(_ zh: String, _ en: String) -> String { model.settings.commandBarLanguage.text(zh, en) }
+
     private var tint: Color { CalmVisualStyle.tint(model.accent, scheme: scheme) }
     private var seconds: Double? {
-        guard let multiplier = unit.multiplier else {
+        guard let multiplier = draft.unit.multiplier else {
             let now = Date.now
-            return Self.nextClockTime(clockTime, after: now).map { max(1, $0.timeIntervalSince(now)) }
+            return Self.nextClockTime(draft.clockTime, after: now).map { max(1, $0.timeIntervalSince(now)) }
         }
-        let input = amount.trimmingCharacters(in: .whitespacesAndNewlines)
+        let input = draft.amount.trimmingCharacters(in: .whitespacesAndNewlines)
         let decimal = Locale.current.decimalSeparator ?? "."
         guard let value = Double(input.replacingOccurrences(of: decimal, with: ".")) else { return nil }
         let seconds = value * multiplier
@@ -59,7 +91,7 @@ struct TimerCard: View {
     }
 
     var body: some View {
-        let entries = model.timerEntries
+        let entries = model.timerEntries(in: windowID)
         let current = entries.filter { Self.isCurrent($0) }.sorted {
             if ($0.pendingTimerReminderID != nil) != ($1.pendingTimerReminderID != nil) {
                 return $0.pendingTimerReminderID != nil
@@ -70,75 +102,85 @@ struct TimerCard: View {
             ($0.completedAt ?? $0.created) > ($1.completedAt ?? $1.created)
         }
 
-        VStack(alignment: .leading, spacing: 0) {
+        let wide = (windowSize?.width ?? 0) >= 640 && !current.isEmpty
+        let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 28))
+                          : AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+        layout {
             if !current.isEmpty {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(current) { entry in currentRow(entry) }
-                    }
-                }
-                .frame(height: CGFloat(min(current.count, 3)) * 44)
-                .windowDragControl()
-                Divider().frame(height: 13)
+                rows(current, height: 44, content: currentRow)
+                if !wide { Divider().frame(height: 13) }
             }
-            editor
-            if !past.isEmpty {
-                Button {
-                    model.timerHistoryExpanded.toggle()
-                    model.onResize?(model.windowSize)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "clock.arrow.circlepath")
-                        Text("History")
-                        Text(past.count, format: .number).foregroundStyle(.tertiary)
-                        Spacer()
-                        Image(systemName: model.timerHistoryExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 9))
-                    }
-                    .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                    .frame(height: 25).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).padding(.top, 8).windowDragControl()
-                .accessibilityIdentifier("timer-history")
-                .accessibilityValue(model.timerHistoryExpanded ? "Expanded" : "Collapsed")
-                if model.timerHistoryExpanded {
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(past) { entry in historyRow(entry) }
-                        }
-                    }
-                    .frame(height: CGFloat(min(past.count, 3)) * 34)
-                    .windowDragControl()
-                }
+            VStack(alignment: .leading, spacing: 0) {
+                editor
+                history(past)
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, 14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.horizontal, wide ? 24 : 16).padding(.vertical, 14)
+        .frame(maxWidth: windowSize == nil ? .infinity : wide ? 960 : 480)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: windowSize == nil ? .topLeading : .center)
         .windowDraggableSurface()
-        .accessibilityIdentifier("timer-card")
+    }
+
+    @ViewBuilder private func rows<Row: View>(_ entries: [SideTask], height: CGFloat,
+                                              @ViewBuilder content: @escaping (SideTask) -> Row) -> some View {
+        let list = LazyVStack(spacing: 0) { ForEach(entries, content: content) }
+        if windowSize != nil { list.windowDragControl() }
+        else {
+            ScrollView { list }
+                .frame(height: CGFloat(min(entries.count, 3)) * height)
+                .windowDragControl()
+        }
+    }
+
+    @ViewBuilder private func history(_ past: [SideTask]) -> some View {
+        if !past.isEmpty {
+            Button {
+                model.timerHistoryExpanded.toggle()
+                model.onResize?(model.windowSize)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "clock.arrow.circlepath")
+                    Text(label("历史记录", "History"))
+                    Text(past.count, format: .number).foregroundStyle(.tertiary)
+                    Spacer()
+                    Image(systemName: model.timerHistoryExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9))
+                }
+                .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                .frame(height: 25).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).padding(.top, 8).windowDragControl()
+            .accessibilityIdentifier("timer-history")
+            .accessibilityValue(model.timerHistoryExpanded ? "Expanded" : "Collapsed")
+            if model.timerHistoryExpanded {
+                rows(past, height: 34, content: historyRow)
+            }
+        }
     }
 
     private var editor: some View {
         VStack(alignment: .leading, spacing: 4) {
-            TextField("Name (optional)", text: $name)
+            TextField(label("计时名称（可选）", "Name (optional)"), text: $draft.name)
                 .textFieldStyle(.plain).font(.system(size: 12)).frame(height: 22)
                 .onSubmit(start).windowDragControl()
                 .accessibilityLabel("Timer name").accessibilityIdentifier("timer-name")
             HStack(spacing: 8) {
                 HStack(spacing: 3) {
-                    if unit == .clock {
-                        DatePicker("End time", selection: $clockTime, displayedComponents: .hourAndMinute)
+                    if draft.unit == .clock {
+                        DatePicker("End time", selection: $draft.clockTime, displayedComponents: .hourAndMinute)
                             .labelsHidden().datePickerStyle(.field).controlSize(.small)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .accessibilityLabel("End time").accessibilityIdentifier("timer-clock-time")
                     } else {
-                        TextField("0", text: $amount)
+                        TextField("0", text: $draft.amount)
                             .textFieldStyle(.plain).font(.system(size: 23, weight: .medium, design: .rounded))
                             .monospacedDigit().onSubmit(start)
                             .accessibilityLabel("Duration").accessibilityIdentifier("timer-duration")
                     }
-                    Picker("Unit", selection: $unit) {
-                        ForEach(Unit.allCases, id: \.self) { option in Text(option.rawValue).tag(option) }
+                    Picker("Unit", selection: $draft.unit) {
+                        ForEach(Unit.allCases, id: \.self) { option in
+                            Text(label(option.chinese, option.rawValue)).tag(option)
+                        }
                     }
                     .pickerStyle(.menu).labelsHidden().fixedSize().controlSize(.small)
                     .accessibilityLabel("Duration unit or clock time").accessibilityIdentifier("timer-unit")
@@ -147,7 +189,7 @@ struct TimerCard: View {
                 .background(model.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                 .windowDragControl()
                 Button(action: start) {
-                    Label("Start", systemImage: "play.fill")
+                    Label(label("开始", "Start"), systemImage: "play.fill")
                         .font(.system(size: 12, weight: .semibold)).foregroundStyle(tint)
                         .padding(.horizontal, 13).frame(height: 39)
                         .background(model.accent.opacity(0.19), in: RoundedRectangle(cornerRadius: 10))
@@ -155,11 +197,11 @@ struct TimerCard: View {
                 .buttonStyle(.plain).disabled(seconds == nil).windowDragControl()
                 .accessibilityLabel("Start timer").accessibilityIdentifier("timer-start")
             }
-            if let issue = startError ?? (unit != .clock && seconds == nil && !amount.isEmpty ? "Choose 1 second to 7 days." : nil) {
+            if let issue = startError ?? (draft.unit != .clock && seconds == nil && !draft.amount.isEmpty ? "Choose 1 second to 7 days." : nil) {
                 Text(issue).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1).frame(height: 25)
-            } else if unit == .clock {
+            } else if draft.unit == .clock {
                 TimelineView(.everyMinute) { context in
-                    if let target = Self.nextClockTime(clockTime, after: context.date) {
+                    if let target = Self.nextClockTime(draft.clockTime, after: context.date) {
                         let day = Calendar.autoupdatingCurrent.isDate(context.date, inSameDayAs: target) ? "Today" : "Tomorrow"
                         Text(day + ", " + target.formatted(date: .abbreviated, time: .shortened))
                             .font(.system(size: 10)).foregroundStyle(.secondary).frame(height: 25)
@@ -168,12 +210,12 @@ struct TimerCard: View {
                 }
             } else {
                 HStack(spacing: 5) {
-                    ForEach([5, 15, 25, 60], id: \.self) { minutes in
+                    ForEach([5, 10, 15, 25, 60], id: \.self) { minutes in
                         Button {
-                            amount = minutes == 60 ? "1" : String(minutes)
-                            unit = minutes == 60 ? .hours : .minutes
+                            draft.amount = minutes == 60 ? "1" : String(minutes)
+                            draft.unit = minutes == 60 ? .hours : .minutes
                         } label: {
-                            Text(minutes == 60 ? "1 hr" : "\(minutes) min")
+                            Text(minutes == 60 ? label("1 小时", "1 hr") : label("\(minutes) 分", "\(minutes) min"))
                                 .font(.system(size: 10, weight: .medium)).monospacedDigit()
                                 .foregroundStyle(seconds == Double(minutes * 60) ? tint : Color.secondary)
                                 .padding(.horizontal, 7).frame(height: 23)
@@ -188,8 +230,8 @@ struct TimerCard: View {
                 }.frame(height: 25)
             }
         }
-        .onChange(of: amount) { _, _ in startError = nil }
-        .onChange(of: unit) { _, _ in startError = nil }
+        .onChange(of: draft.amount) { _, _ in startError = nil }
+        .onChange(of: draft.unit) { _, _ in startError = nil }
     }
 
     private func currentRow(_ entry: SideTask) -> some View {
@@ -199,9 +241,9 @@ struct TimerCard: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(entry.timerSubject).font(.system(size: 12, weight: .semibold)).lineLimit(1)
                 Group {
-                    if ringing { Text("Time is up") }
+                    if ringing { Text(label("时间到", "Time is up")) }
                     else if let end = entry.deadline { Text("Ends \(end, style: .time)") }
-                    else { Text("Paused") }
+                    else { Text(label("已暂停", "Paused")) }
                 }
                 .font(.system(size: 10)).foregroundStyle(ringing ? tint : .secondary)
             }
@@ -218,9 +260,19 @@ struct TimerCard: View {
                 .buttonStyle(.plain).accessibilityLabel("Acknowledge " + entry.timerSubject)
                 .accessibilityIdentifier("timer-acknowledge-" + entry.id.uuidString)
             } else {
+                if let total = entry.duration, total > 0 {
+                    Circle().stroke(model.accent.opacity(0.15), lineWidth: 2.5)
+                        .overlay {
+                            Circle().trim(from: 0, to: min(1, entry.remaining / total))
+                                .stroke(tint.opacity(paused ? 0.6 : 1), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                        }
+                        .frame(width: 14, height: 14).accessibilityHidden(true)
+                }
                 Text(Self.clock(entry.remaining))
                     .font(.system(size: 18, weight: .medium, design: .rounded)).monospacedDigit()
                     .foregroundStyle(paused ? .secondary : .primary)
+                    .accessibilityIdentifier("timer-remaining-" + entry.id.uuidString)
                 rowAction(paused ? "Resume" : "Pause", symbol: paused ? "play.fill" : "pause.fill", entry: entry) {
                     model.timerAction(entry.id, action: "toggle")
                 }
@@ -265,13 +317,13 @@ struct TimerCard: View {
 
     private func start() {
         guard let seconds else { return }
-        var title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if title.isEmpty, unit == .clock {
+        var title = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if title.isEmpty, draft.unit == .clock {
             title = "Timer at " + Date.now.addingTimeInterval(seconds).formatted(date: .omitted, time: .shortened)
         }
         do {
-            try model.startTimerFromTool(seconds: seconds, title: title)
-            name = ""
+            try model.startTimerFromTool(seconds: seconds, title: title, windowID: windowID)
+            draft.name = ""
             startError = nil
         } catch {
             startError = error.localizedDescription

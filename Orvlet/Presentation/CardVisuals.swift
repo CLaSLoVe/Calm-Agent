@@ -1,6 +1,5 @@
 import Foundation
 
-/// Host-rendered graphics. Generated markup supplies labels and state keys.
 enum CardVisuals {
     static let script = #"""
         const figures = [...document.querySelectorAll('figure[data-series]')];
@@ -130,10 +129,9 @@ enum CardVisuals {
         """#
 }
 
-/// Declarative blocks for local forms and remote readings. The host owns their DOM and styles.
-struct CardVisual: Codable {
+struct CardVisual: Codable, Equatable {
     enum Kind: String, Codable { case table, line }
-    struct Column: Codable {
+    struct Column: Codable, Equatable {
         var key: String
         var label: String
     }
@@ -143,7 +141,7 @@ struct CardVisual: Codable {
     var xFormat: String? = nil
 
     static let schema: [String: Any] = [
-        "type": "array", "maxItems": 3,
+        "type": "array", "maxItems": TaskValues.keyLimit,
         "description": "Optional host components. Choose a table for comparing values or a line for an observed trend. Use exact keys of declared aligned array fields or array outputs. Omit visuals for scalar-only readings. For a line supply x then y, and include units in the label.",
         "items": ["type": "object", "properties": [
             "kind": ["type": "string", "enum": ["table", "line"]], "label": ["type": "string"],
@@ -201,7 +199,7 @@ struct CardVisual: Codable {
     }
 
     static func markup(_ blocks: [CardVisual], path: String = "$.form.visuals") throws -> String {
-        guard blocks.count <= 3 else { throw ToolArgumentError(path: path, issue: "keep at most three visual blocks") }
+        guard blocks.count <= TaskValues.keyLimit else { throw ToolArgumentError(path: path, issue: "Too many visual bindings for one document.") }
         return try blocks.enumerated().map { index, block in
             let base = path + "[\(index)]"
             guard !block.label.isEmpty, block.label.count <= 80 else {

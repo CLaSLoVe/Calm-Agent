@@ -2,6 +2,7 @@
     import AppKit
     import SwiftUI
     import Carbon
+    import EventKit
 
     @MainActor
     enum SetupCheck {
@@ -26,9 +27,22 @@
                 model.onSetup = { openedSettings = true }
                 model.checkStartupReadiness()
                 await model.readinessTask?.value
-                try StateMachineCheck.require(!openedSettings && prompts == [false] && model.calendarReadiness == .blocked,
-                    reviewed ? "Restart records revoked access without opening Settings"
-                             : "First launch checks unreviewed access without opening Settings", &checks)
+                try StateMachineCheck.require(!openedSettings && prompts.isEmpty && model.calendarReadiness == .unchecked,
+                    "Launch leaves Calendar untouched, including after an upgrade", &checks)
+                let denied = await model.requestCalendarAccess()
+                try StateMachineCheck.require(!denied && prompts == [false] && model.calendarReadiness == .blocked,
+                    "Daily Calendar usage checks silently and a denial stops the write", &checks)
+                defaults.set(false, forKey: "setup.calendar.enabled")
+                let disabled = await model.requestCalendarAccess()
+                try StateMachineCheck.require(!disabled && prompts == [false] && model.calendarReadiness == .off,
+                    "A saved Calendar opt-out survives an upgrade", &checks)
+                model.enableCalendarOnNextUse()
+                model.calendarService.dataAuthorizationOverride = { _ in .fullAccess }
+                model.calendarService.permissionOverride = { _ in noErr }
+                model.calendarService.runnerOverride = { _ in #"[{"writable":true}]"# }
+                let granted = await model.requestCalendarAccess()
+                try StateMachineCheck.require(granted && model.calendarReadiness == .ready,
+                    "Calendar can resume on demand after a grant", &checks)
             }
             return checks
         }
@@ -102,6 +116,7 @@
                 let denied = await calendar.checkAccess(requestPermission: true)
                 try check(
                     denied == .blocked && scripts.isEmpty, "Denied permission remains blocked, never marked ready")
+                calendar.dataAuthorizationOverride = { _ in .fullAccess }
                 calendar.permissionOverride = { _ in noErr }
                 let allowed = await calendar.checkAccess(requestPermission: true)
                 try check(
@@ -113,9 +128,9 @@
                 calendar.runnerOverride = { _ in "not JSON" }
                 let malformed = await calendar.checkAccess(requestPermission: false)
                 try check(!malformed.ready, "Invalid calendar evidence cannot mark permission setup ready")
-                calendar.runnerOverride = { _ in throw AppError.message("Allow access in Automation") }
+                calendar.runnerOverride = { _ in throw NSError(domain: NSOSStatusErrorDomain, code: Int(errAEEventNotPermitted)) }
                 let revoked = await calendar.checkAccess(requestPermission: false)
-                try check(revoked == .blocked, "Denied access on the actual script path overrides an allowed preflight")
+                try check(revoked == .unavailable("Calendar refused the read (-1743)"), "A refused read does not misreport granted Automation")
                 let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
                     "orvlet-setup-" + UUID().uuidString)
                 defer { try? FileManager.default.removeItem(at: directory) }
@@ -145,6 +160,7 @@
                 var shown = 0
                 var permissionCalls: [Bool] = []
                 isolated.onSetup = { shown += 1 }
+                isolated.calendarService.dataAuthorizationOverride = { _ in .fullAccess }
                 isolated.calendarService.permissionOverride = { prompt in
                     permissionCalls.append(prompt)
                     return noErr
@@ -156,41 +172,17 @@
                 isolated.checkStartupReadiness()
                 await isolated.readinessTask?.value
                 try check(
-                    shown == 0 && permissionCalls == [false] && !isolated.setupReady && !isolated.setupReviewed,
-                    "First launch checks existing access without consent prompts and still waits for the user's selection"
-                )
-                permissionCalls = []
-                isolated.configureAccess(calendar: true, connections: false)
-                await isolated.readinessTask?.value
-                try check(
-                    permissionCalls == [true] && isolated.setupReady && store.bool(forKey: "setup.verified.v1"),
-                    "User selection requests access and marks completion only after all selected checks pass")
-                try check(
-                    isolated.setupReady && isolated.fastServiceState == "ready",
-                    "Both configured models are required for setup completion")
-                shown = 0
+                    shown == 0 && permissionCalls.isEmpty && isolated.setupReady,
+                    "Startup verifies model and storage without opening Calendar")
+                let granted = await isolated.requestCalendarAccess()
+                try check(granted && permissionCalls == [false], "Calendar use silently verifies access and a writable calendar")
                 permissionCalls = []
                 isolated.checkStartupReadiness()
                 await isolated.readinessTask?.value
-                try check(
-                    permissionCalls == [false] && shown == 0 && isolated.setupReady,
-                    "Subsequent healthy launches verify access silently without prompting again")
+                try check(permissionCalls.isEmpty && isolated.setupReady, "Model checks leave Calendar alone")
                 isolated.calendarService.permissionOverride = { _ in OSStatus(errAEEventNotPermitted) }
-                isolated.checkStartupReadiness()
-                await isolated.readinessTask?.value
-                try check(
-                    !isolated.setupReady && !store.bool(forKey: "setup.verified.v1") && shown == 0,
-                    "Revoked access invalidates completion silently")
-                permissionCalls = []
-                isolated.calendarService.permissionOverride = { prompt in
-                    permissionCalls.append(prompt)
-                    return noErr
-                }
-                isolated.configureAccess(calendar: false, connections: false)
-                await isolated.readinessTask?.value
-                try check(
-                    permissionCalls.isEmpty && isolated.calendarReadiness == .off && isolated.setupReady,
-                    "An opted-out capability neither requests permission nor blocks unrelated features")
+                let stillAllowed = await isolated.requestCalendarAccess()
+                try check(!stillAllowed && isolated.setupReady && shown == 0, "Revoked access does not block unrelated features")
                 isolated.readinessStorageOverride = { throw AppError.message("Full disk") }
                 isolated.checkStartupReadiness()
                 await isolated.readinessTask?.value
@@ -215,7 +207,7 @@
                 try check(!isolated.setupReady, "A shortcut conflict is caught during setup")
                 isolated.shortcutStatus = "Ready"
                 isolated.bridgeStatus = "127.0.0.1:19243"
-                isolated.configureAccess(calendar: false, connections: true)
+                isolated.setAgentConnections(true)
                 await isolated.readinessTask?.value
                 try check(
                     isolated.setupReady && isolated.settings.allowAgents && isolated.connectionReadiness == .ready,
@@ -274,7 +266,7 @@
                 isolated.calendarReadiness = .ready
                 try await Task.sleep(for: .milliseconds(300))
                 try await SideScreenCheck.snapshot(window, path: "/tmp/orvlet-setup-ready.png")
-                try check(isolated.setupReady, "The ready layout is shown only with verified selected access")
+                try check(isolated.setupReady, "Core setup remains ready after granting Calendar access")
                 let originalWindow = window
                 delegate.openSettings(tab: 0, for: isolated)
                 try await Task.sleep(for: .milliseconds(250))
@@ -284,7 +276,7 @@
                 try check(
                     delegate.settingsWindow === originalWindow && window.isVisible && window.canBecomeKey,
                     "Reopening access reuses the visible keyboard-capable Settings window")
-                for (tab, name) in [(1, "appearance"), (2, "models"), (3, "access"), (4, "data")] {
+                for (tab, name) in [(1, "models"), (2, "data")] {
                     delegate.openSettings(tab: tab, for: isolated)
                     try await Task.sleep(for: .milliseconds(300))
                     try await SideScreenCheck.snapshot(window, path: "/tmp/orvlet-settings-" + name + ".png")

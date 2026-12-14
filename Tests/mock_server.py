@@ -64,6 +64,29 @@ class Handler(BaseHTTPRequestHandler):
   self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
  def do_POST(self):
   request=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+  if self.path == '/local-tools':
+   method=request['method']
+   if method!='initialize' and (self.headers.get('Mcp-Session-Id')!='fixture' or self.headers.get('MCP-Protocol-Version')!='2025-06-18'):
+    self.send_error(400);return
+   if method=='notifications/initialized':
+    self.send_response(202);self.end_headers();return
+   if method=='initialize':
+    result={'protocolVersion':'2025-06-18','capabilities':{'tools':{}},'serverInfo':{'name':'Fixture','version':'1'}}
+   elif method=='tools/list':
+    result={'tools':[{'name':'fixture_scale','inputSchema':{'type':'object','properties':{'n':{'type':'integer'}},'required':['n']}}]}
+   elif method=='tools/call' and request['params']['name']=='fixture_scale':
+    result={'structuredContent':{'output':request['params']['arguments']['n']*7},'content':[]}
+   else:self.send_error(400);return
+   data=json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result}).encode()
+   event=method=='tools/call'
+   if event:data=b'data: '+data+b'\n\n'
+   self.send_response(200);self.send_header('Mcp-Session-Id','fixture')
+   self.send_header('Content-Type','text/event-stream' if event else 'application/json')
+   self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
+  if self.path.startswith('/spend-fallback/') and request.get('stream'):
+   data=json.dumps({'error':{'message':'Streaming unsupported'}}).encode()
+   self.send_response(400);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
+   return
   if self.path.startswith('/stream-finished/'):
    assert request.get('stream'), 'Expected streaming request'
    self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
@@ -111,7 +134,7 @@ class Handler(BaseHTTPRequestHandler):
    assert context['routeResolved'] is False and context['tasks'], 'Advisory ownership needs a purpose check'
    assert len(json.dumps(request).encode()) < 20000, 'Initial request exceeded the fixture budget'
    state={'amount':'100','fromCurrency':'USD','toCurrency':'CNY'}
-   intent={'goals':['Convert the requested amount using current reference rates'],'kind':'general','route':'api','requiresFreshData':True,'targetTaskID':context['tasks'][0]['id'], 'behavior':'snapshot','taskAction':'perform','summary':'Converting amount','playbackIntent':'none','needsBrowserContext':False,'contextDetail':'state','timerSeconds':None,'timerEvidence':None,'reuse':{'id':method['id'],'state':state},
+   intent={'goals':['Convert the requested amount using current reference rates'],'kind':'general','route':'api','requiresFreshData':True,'targetTaskID':context['tasks'][0]['id'], 'behavior':'snapshot','taskAction':'perform','summary':'Converting amount','playbackIntent':'none','needsBrowserContext':False,'contextDetail':'state','timerSeconds':None,'reuse':{'id':method['id'],'state':state},
     'requirements':[{'label':'base','anyOf':['USD']},{'label':'quote','anyOf':['CNY']}],
     'steps':[], 'stepsComplete':True}
    allowed=request['tools'][0]['function']['parameters']['properties']
@@ -125,7 +148,8 @@ class Handler(BaseHTTPRequestHandler):
   elif self.path.endswith('/systemone') and 'route' in request['questions']:
    answers={}
    for name,q in request['questions'].items():
-    selected={'route':'task_0','budget':'low','control':'pause','capability':'control','instance':'automatic'}[name]
+    selected={'route':'task_0' if 'task_0' in q['criteria'] else 'new','budget':'low','control':'pause','capability':'control',
+              'instance':'automatic','family':'control','group':'single','delivery':'unspecified','cardScope':'ordinary'}[name]
     answers[name]={'type':'choice','choice':selected,'confidence':1,'probabilities':{k:1 if k==selected else 0 for k in q['criteria']}}
    result={'answers':answers}
   elif self.path.endswith('/systemone'):

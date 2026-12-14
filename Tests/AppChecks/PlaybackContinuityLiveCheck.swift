@@ -52,7 +52,7 @@
                     try await Task.sleep(for: .milliseconds(100))
                 }
                 guard !waiting(), !model.taskFailed, let owner = model.sideTasks.first(where: \.isMediaTask)?.id,
-                    let player = model.musicBrowser(owner)
+                    let player = model.browserSessions.page(owner)
                 else { throw AppError.message("Initial lofi request did not complete") }
                 let before = try await player.observe()
                 guard before["audible"] as? Bool == true, before["playing"] as? Bool == true,

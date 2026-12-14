@@ -1,6 +1,5 @@
 import Foundation
 
-/// Request ownership is independent of the window the human is looking at.
 struct TaskRequestContext {
     enum Stage: String { case understanding, executing, presenting, verifying }
     struct Owner: Equatable {
@@ -13,7 +12,9 @@ struct TaskRequestContext {
     var input: String
     let receivedAt: Date
     let startPolicy: TaskStartPolicy
+    var previousTasks: Set<UUID> = []
     var submittedTaskID: UUID?
+    var replyTaskID: UUID?
     var sourceCandidateID: UUID?
     var messageID: UUID?
     var stage: Stage = .understanding
@@ -27,18 +28,20 @@ struct TaskRequestContext {
     var presentationFailure: String?
 }
 
-/// Execution and presentation advance independently. A result can only commit
-/// to the task and lane that issued it, and never after a newer operation.
 struct TaskRevisionLedger {
     enum Lane: Hashable { case execution, interface }
     struct Ticket: Equatable {
         let taskID: UUID
         let lane: Lane
+        let userTitle: String?
         let revision = UUID()
     }
     private var current: [UUID: [Lane: Ticket]] = [:]
-    mutating func begin(_ id: UUID, _ lane: Lane) -> Ticket {
-        let ticket = Ticket(taskID: id, lane: lane)
+    var userTickets: [Ticket] {
+        current.values.flatMap { $0.values.filter { $0.userTitle != nil } }
+    }
+    mutating func begin(_ id: UUID, _ lane: Lane, userTitle: String? = nil) -> Ticket {
+        let ticket = Ticket(taskID: id, lane: lane, userTitle: userTitle)
         current[id, default: [:]][lane] = ticket
         return ticket
     }
@@ -70,38 +73,65 @@ extension AppModel {
         request.stageStartedAt = Date()
         activeRequest = request
     }
-    // Read-only projections keep rendering code simple; mutations belong here.
     var requestCardID: UUID? { activeRequest?.placeholderID }
     var requestPageID: UUID? { activeRequest?.pageID }
     var requestTaskID: UUID? {
         activeRequest?.owner?.kind != .web ? activeRequest?.owner?.id : nil
     }
-    func adoptRequestTask(_ owner: TaskRequestContext.Owner) {
+    func moveConversation(from prior: UUID, to destination: UUID) {
+        guard prior != destination else { return }
+        adoptTaskMemory(prior, as:destination)
+        if messages.contains(where: { $0.taskID == prior }) {
+            var moved = messages
+            for index in moved.indices where moved[index].taskID == prior { moved[index].taskID = destination }
+            messages = moved
+        }
+        if case .conversation(prior, let message) = pendingNavigation {
+            pendingNavigation = .conversation(destination, showing: message)
+        }
+        if let saved = alternateDrafts.removeValue(forKey: prior) {
+            alternateDrafts[destination, default: []].append(contentsOf: saved)
+        }
+        if conversationTaskID == prior { conversationTaskID = destination }
+        // The editor already owns this slot, even while showing an in-flight submission.
+        let editing = conversationTaskID == destination
+        if editing, let saved = conversationDrafts.removeValue(forKey: destination) {
+            keepDraft(saved, from: destination, for: destination)
+        }
+        if let draft = conversationDrafts.removeValue(forKey: prior) {
+            if editing || conversationDrafts[destination] != nil ||
+                !attachments(for: prior).isEmpty || !attachments(for: destination).isEmpty {
+                keepDraft(draft, from: prior, for: destination)
+            } else { conversationDrafts[destination] = draft }
+        }
+        if let hint = retryHints.removeValue(forKey: prior) {
+            let source = retrySources.removeValue(forKey: prior)
+            if retryHints[destination] == nil {
+                retryHints[destination] = hint
+                retrySources[destination] = source
+            } else { keepDraft(hint, from: prior, for: destination) }
+        }
+    }
+
+    func adoptRequestTask(_ owner: TaskRequestContext.Owner, keepingPreviousResult: Bool = false) {
         guard var request = activeRequest else { return }
-        let prior = request.placeholderID ?? (request.owner?.kind == .result ? request.owner?.id : nil)
+        let prior = request.placeholderID ?? (!keepingPreviousResult && request.owner?.kind == .result ? request.owner?.id : nil)
         if let prior, prior != owner.id {
             taskAliases[prior] = owner.id
             siteMemory.adopt(prior, as: owner.id)
-            adoptTaskMemory(prior, as: owner.id)
             for index in queuedTaskRequests.indices where queuedTaskRequests[index].taskID == prior {
                 queuedTaskRequests[index].taskID = owner.id
                 queuedTaskRequests[index].isNewTask = false
                 queuedTaskRequests[index].prepared = nil
             }
-            if messages.contains(where: { $0.taskID == prior }) {
-                var moved = messages
-                for index in moved.indices where moved[index].taskID == prior { moved[index].taskID = owner.id }
-                messages = moved
-            }
-            if conversationTaskID == prior { conversationTaskID = owner.id }
-            if let draft = conversationDrafts.removeValue(forKey: prior) { conversationDrafts[owner.id] = draft }
+            moveConversation(from:prior, to:owner.id)
             archivedTaskHistory.removeAll { $0.id == prior }
             persistTaskHistory()
             if request.submittedTaskID == prior { request.submittedTaskID = owner.id }
             request.placeholderID = prior
         }
         request.owner = owner
-        associateMessages(requestID: request.id, messageID: request.messageID, taskID: owner.id)
+        associateMessages(requestID: request.id, messageID: request.messageID, taskID: request.replyTaskID ?? owner.id)
         if let placeholder = request.placeholderID {
             if conversationTaskID == placeholder { conversationTaskID = owner.id }
             archivedTaskHistory.removeAll { $0.id == placeholder }
@@ -109,22 +139,24 @@ extension AppModel {
                 if sideTasks.contains(where: { $0.id == owner.id }) {
                     sideTasks.remove(at: index)
                 } else {
-                    // Move the preparation card into the resolved task in place.
                     sideTasks[index].id = owner.id
                     sideTasks[index].kind = owner.kind
                 }
             }
             request.placeholderID = nil
         }
+        if let index = sideTasks.firstIndex(where: { $0.id == owner.id && $0.conversationOnly == true }) {
+            sideTasks[index].conversationOnly = nil
+        }
         activeRequest = request
         ambientRequestID = owner.id
     }
-    func beginTaskRevision(_ id: UUID, _ lane: TaskRevisionLedger.Lane) -> TaskRevisionLedger.Ticket {
+    func beginTaskRevision(_ id: UUID, _ lane: TaskRevisionLedger.Lane, userTitle: String? = nil) -> TaskRevisionLedger.Ticket {
         switch lane {
         case .interface: interfaceJobs.removeValue(forKey: id)?.cancel()
         case .execution: taskActionJobs.removeValue(forKey: id)?.cancel()
         }
-        return taskRevisions.begin(id, lane)
+        return taskRevisions.begin(id, lane, userTitle: userTitle)
     }
     func accepts(_ ticket: TaskRevisionLedger.Ticket) -> Bool {
         taskRevisions.accepts(ticket) && sideTasks.contains { $0.id == ticket.taskID }

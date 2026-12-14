@@ -3,17 +3,27 @@ import SwiftUI
 import WebKit
 
 extension AppModel {
+    // A transcript is not an edit capability. Only an idle, unmaterialized
+    // conversation can be replaced by the first result it produces.
+    func canMaterializeConversation(_ id: UUID) -> Bool {
+        if let row = sideTasks.first(where: { $0.id == id }),
+           row.conversationOnly != true || row.codexWorkspaceID != nil { return false }
+        return work.view(id) == nil && !archivedTaskHistory.contains { $0.id == id } &&
+            attachments(for:id).isEmpty && runOwning(id) == nil
+    }
+
     func beginAmbientRequest(_ text: String, taskID: UUID? = nil, messageID: UUID? = nil) {
         adaptive.blockedSources.remove(taskID ?? browser.id)
         var request = TaskRequestContext(
             input: text, receivedAt: requestReceivedAt, startPolicy: settings.taskStartPolicy)
+        request.previousTasks = Set(sideTasks.map(\.id))
         request.submittedTaskID = taskID
         request.sourceCandidateID = taskID ?? (messageID == nil && RequestRun.current?.forceNewTask != true ? selectedSideTask?.id : nil)
         request.messageID = messageID
-        if let messageID, let index = messages.firstIndex(where: { $0.id == messageID }) {
-            messages[index].requestID = request.id
-        }
         if let taskID, let i = sideTasks.firstIndex(where: { $0.id == taskID }) {
+            let thread = RequestRun.current?.submission?.conversationDestination?.task ?? taskID
+            if thread != taskID { request.replyTaskID = thread }
+            associateMessages(requestID:request.id, messageID:messageID, taskID:thread)
             sideTasks[i].terminalLabel = nil
             sideTasks[i].expires = nil
             taskActivityReceipts[taskID] = nil
@@ -25,17 +35,27 @@ extension AppModel {
             onShow?()
             return
         }
-        var task = SideTask(
-            id: messageID.flatMap { mid in messages.first(where: { $0.id == mid })?.taskID } ?? UUID(), kind: .result,
-            title: String(text.prefix(80)))
+        let thread = messageID.flatMap { mid in messages.first(where: { $0.id == mid })?.taskID }
+        let existing = sideTasks.first { $0.id == thread }
+        let separate = thread.map { !canMaterializeConversation($0) } ?? false
+        if separate { request.replyTaskID = thread }
+        var task = SideTask(id: separate ? UUID() : thread ?? UUID(), kind: .result,
+                            title: String(text.prefix(80)))
+        if !separate, let existing {
+            task.title = existing.title
+            task.created = existing.created
+            request.previousTasks.remove(existing.id)
+        }
+        task.conversationOnly = true
+        taskActivityReceipts[task.id] = nil
         task.status = "Preparing…"
         task.intent = text
         request.placeholderID = task.id
         activeRequest = request
         ambientRequestID = task.id
-        sideTasks.removeAll { $0.id == task.id }
-        sideTasks.append(task)
-        associateMessages(requestID: request.id, messageID: messageID, taskID: task.id)
+        if let index = sideTasks.firstIndex(where: { $0.id == task.id }) { sideTasks[index] = task }
+        else { sideTasks.append(task) }
+        associateMessages(requestID: request.id, messageID: messageID, taskID: thread ?? task.id)
         onResize?(windowSize)
         onShow?()
     }
@@ -47,13 +67,15 @@ extension AppModel {
                 "request_finished",
                 [
                     "requestID": request.id.uuidString, "stage": request.stage.rawValue,
-                    "seconds": Date().timeIntervalSince(request.receivedAt), "failed": taskFailed,
+                    "seconds": Date().timeIntervalSince(request.receivedAt), "failed": taskFailed, "status": completion.goal.rawValue,
                     "cancelled": Task.isCancelled,
                 ])
         }
         if let owner = activeRequest?.owner, taskActionJobs[owner.id] == nil {
             if let activity = completion.activity, activeRequest?.presentationFailure == nil {
-                recordTaskOutcome(owner.id, activity)
+                let edited = activity == .succeeded ? currentRun.verifiedCardEdits.contains(owner.id)
+                    : currentRun.isEditingCard(owner.id)
+                recordTaskOutcome(owner.id, activity, edit: edited)
             }
             if let i = sideTasks.firstIndex(where: { $0.id == owner.id }) {
                 if owner.kind == .workspace && sideTasks[i].status == "Working…" {
@@ -64,9 +86,17 @@ extension AppModel {
                 }
             }
         }
-        if completion.goal == .completed, agent.replyKind == .information, let id = activeRequest?.owner?.id ?? requestCardID {
-            // The conversation and its receipt already carry this answer.
-            sideTasks.removeAll { $0.id == id && $0.kind == .result }
+        if completion.goal == .completed {
+            for id in currentRun.verifiedCardEdits where id != activeRequest?.owner?.id && runOwning(id) == nil {
+                recordTaskOutcome(id, .succeeded, edit: true)
+            }
+        }
+        if (completion.goal == .completed || completion.goal == .delegated || currentRun.strategyPause), (agent.replyKind == .information || currentRun.strategyPause), let id = activeRequest?.owner?.id ?? requestCardID {
+            sideTasks.removeAll { $0.id == id && !$0.isRetainedCard }
+            if ambientRequestID == id { ambientRequestID = nil }
+        }
+        if let id = requestCardID, activeRequest?.replyTaskID != nil {
+            sideTasks.removeAll { $0.id == id && $0.conversationOnly == true }
             if ambientRequestID == id { ambientRequestID = nil }
         }
         if let id = requestCardID, let i = sideTasks.firstIndex(where: { $0.id == id }) {
@@ -81,13 +111,17 @@ extension AppModel {
             let task = sideTasks.first(where: { $0.id == id }), task.terminalLabel == nil,
             task.kind == .web || task.kind == .workspace
         {
-            if task.workFile == nil && task.taskSurface?.actions.contains(where: { $0.kind == .openRecord }) != true {
-                interfaceMemory.remember(task, purpose: task.intent ?? activeRequest?.input ?? task.title)
-            }
+            interfaceMemory.remember(task, purpose: task.intent ?? activeRequest?.input ?? task.title)
         }
+        let finished = activeRequest
         refreshTaskClock()
+        if completion.goal == .completed, let request = finished, let id = request.owner?.id,
+           request.submittedTaskID == nil, !request.previousTasks.contains(id),
+           request.presentationFailure == nil, request.messageID != nil, !Task.isCancelled {
+            presentNewTask(id, request: request.input, nextUse: agent.requestIntent.placement?.nextUse)
+        }
         activeRequest = nil
-        persistSideTasks()
+        commitTaskChanges()
         reconcileTasks()
         return completion.goal
     }
@@ -100,7 +134,7 @@ extension AppModel {
                 sideTasks[i].detail = message
             }
             recordTaskOutcome(sideTasks[i].id, .failed)
-            if sideTasks[i].kind == .result {
+            if sideTasks[i].kind == .result, activeRequest?.replyTaskID == nil {
                 activeRequest?.owner = .init(id: sideTasks[i].id, kind: .result)
                 activeRequest?.placeholderID = nil
             }
@@ -117,23 +151,33 @@ extension AppModel {
         }
     }
     var listedTasks: [SideTask] { sideTasks.filter { work.view($0.id)?.closed != true } }
-    var visibleTasks: [SideTask] { listedTasks.filter { !$0.hidden } }
-    /// Individual countdowns own their alarms; the shelf and strip share a single tool.
-    var timerEntries: [SideTask] {
-        let ownerIDs = Set(listedTasks.filter { $0.kind == .timer }.map { task in
+    func windowOwner(for id: UUID) -> UUID? {
+        detachedIDs.contains(id) ? id : timerWindowOwners[id]
+    }
+    var visibleTasks: [SideTask] { listedTasks.filter { !$0.hidden && windowOwner(for: $0.id) == nil } }
+    var timerEntries: [SideTask] { timerEntries(for: listedTasks) }
+    func timerEntries(in windowID: UUID?) -> [SideTask] {
+        timerEntries(for: listedTasks.filter { windowOwner(for: $0.id) == windowID })
+    }
+    private func timerEntries(for views: [SideTask]) -> [SideTask] {
+        let ownerIDs = Set(views.filter { $0.kind == .timer }.map { task in
             work.view(task.id).flatMap { work.artifact($0.selected)?.native?.id } ?? task.id
         })
         return sideTasks.filter { ownerIDs.contains($0.id) && $0.kind == .timer && $0.timerToolLauncher != true }
     }
+    var attachedTimerEntries: [SideTask] { timerEntries(in: nil) }
     var primaryTimerEntry: SideTask? {
-        let entries = timerEntries
+        primaryTimer(in: nil)
+    }
+    func primaryTimer(in window: UUID?) -> SideTask? {
+        let entries = timerEntries(in: window)
         return entries.filter { $0.pendingTimerReminderID != nil }.max { ($0.completedAt ?? $0.created) < ($1.completedAt ?? $1.created) }
             ?? entries.filter { $0.deadline != nil }.min { ($0.deadline ?? .distantFuture) < ($1.deadline ?? .distantFuture) }
             ?? entries.first(where: { !$0.finished })
             ?? entries.max { ($0.completedAt ?? $0.created) < ($1.completedAt ?? $1.created) }
     }
     var timerTool: SideTask? {
-        let views = listedTasks.filter { $0.kind == .timer }
+        let views = listedTasks.filter { $0.kind == .timer && windowOwner(for: $0.id) == nil }
         guard let anchor = views.first(where: { $0.timerToolLauncher == true }) ?? views.min(by: { a, b in
             a.created == b.created ? a.id.uuidString < b.id.uuidString : a.created < b.created
         }) else { return nil }
@@ -145,73 +189,11 @@ extension AppModel {
         return tool
     }
     var listedToolCount: Int {
-        let tasks = listedTasks
+        let tasks = listedTasks.filter { windowOwner(for: $0.id) == nil }
         let timers = tasks.filter { $0.kind == .timer }.count
         return tasks.count - max(0, timers - 1)
     }
     var selectedSideTask: SideTask? { visibleTasks.first { $0.id == selectedTaskID } ?? visibleTasks.first }
-    func loadSideTasks() {
-        taskOrder = (preferences.stringArray(forKey: "taskOrder.v1") ?? []).compactMap(UUID.init(uuidString:))
-        if let data = preferences.data(forKey: "sideTasks.v1") {
-            sideTasks = shelfArchive.read(data)
-        }
-        for artifact in work.snapshot.artifacts.values {
-            guard var task = artifact.native, !sideTasks.contains(where: { $0.id == task.id }) else { continue }
-            task.hidden = true
-            sideTasks.append(task)
-        }
-        let retiredPlayers = consolidateSavedMusicPlayers()
-        for i in sideTasks.indices {
-            if sideTasks[i].kind == .web {
-                sideTasks[i].hidden = true
-                sideTasks[i].playing = false
-                sideTasks[i].status = "Resume page"
-            }
-            if [.workspace, .result].contains(sideTasks[i].kind),
-                ["Preparing…", "Working…", "Queued", "Calculating…"].contains(sideTasks[i].status) {
-                sideTasks[i].status = "Interrupted. Retry"
-            }
-        }
-        for task in sideTasks where task.taskSurface != nil { migrateWorkSurface(task) }
-        // Restore executors independently of visible views. Never autoplay a page
-        // solely because its last persisted resource snapshot was playing.
-        for task in sideTasks where [.timer,.calendar,.web].contains(task.kind) {
-            if let view = work.view(task.id), let native = work.artifact(view.selected)?.native, native.id != task.id { continue }
-            _ = work.syncNative(task,goalID:nil)
-        }
-        for id in retiredPlayers { work.closeView(id) }
-        for view in work.snapshot.views.values { try? projectWorkView(view.id) }
-        work.save()
-        scheduleDataRefresh()
-        for artifact in work.snapshot.artifacts.values where artifact.definition.runtime != nil { taskRuntime.attach(artifact.id) }
-        for task in sideTasks {
-            guard let alarm = task.pendingTimerReminderID, timerAlarmView(for: task.id) != nil else { continue }
-            presentTimerAlarm(for: task, eventID: alarm, restoring: true)
-        }
-        restoreMessageReminders()
-        reconcileTasks()
-        refreshTaskClock()
-    }
-    func persistSideTasks() {
-        // Native adapters publish resource state; secondary views never write it back.
-        for task in sideTasks where [.timer,.calendar,.web].contains(task.kind) {
-            if let view = work.view(task.id), let resource = work.artifact(view.selected)?.native, resource.id != task.id { continue }
-            let relevant = work.view(task.id) == nil || RequestRun.current?.owns(task.id) == true
-            let id = work.syncNative(task,goalID:relevant ? RequestRun.current?.goalID : nil)
-            if relevant { RequestRun.current?.retainResult(id,needsView:false) }
-            projectWorkResult(id)
-        }
-        work.save()
-        scheduleDataRefresh()
-        guard persistHistory, !isLiveTest else { return }
-        let preparing = Set(commandRuns.compactMap { $0.context?.placeholderID } + [requestCardID].compactMap { $0 })
-        preferences.set(
-            taskOrder.filter { id in !preparing.contains(id) && sideTasks.contains { $0.id == id } }.map(\.uuidString),
-            forKey: "taskOrder.v1")
-        if let data = try? shelfArchive.encoded(sideTasks.filter { !preparing.contains($0.id) }) {
-            preferences.set(data, forKey: "sideTasks.v1")
-        }
-    }
     func reconcileTasks() {
         if !visibleTasks.contains(where: { $0.id == selectedTaskID }) { selectedTaskID = visibleTasks.first?.id }
         if visibleTasks.isEmpty && !taskShelfVisible && !commandPanelVisible && !hasUnreadReply && !busy
@@ -233,6 +215,19 @@ extension AppModel {
         guard !collapsed, !taskShelfVisible, !commandPanelVisible else { return false }
         return selectedTaskID == id || (selectedSideTask?.kind == .timer && timerTool?.id == id)
     }
+    func openConversationLink(_ url: URL, owner: UUID) {
+        guard (try? PublicDataClient.url(url.absoluteString)) != nil,
+              messages.contains(where:{ $0.taskID == owner }) else { return }
+        if sideTasks.contains(where:{ $0.id == owner }) { openHandoff(url,taskID:owner); return }
+        do {
+            let source = try HandoffSource(taskID:owner,destination:url,model:self)
+            selectedTaskID = owner
+            handoffSource = source
+            taskShelfVisible = false
+            showPage()
+        } catch { lastActionError = error.localizedDescription }
+    }
+
     func openHandoff(_ url: URL, taskID: UUID) {
         if selectedTaskID == taskID, let source = handoffSource, source.taskID == taskID, source.destination == url {
             taskShelfVisible = false
@@ -251,6 +246,10 @@ extension AppModel {
     func openTaskFromDoubleClick(_ id: UUID) {
         guard let task = sideTasks.first(where: { $0.id == id }) else { return }
         taskRanking.record(id, .open)
+        if let citation = task.reading?.references?.first, let url = try? PublicDataClient.url(citation.url) {
+            openHandoff(url, taskID: id)
+            return
+        }
         if let file = task.workFile {
             guard let url = try? file.existingURL() else {
                 deliverReply(userText("找不到或无法打开这份文件。", "This file is missing or could not be opened."), kind: .failure, taskID: id)
@@ -264,11 +263,18 @@ extension AppModel {
             openHandoff(url, taskID: id)
             return
         }
-        if task.kind == .web { stopCommand(for: id) }
+        if task.kind == .web { stopCommand(for: id); setContentPreference(id, source: true) }
         selectTask(id, expanded: true, preferSource: task.kind == .web)
     }
     @discardableResult
     func selectTask(_ id: UUID, expanded: Bool = false, preferSource: Bool? = nil) -> Bool {
+        guard work.view(id)?.closed != true else { return false }
+        if expanded { libraryUsed(id) }
+        if let windowID = windowOwner(for: id) {
+            if let preferSource { setContentPreference(id, source: preferSource) }
+            if expanded && commandPanelVisible { hideCommandPanel(restoreFocus:false) }
+            return floatingWindows.focus(windowID, expand:expanded)
+        }
         if (runOwning(id) ?? currentRun).context?.placeholderID == id {
             openTaskConversation(id)
             return true
@@ -278,13 +284,14 @@ extension AppModel {
         guard let task = sideTasks.first(where: { $0.id == id }) else { return false }
         let openingSource = expanded && (preferSource ?? task.opensSourceByDefault) && task.kind == .web
         lastActionError = nil
-        if task.taskSurface?.apiData != nil, taskActionJobs[id] == nil,
+        if task.taskSurface?.apiData != nil, taskActionJobs[id] == nil, task.automaticRefreshPaused != true,
+            work.view(id).flatMap({ work.artifact($0.selected) })?.automaticRefreshPaused != true,
             Date().timeIntervalSince(task.dataUpdatedAt ?? .distantPast) >= 60
         {
             refreshAPIData(id)
         }
         if feedback?.kind == .success { dismissFeedback() }
-        if task.kind == .web, dormantLaunchSession?.taskID == id || (id != browser.id && parkedBrowsers[id] == nil) {
+        if task.kind == .web, dormantLaunchSession?.taskID == id || browserSessions.page(id) == nil {
             do { _ = try beginTaskSourceRestore(task) } catch {
                 lastActionError = error.localizedDescription
                 return false
@@ -294,11 +301,12 @@ extension AppModel {
             work.showView(id)
             sideTasks[i].hidden = false
             sideTasks[i].expires = nil
-            persistSideTasks()
+            commitTaskChanges()
         }
-        if commandPanelVisible { selectChat(false, restoreFocus: false) }
+        if commandPanelVisible { hideCommandPanel(restoreFocus: false) }
         taskShelfVisible = false
         selectedTaskID = id
+        if expanded { floatingWindows.noteInteraction(nil) }
         if task.kind == .web && !busy {
             activateSelectedSource()
             if !hasCustomSurface { adaptive.changed() }
@@ -309,53 +317,22 @@ extension AppModel {
         onResize?(windowSize)
         onShow?()
         refreshHover()
-        if expanded && task.kind != .web && task.kind != .timer && !task.generated { decorateTask(id) }
+        if expanded && task.reading == nil && task.kind != .web && task.kind != .timer && !task.generated { decorateTask(id) }
         return true
     }
 
-    func dismissTask(_ id: UUID) {
-        if work.view(id) != nil { work.hideView(id) }
-        taskRanking.record(id, .hide)
-        guard let i = sideTasks.firstIndex(where: { $0.id == id }) else { return }
-        // Hiding a card does not stop its underlying task.
-        sideTasks[i].hidden = true
-        if selectedTaskID == id && !taskShelfVisible { collapse() }
-        persistSideTasks()
-        reconcileTasks()
-    }
     func showTask(_ id: UUID) {
-        guard let i = sideTasks.firstIndex(where: { $0.id == id }) else { return }
-        work.showView(id)
-        sideTasks[i].hidden = false
-        sideTasks[i].expires = nil
-        persistSideTasks()
-        reconcileTasks()
-    }
-    func setToolHidden(_ id: UUID, hidden: Bool) {
-        guard sideTasks.first(where: { $0.id == id })?.kind == .timer else {
-            if hidden { dismissTask(id) } else { showTask(id) }
-            return
-        }
-        let ids = Set(listedTasks.filter { $0.kind == .timer }.map(\.id))
-        for index in sideTasks.indices where ids.contains(sideTasks[index].id) {
-            let entryID = sideTasks[index].id
-            if hidden { work.hideView(entryID) } else { work.showView(entryID) }
-            sideTasks[index].hidden = hidden
-            sideTasks[index].expires = nil
-        }
-        if hidden {
-            taskRanking.record(id, .hide)
-            if let selectedTaskID, ids.contains(selectedTaskID), !taskShelfVisible { collapse() }
-        }
-        persistSideTasks()
-        reconcileTasks()
+        _ = restoreHistoryTask(id, showCard: false)
     }
     func closeTaskTool(_ id: UUID) {
         guard sideTasks.first(where: { $0.id == id })?.kind == .timer else {
             closeTask(id)
             return
         }
-        for entry in listedTasks where entry.kind == .timer { closeTask(entry.id) }
+        let owner = windowOwner(for: id)
+        let entries = listedTasks.filter { $0.kind == .timer && windowOwner(for: $0.id) == owner }
+        for entry in entries where entry.id != owner { closeTask(entry.id) }
+        if let owner { closeTask(owner) }
         refreshTaskClock()
     }
     func mediaStatus(for task: SideTask, observation: [String: Any], sourceAccessIssue: String?) -> String {
@@ -380,14 +357,13 @@ extension AppModel {
         card.updateMediaRole(primary: browser.lastState["mediaPrimary"] as? Bool, url: webURL)
         if requestPageID == id, activeRequest?.expectsPlayback == true {
             card.listening = true
-            card.prefersSource = false
+            if !detachedIDs.contains(id) { card.prefersSource = false }
             if let role = activeRequest?.musicSessionRole {
                 card.musicSessionRole = card.musicSessionRole ?? role
             }
         }
         if backgroundListening {
             card.listening = true
-            card.prefersSource = false
         }
         if card.sourceURL != webURL {
             card.plan = nil
@@ -420,7 +396,7 @@ extension AppModel {
         if activate { card.hidden = false }
         if let index { sideTasks[index] = card } else { sideTasks.append(card) }
         if selectedTaskID == nil || (activate && !backgroundRequest) { selectedTaskID = id }
-        persistSideTasks()
+        commitTaskChanges()
         onResize?(windowSize)
         if activate { onShow?() }
     }
@@ -433,7 +409,7 @@ extension AppModel {
     func updateBackgroundTask(_ id: UUID, data: [String: Any]) {
         guard let i = sideTasks.firstIndex(where: { $0.id == id }), sideTasks[i].terminalLabel == nil else { return }
         sideTasks[i].updateMediaRole(primary: data["mediaPrimary"] as? Bool, url: data["url"] as? String)
-        if let title = data["title"] as? String, parkedBrowsers[id]?.sourceAccessIssue == nil { sideTasks[i].title = title }
+        if let title = data["title"] as? String, browserSessions.parked[id]?.sourceAccessIssue == nil { sideTasks[i].title = title }
         if let url = data["url"] as? String {
             if sideTasks[i].sourceURL != url {
                 sideTasks[i].plan = nil
@@ -444,7 +420,7 @@ extension AppModel {
                 sideTasks[i].interfaceRecipeID = nil
             }
             sideTasks[i].sourceURL = url
-            if sideTasks[i].plan == nil, let plan = parkedBrowsers[id]?.reusableMediaSurface(data) {
+            if sideTasks[i].plan == nil, let plan = browserSessions.parked[id]?.reusableMediaSurface(data) {
                 sideTasks[i].plan = plan
                 sideTasks[i].generated = plan.markup != nil
             }
@@ -456,7 +432,7 @@ extension AppModel {
         if let playing = data["playing"] as? Bool {
             sideTasks[i].playing = playing
             if sideTasks[i].isMediaTask {
-                sideTasks[i].status = mediaStatus(for: sideTasks[i], observation: data, sourceAccessIssue: parkedBrowsers[id]?.sourceAccessIssue)
+                sideTasks[i].status = mediaStatus(for: sideTasks[i], observation: data, sourceAccessIssue: browserSessions.parked[id]?.sourceAccessIssue)
             }
         }
     }
@@ -466,8 +442,6 @@ extension AppModel {
         guard let i = sideTasks.firstIndex(where: { $0.id == id }), sideTasks[i].terminalLabel == nil,
             let url = data["url"] as? String, url == sideTasks[i].sourceURL
         else { return }
-        // A new surface can drop the old DOM bindings (for example, the native
-        // music player). Their persisted error must not outlive those bindings.
         guard let readings = sideTasks[i].plan?.readings, !readings.isEmpty else {
             if sideTasks[i].dataIssue == Self.missingPageReadingsIssue {
                 sideTasks[i].dataIssue = nil
@@ -491,235 +465,82 @@ extension AppModel {
         if sideTasks[i].liveValues != bound { sideTasks[i].liveValues = bound }
     }
     func closeTask(_ id: UUID) {
-        if let view = work.view(id) {
-            work.closeView(id)
-            let retainedAlarm = timerAlarmView(for: id) == nil ? nil : sideTasks.first { $0.id == id }?.pendingTimerReminderID
-            if retainedAlarm == nil { clearPendingTimerAlarm(for: id) }
-            removeReminders { $0.owner == id && $0.id != retainedAlarm }
-            if let task = sideTasks.first(where: { $0.id == id }) { archiveTaskHistory(task) }
-            try? projectWorkView(id)
-            for artifactID in view.artifacts {
-                guard !work.hasOpenView(for: artifactID), let resource = work.artifact(artifactID)?.native else { continue }
-                if resource.kind == .web {
-                    closeWebTask(resource.id)
-                } else if resource.kind == .timer {
-                    clearPendingTimerAlarm(for: resource.id)
-                    guard let i = sideTasks.firstIndex(where: { $0.id == resource.id }), sideTasks[i].deadline != nil else { continue }
-                    sideTasks[i].pausedSeconds = sideTasks[i].remaining
-                    sideTasks[i].deadline = nil
-                    sideTasks[i].resumeOnHistoryRestore = true
-                    sideTasks[i].status = "Paused"
-                    refreshTaskClock()
-                }
-            }
-            if selectedTaskID == id && !taskShelfVisible { collapse() }
-            persistSideTasks()
-            reconcileTasks()
+        guard let task = sideTasks.first(where: { $0.id == id }), work.view(id)?.closed != true else { return }
+        rememberLibraryCard(id)
+        let view = work.view(id)
+        let previous = archivedTaskHistory
+        guard archiveTaskHistory(task) else {
+            lastActionError = userText("无法保存，卡片仍保持打开。", "Could not save. The card is still open.")
             return
         }
-        clearPendingTimerAlarm(for: id)
-        removeReminders { $0.owner == id }
-        adaptive.blockedSources.remove(id)
+        do {
+            try work.closeProject(id, context: task)
+        } catch {
+            archivedTaskHistory = previous
+            persistTaskHistory()
+            lastActionError = error.localizedDescription
+            return
+        }
+        removePresentation(id)
+        if handoffSource?.taskID == id { handoffSource = nil }
+        if selectedTaskID == id && !taskShelfVisible { collapse() }
         stopTaskActions(id)
-        if ownsRequest(id) && busy { stopCommand(for: id) }
+        pendingRoutingRequests.removeAll { $0.taskID == id }
+        if routingRequest?.taskID == id { globalRoutingTask?.cancel(); routingRequest = nil }
+        stopCommand(for: id)
         if id == requestCardID {
             activeRequest?.placeholderID = nil
             if ambientRequestID == id { ambientRequestID = nil }
         }
-        guard let task = sideTasks.first(where: { $0.id == id }) else { return }
-        archiveTaskHistory(task)
-        if task.kind == .web {
+        let alarm = timerAlarmView(for: id) == nil ? nil : task.pendingTimerReminderID
+        if alarm == nil { clearPendingTimerAlarm(for: id) }
+        removeReminders { $0.owner == id && $0.id != alarm }
+        adaptive.blockedSources.remove(id)
+        if let view {
+            cancelWorkflow(in: view)
+            try? projectWorkView(id)
+            if task.kind == .web, work.artifact(view.selected)?.native?.id != id,
+               browserSessions.page(id) != nil {
+                closeWebTask(id)
+            }
+            for result in view.artifacts where !work.hasOpenView(for: result) {
+                releaseClosedResult(result)
+            }
+        } else if task.kind == .web {
             closeWebTask(id)
-            return
+        } else {
+            sideTasks.removeAll { $0.id == id }
         }
-        sideTasks.removeAll { $0.id == id }
-        if selectedTaskID == id && !taskShelfVisible { collapse() }
         refreshTaskClock()
-        persistSideTasks()
+        commitTaskChanges()
         reconcileTasks()
     }
-    func prepareBrowserForNewTask(destination: String? = nil) throws {
-        // An unresolved new owner is an independent activity, even at the same URL.
-        // Existing-task navigation is prepared by the dispatcher before reaching here.
-        let independent = activeRequest != nil && activeRequest?.owner == nil
-        let selectedHost = configuredBrowserHost
-        let engineChanged = browser.systemPage?.host !== selectedHost
-        if engineChanged && webURL.isEmpty {
-            browser.dispose()
-            browser = BrowserController(model: self)
-            browserRevision += 1
-        }
-        if !independent, !engineChanged, let destination, let target = SurfaceCache.pageKey(destination) {
-            if target == SurfaceCache.pageKey(webURL) { return }
-            if let existing = sideTasks.first(where: {
-                guard $0.kind == .web, let parked = parkedBrowsers[$0.id] else { return false }
-                return parked.systemPage?.host === selectedHost && SurfaceCache.pageKey($0.sourceURL ?? "") == target
-            }) {
-                activateSource(existing)
-                return
-            }
-        }
-        guard !externalBrowser, !webURL.isEmpty, independent || hasCustomSurface || hasMedia || engineChanged else { return }
-        upsertWebTask(surface, activate: true)
-        guard parkedBrowsers.count < 2 else {
-            throw AppError.message(
-                "Three web tasks are already open. Close a page from its card before opening another.")
-        }
-        adaptive.invalidate()
-        cancelRestoration()
-        parkedBrowsers[browser.id] = browser
-        endBackgroundListening()
-        browser = BrowserController(model: self)
-        webURL = ""
-        webTitle = ""
-        hasMedia = false
-        isPlaying = false
-        mediaType = ""
-        hasCustomSurface = false
-        surface = .empty
-        webExpanded = false
-        browserRevision += 1
-    }
-    var liveBrowsers: [BrowserController] {
-        Array(parkedBrowsers.values).sorted { $0.id.uuidString < $1.id.uuidString } + [browser]
-    }
-    /// UI opening and execution share the same restoration job and task identity.
-    private func beginTaskSourceRestore(_ task: SideTask, replacingMedia: Bool = false) throws -> Task<Void, Error> {
-        if let job = taskSourceRestorations[task.id] { return job }
-        let raw = task.sourceURL.flatMap { SessionStore.validURL($0) ? $0 : nil }
-            ?? sessions.entries.first { $0.taskID == task.id }?.url
-        guard let raw else {
-            throw AppError.message("This task no longer has a usable page address.")
-        }
-        let id = task.id
-        let saved = dormantLaunchSession.flatMap { $0.taskID == task.id && $0.url == raw ? $0 : nil }
-        let restored: BrowserController
-        if let existing = id == browser.id ? browser : parkedBrowsers[id] {
-            restored = existing
-        } else {
-            guard parkedBrowsers.count < 2 else {
-                throw AppError.message("Three pages are already open. Close one from the task list, then try again.")
-            }
-            restored = BrowserController(model: self, id: id)
-            parkedBrowsers[id] = restored
-            browserRevision += 1
-        }
-        let job = Task { @MainActor in
-            defer {
-                if browser === restored || parkedBrowsers[id] === restored { taskSourceRestorations[id] = nil }
-            }
-            do {
-                try Task.checkCancellation()
-                guard !restored.disposed else { throw CancellationError() }
-                if task.isMediaTask {
-                    restored.holdSavedPlayback()
-                    await restored.applyPlaybackPolicy()
-                }
-                if replacingMedia && task.isMediaTask && playbackSources.avoids(raw) {
-                    if dormantLaunchSession?.taskID == id { dormantLaunchSession = nil }
-                    return
-                }
-                let replacement = task.isMediaTask ? try await savedPlaybackReplacement(raw, title: task.title, task: task) : nil
-                let source = replacement?.selected.url ?? raw
-                try Task.checkCancellation()
-                guard !restored.disposed else { throw CancellationError() }
-                var page = try await restored.action(["action": "navigate", "url": source])
-                try Task.checkCancellation()
-                restored.restoredPlaybackReplacement = replacement
-                if var saved {
-                    if source != raw { saved.url = source; saved.position = 0 }
-                    page = try await restoredObservation(page, entry: saved, browser: restored)
-                    await restoreMediaSettings(saved, page: page, browser: restored)
-                }
-                try Task.checkCancellation()
-                guard !restored.disposed, let i = sideTasks.firstIndex(where: { $0.id == id }) else {
-                    throw CancellationError()
-                }
-                if let plan = saved?.plan ?? task.plan, let checked = try? plan.validated(observation: page) {
-                    sideTasks[i].plan = checked
-                    restored.rememberMediaSurface(checked, url: source)
-                    try await restored.bindReadings(checked.readings ?? [])
-                    try Task.checkCancellation()
-                } else {
-                    sideTasks[i].plan = nil
-                    sideTasks[i].status = "Page restored"
-                }
-                guard !restored.disposed, let current = sideTasks.first(where: { $0.id == id }) else {
-                    throw CancellationError()
-                }
-                if dormantLaunchSession?.taskID == id { dormantLaunchSession = nil }
-                if browser === restored {
-                    surface = current.plan ?? .webpage
-                    hasCustomSurface = current.plan != nil
-                }
-            } catch {
-                if !Task.isCancelled, !restored.disposed,
-                    browser === restored || parkedBrowsers[id] === restored,
-                    let i = sideTasks.firstIndex(where: { $0.id == id }) {
-                    sideTasks[i].status = "Open page to continue"
-                }
-                throw error
-            }
-        }
-        taskSourceRestorations[id] = job
-        return job
-    }
-    func wakeDormantSource(_ id: UUID, replacingMedia: Bool = false) async throws {
-        guard dormantLaunchSession?.taskID == id else { return }
-        guard let task = sideTasks.first(where: { $0.id == id }) else { throw CancellationError() }
-        try await beginTaskSourceRestore(task, replacingMedia: replacingMedia).value
-        try Task.checkCancellation()
-        // A direct Play from the restored capsule becomes the active session
-        // when the shell has no other page open, so its progress is saved.
-        if webURL.isEmpty { try activateTaskSource(id) }
-    }
 
-    func prepareTaskSource(_ id: UUID, replacingMedia: Bool = false) async throws {
-        guard let task = sideTasks.first(where: { $0.id == id }), task.kind == .web else { throw CancellationError() }
-        if let job = taskSourceRestorations[id] {
-            try await job.value
-        } else if dormantLaunchSession?.taskID == id || (browser.id != id && parkedBrowsers[id] == nil) {
-            try await beginTaskSourceRestore(task, replacingMedia: replacingMedia).value
+    func releaseClosedResult(_ result: UUID) {
+        let item = work.artifact(result)
+        if item?.definition.runtime?.continueWhenClosed != true ||
+            item?.runtimeState?.phase == .paused || item?.runtimeState?.phase == .stopped {
+            taskRuntime.detach(result)
         }
-        try Task.checkCancellation()
-        try activateTaskSource(id)
-    }
-    func activateTaskSource(_ id: UUID) throws {
-        guard sideTasks.contains(where: { $0.id == id }) else { throw CancellationError() }
-        if browser.id == id { return }
-        guard let task = sideTasks.first(where: { $0.id == id }), parkedBrowsers[id] != nil else {
-            throw AppError.message("This task's page is no longer open. Reopen that task before continuing.")
+        workJobTokens[result] = nil
+        workJobs.removeValue(forKey: result)?.cancel()
+        journalQueue.removeValue(forKey: result)?.job.cancel()
+        dataRefreshAttempts[result] = nil
+        guard let resource = work.artifact(result)?.native else { return }
+        let owner = resource.id
+        clearPendingTimerAlarm(for: owner)
+        if resource.kind == .web {
+            if browserSessions.page(owner) === browser { saveSession(force: true) }
+            closeWebTask(owner)
+        } else {
+            stopTaskActions(owner)
+            sideTasks.removeAll { $0.id == owner }
         }
-        activateSource(task)
-    }
-    func activateSelectedSource() {
-        guard let task = selectedSideTask else { return }
-        activateSource(task)
-    }
-    private func activateSource(_ task: SideTask) {
-        guard task.kind == .web, task.id != browser.id,
-            let selected = parkedBrowsers.removeValue(forKey: task.id)
-        else { return }
-        adaptive.invalidate()
-        cancelRestoration()
-        if !webURL.isEmpty { parkedBrowsers[browser.id] = browser } else { browser.dispose() }
-        browser = selected
-        backgroundListening = task.listening == true
-        webURL = task.sourceURL ?? ""
-        webTitle = task.title
-        surface = task.plan ?? .webpage
-        hasMedia = task.hasMedia
-        isPlaying = task.playing
-        hasCustomSurface = task.plan != nil
-        webLoading = selected.loading
-        webError = nil
-        if !selected.lastState.isEmpty { selected.updateState(selected.lastState) }
-        browserRevision += 1
     }
     func controlMedia(_ id: UUID, operation: String) {
         if !(externalBrowser && id == browser.id),
             let task = sideTasks.first(where: { $0.id == id }), task.isMediaTask,
-            MusicTrack.videoID(task.sourceURL ?? "") != nil
+            MusicTrack.videoID(task.sourceURL ?? "") != nil || browserSessions.page(id) == nil
         {
             musicControl(id, operation: operation)
             return
@@ -728,9 +549,12 @@ extension AppModel {
             let task = sideTasks.first(where: { $0.id == id }), task.isMediaTask
         else { return }
         let operation = operation == "toggle" ? (task.playing ? "pause" : "play") : operation
+        recordTaskEvent(id, operation + " requested")
+        let detail = settings.commandBarLanguage.text("正在控制播放", "Updating playback")
         if dormantLaunchSession?.taskID == id {
-            Task {
+            directAction(task.title, detail: detail) { [self] in
                 do {
+                    try Task.checkCancellation()
                     try await wakeDormantSource(id)
                     try Task.checkCancellation()
                     controlMedia(id, operation: operation)
@@ -740,8 +564,7 @@ extension AppModel {
             }
             return
         }
-        let controller = id == browser.id ? browser : parkedBrowsers[id]
-        // User intent wins over pending restoration, model work and page autoplay.
+        let controller = browserSessions.page(id)
         if operation == "pause" {
             if busy && requestPageID == id { cancel() }
         }
@@ -749,9 +572,9 @@ extension AppModel {
         if operation == "pause" || operation == "play" { controller?.setUserPlaybackPaused(operation == "pause") }
         let generation = controller?.playbackGeneration
         let navigation = controller?.navigationGeneration
-        Task {
+        directAction(task.title, detail: detail) { [self] in
             @MainActor func current() -> Bool {
-                generation == controller?.playbackGeneration && navigation == controller?.navigationGeneration
+                !Task.isCancelled && generation == controller?.playbackGeneration && navigation == controller?.navigationGeneration
                     && controller?.disposed != true && sideTasks.contains { $0.id == id }
             }
             await controller?.applyPlaybackPolicy()
@@ -763,82 +586,40 @@ extension AppModel {
                 } else if let controller {
                     result = try await controller.action(["action": "media", "operation": operation])
                 } else { return }
-                guard current(), ["play", "pause"].contains(operation), result["hasMedia"] as? Bool == true,
-                    result["playing"] as? Bool == (operation == "play"), result["adPlaying"] as? Bool != true
-                else { return }
+                guard current(), ["play", "pause"].contains(operation) else { return }
+                if operation == "play", let controller {
+                    _ = try await verifyPlaybackProgress(controller, from: result)
+                } else if result["hasMedia"] as? Bool != true || result["playing"] as? Bool != false {
+                    throw AppError.message(userText("播放器未确认暂停。", "The player did not confirm pause."))
+                }
+                guard current() else { return }
                 confirmMusicControl(id, operation: operation, controller: controller)
+                recordTaskEvent(id, operation + " verified")
             } catch is CancellationError {
             } catch {
                 guard current(), let i = sideTasks.firstIndex(where: { $0.id == id }) else { return }
                 sideTasks[i].status = "Open page to continue"
                 reportMusicControlError(id, operation: operation, detail: error.localizedDescription)
+                recordTaskEvent(id, operation + " failed")
             }
         }
-    }
-    func selectedMediaCommand(_ operation: String) -> Bool {
-        let target =
-            selectedSideTask.flatMap { $0.kind == .web && $0.isMediaTask ? $0 : nil }
-            ?? quickMediaTasks.first(where: { $0.playing }) ?? quickMediaTasks.first
-        guard let target else { return false }
-        if let index = messages.indices.last { messages[index].taskID = target.id }
-        controlMedia(target.id, operation: operation)
-        return true
-    }
-    func closeWebTask(_ id: UUID) {
-        stopCommand(for: id)
-        if dormantLaunchSession?.taskID == id { dormantLaunchSession = nil }
-        musicJobs.removeValue(forKey: id)?.cancel()
-        musicRevisions.removeValue(forKey: id)
-        musicLoading.remove(id)
-        musicPlayback.removeValue(forKey: id)
-        musicQueueExpanded.remove(id)
-        musicErrors.removeValue(forKey: id)
-        if var task = sideTasks.first(where: { $0.id == id }) {
-            archiveTaskHistory(task)
-            if work.view(id)?.closed == true {
-                if task.isMediaTask { task.status = "Paused" }
-                task.playing = false
-                task.listening = false
-                _ = work.syncNative(task, goalID: nil)
-            }
-        }
-        taskSourceRestorations.removeValue(forKey: id)?.cancel()
-        stopTaskActions(id)
-        if preferredMediaTaskID == id { preferredMediaTaskID = nil }
-        if id == browser.id {
-            if busy && agent.operatedPage && requestPageID == id { cancel() }
-            adaptive.invalidate()
-            cancelRestoration()
-            endBackgroundListening(clearTaskIntent: true)
-            browser.dispose()
-            browser = BrowserController(model: self)
-            webURL = ""
-            webTitle = ""
-            hasMedia = false
-            isPlaying = false
-            hasCustomSurface = false
-            surface = .empty
-        } else if let old = parkedBrowsers.removeValue(forKey: id) {
-            old.dispose()
-        }
-        let closingSelected = selectedTaskID == id
-        sideTasks.removeAll { $0.id == id }
-        browserRevision += 1
-        if closingSelected && !taskShelfVisible { collapse() }
-        persistSideTasks()
-        reconcileTasks()
     }
     func cardAction(_ id: UUID, action: String, value: String?, fromCapsule: Bool = false) {
         if !["expand","dismiss","source","calendar"].contains(action), let view = work.view(id),
-            let native = work.artifact(view.selected)?.native, native.id != id {
-            cardAction(native.id,action:action,value:value,fromCapsule:fromCapsule)
+            view.layout != .together, let native = work.artifact(view.selected)?.native, native.id != id {
+            if view.layout == .select && (action == "selectWorkResult" || native.mediaActions[action] != nil) {
+                performTaskAction(id, action: action, value: value)
+            } else {
+                cardAction(native.id, action: action, value: value, fromCapsule: fromCapsule)
+            }
             return
         }
         taskRanking.record(id, .control)
         guard let task = sideTasks.first(where: { $0.id == id }), task.allowedActions.contains(action) else { return }
+        if fromCapsule && task.taskSurface?.actions.contains(where: { $0.id == action && $0.workflow?.usesModel == true }) == true { return }
         switch action {
         case "expand": selectTask(id, expanded: true)
-        case "dismiss": dismissTask(id)
+        case "dismiss": foldLibraryCard(id)
         case "source":
             selectedTaskID = id
             clickExpanded = true
@@ -873,7 +654,7 @@ extension AppModel {
                 return
             }
             guard task.kind == .web else { return }
-            let controller = id == browser.id ? browser : parkedBrowsers[id]
+            let controller = browserSessions.page(id)
             let bound = task.plan?.actions?.first { $0.id == action }
             let binding =
                 bound?.binding
@@ -893,10 +674,8 @@ extension AppModel {
                         guard !fromCapsule else { return }
                         _ = try await performBrowserAction(arguments)
                     } else if let controller {
-                        // Validate against the owning page just before execution, not another task's page.
                         let observation = try await controller.observe()
                         guard sideTasks.contains(where: { $0.id == id }) else { return }
-                        // A missing secondary button must not disable the requested control.
                         let checked: BoundCardAction?
                         if let plan = task.plan, let bound {
                             checked = try plan.validatedAction(bound, observation: observation)
@@ -938,154 +717,6 @@ extension AppModel {
             }
         }
     }
-    @discardableResult func startTimer(seconds: Double, title: String = "Timer", receivedAt: Date = Date(), keepExpanded: Bool = false) throws
-        -> UUID
-    {
-        guard seconds.isFinite, seconds >= 1, seconds <= 86400 * 7 else {
-            throw AppError.message("Choose a timer between one second and seven days.")
-        }
-        ToolExecutionScope.current?.effectStarted = true
-        let stayOpen = keepExpanded || (!collapsed && !commandPanelVisible && !taskShelfVisible && selectedSideTask?.kind == .timer)
-        var task = SideTask(kind: .timer, title: title.isEmpty ? "Timer" : String(title.prefix(80)))
-        task.created = receivedAt
-        task.duration = seconds
-        task.deadline = receivedAt.addingTimeInterval(seconds)
-        task.status = "Counting down"
-        sideTasks.append(task)
-        selectedTaskID = task.id
-        ambientRequestID = task.id
-        collapsed = !stayOpen
-        clickExpanded = stayOpen
-        webExpanded = false
-        persistSideTasks()
-        refreshTaskClock()
-        onResize?(windowSize)
-        onShow?()
-        if task.deadline! <= Date() { tickTasks() }
-        return task.id
-    }
-    func openTimerTool() {
-        if let tool = timerTool {
-            selectTask(tool.id, expanded: true)
-            return
-        }
-        var launcher = SideTask(kind: .timer, title: "Timer")
-        launcher.timerToolLauncher = true
-        launcher.finished = true
-        launcher.status = "Ready"
-        sideTasks.append(launcher)
-        persistSideTasks()
-        selectTask(launcher.id, expanded: true)
-    }
-    @discardableResult
-    func startTimerFromTool(seconds: Double, title: String) throws -> UUID {
-        try startTimer(seconds: seconds, title: title, keepExpanded: true)
-    }
-    func acknowledgeTimerFromTool(_ id: UUID) {
-        guard let event = sideTasks.first(where: { $0.id == id })?.pendingTimerReminderID else { return }
-        dismissReminder(event)
-    }
-    func timerAction(_ id: UUID, action: String) {
-        guard ["toggle", "stop", "restart", "addMinute"].contains(action),
-            let i = sideTasks.firstIndex(where: { $0.id == id && $0.kind == .timer && $0.timerToolLauncher != true }) else { return }
-        guard action != "addMinute" || !sideTasks[i].finished else { return }
-        clearPendingTimerAlarm(for: id)
-        var task = sideTasks[i]
-        task.resumeOnHistoryRestore = nil
-        if action == "addMinute", !task.finished {
-            if task.remaining + 60 > 86400 * 7 { return }
-            if let deadline = task.deadline {
-                task.deadline = deadline.addingTimeInterval(60)
-            } else {
-                task.pausedSeconds = (task.pausedSeconds ?? 0) + 60
-            }
-            task.duration = min(86400 * 7, (task.duration ?? 0) + 60)
-        } else if action == "stop" {
-            task.deadline = nil
-            task.pausedSeconds = 0
-            task.finished = true
-            task.hidden = false
-            task.status = "Stopped"
-            task.terminalLabel = task.title + ", stopped"
-            task.expires = nil
-        } else if action == "restart" || task.finished {
-            task.terminalLabel = nil
-            task.expires = nil
-            task.deadline = Date().addingTimeInterval(task.duration ?? 60)
-            task.pausedSeconds = nil
-            task.finished = false
-            task.completedAt = nil
-            task.status = "Counting down"
-        } else if task.deadline != nil {
-            task.pausedSeconds = task.remaining
-            task.deadline = nil
-            task.status = "Paused"
-        } else {
-            task.deadline = Date().addingTimeInterval(task.pausedSeconds ?? 60)
-            task.pausedSeconds = nil
-            task.status = "Counting down"
-        }
-        sideTasks[i] = task
-        persistSideTasks()
-        refreshTaskClock()
-        reconcileTasks()
-    }
-    func refreshTaskClock() {
-        taskClock?.invalidate()
-        taskClock = nil
-        guard sideTasks.contains(where: { $0.deadline != nil || ($0.expires != nil && !$0.hidden) }) else { return }
-        taskClock = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tickTasks() }
-        }
-    }
-    func tickTasks() {
-        var changed = false
-        for i in sideTasks.indices {
-            if let view = work.view(sideTasks[i].id), let native = work.artifact(view.selected)?.native,
-                native.id != sideTasks[i].id { continue }
-            if sideTasks[i].terminalLabel != nil, !sideTasks[i].hidden, pointerInside || menuTracking,
-                let expiry = sideTasks[i].expires
-            {
-                sideTasks[i].expires = expiry.addingTimeInterval(1)
-            }
-            if let end = sideTasks[i].deadline, end <= Date() {
-                sideTasks[i].deadline = nil
-                sideTasks[i].finished = true
-                sideTasks[i].completedAt = Date()
-                sideTasks[i].status = "Time is up"
-                sideTasks[i].pausedSeconds = 0
-                sideTasks[i].terminalLabel = sideTasks[i].title + ", done"
-                sideTasks[i].expires = nil
-                if timerAlarmView(for: sideTasks[i].id) != nil {
-                    if !sideTasks[i].hidden {
-                        ambientRequestID = sideTasks[i].id
-                        if selectedTaskID == nil { selectedTaskID = sideTasks[i].id }
-                    }
-                    let task = sideTasks[i]
-                    let event = appendMessage(task.timerAlarmText, isUser: false, taskID: task.id)
-                    sideTasks[i].pendingTimerReminderID = event
-                    presentTimerAlarm(for: task, eventID: event)
-                }
-                changed = true
-            }
-            if let end = sideTasks[i].expires, end <= Date(), !sideTasks[i].hidden {
-                if pointerInside || menuTracking {
-                    sideTasks[i].expires = Date().addingTimeInterval(1)
-                    continue
-                }
-                sideTasks[i].hidden = true
-                changed = true
-            }
-        }
-        // The countdown is derived from its deadline, so ordinary seconds do not mutate sideTasks.
-        if !cardReminderValues.isEmpty { observeCardReminders() }
-        objectWillChange.send()
-        if changed {
-            persistSideTasks()
-            reconcileTasks()
-            refreshTaskClock()
-        }
-    }
     @discardableResult func addCalendarCard(_ result: [String: Any]) -> UUID? {
         guard result["verified"] as? Bool == true else { return nil }
         let event = result
@@ -1102,7 +733,7 @@ extension AppModel {
         collapsed = true
         clickExpanded = false
         webExpanded = false
-        persistSideTasks()
+        commitTaskChanges()
         refreshTaskClock()
         onResize?(windowSize)
         onShow?()
@@ -1117,69 +748,6 @@ extension AppModel {
         generateTaskInterface(
             id,
             instruction:
-                "Create a calm interface for this already running task. Bind every changing value, including remaining time, in both the expanded and compact views. Preserve its actions and verified state.",
-            userEdit: false)
-    }
-    /// Restricted local grammar: recognize explicit timer requests, never examples or explanations.
-    static func timerSeconds(_ text: String) -> Double? {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(
-            in: CharacterSet(charactersIn: "。！!.")
-        ).lowercased()
-        let patterns = [
-            #"^(?:请|麻烦)?(?:帮我|给我)?(?:设置|设|开始|开)?(?:一?个)?(?:倒计时|计时器|计时|定时器|定时)\s*(.+?)(?:吧|谢谢)?$"#,
-            #"^(?:请|麻烦)?(?:帮我|给我)?(?:设置|设|开始|开)(?:一?个)?\s*(.+?)(?:的)?(?:倒计时|计时器|计时|定时器|定时)(?:吧|谢谢)?$"#,
-            #"^(?:please\s+)?(?:(?:set|start)\s+(?:a\s+)?(?:timer|countdown)(?:\s+for)?|timer|countdown)\s+(.+?)(?:\s+please)?$"#,
-        ]
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern),
-                let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-                let range = Range(match.range(at: 1), in: text)
-            else { continue }
-            if let seconds = localDuration(String(text[range])) { return seconds }
-        }
-        return nil
-    }
-    static func localDuration(_ raw: String) -> Double? {
-        let source = raw.replacingOccurrences(of: " ", with: "")
-        let pattern =
-            #"(\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千]+|半)(小时|钟头|分钟|秒钟|分|秒|hours?|hrs?|minutes?|mins?|seconds?|secs?)(半)?"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
-        let matches = regex.matches(in: source, range: NSRange(source.startIndex..., in: source))
-        guard !matches.isEmpty, matches.reduce(0, { $0 + $1.range.length }) == (source as NSString).length else {
-            return nil
-        }
-        var total: Double = 0
-        for match in matches {
-            guard let nr = Range(match.range(at: 1), in: source), let ur = Range(match.range(at: 2), in: source),
-                let amount = localNumber(String(source[nr]))
-            else { return nil }
-            let unit = String(source[ur])
-            let multiplier: Double =
-                unit.contains("小时") || unit.contains("钟头") || unit.hasPrefix("h")
-                ? 3600 : unit.hasPrefix("分") || unit.hasPrefix("m") ? 60 : 1
-            total += (amount + (match.range(at: 3).location == NSNotFound ? 0 : 0.5)) * multiplier
-        }
-        return total.isFinite && total > 0 ? total : nil
-    }
-    static func localNumber(_ text: String) -> Double? {
-        if let number = Double(text) { return number }
-        if text == "半" { return 0.5 }
-        let digits: [Character: Int] = [
-            "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
-        ]
-        let units: [Character: Int] = ["十": 10, "百": 100, "千": 1000]
-        var total = 0
-        var digit = 0
-        for c in text {
-            if let n = digits[c] {
-                digit = n
-            } else if let n = units[c] {
-                total += max(1, digit) * n
-                digit = 0
-            } else {
-                return nil
-            }
-        }
-        return Double(total + digit)
+                "Create a calm interface for this already running task. Bind changing values to their live fields where shown. Preserve its actions and verified state.")
     }
 }

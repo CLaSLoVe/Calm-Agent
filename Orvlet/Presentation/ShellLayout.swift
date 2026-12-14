@@ -1,5 +1,7 @@
 import AppKit
 
+enum DetailEdge: Equatable { case left, right, above, below }
+
 struct DockCorner: Equatable {
     var right: Bool
     var top: Bool
@@ -22,7 +24,6 @@ struct ShellLayout: Equatable {
     var compact: NSRect
     var content: NSRect
     var edge: DetailEdge?
-    // Preserve the full anchor while only its presented rail retracts.
     var compactViewport: NSRect? = nil
     var corner = DockCorner(right: false, top: true)
     var reveal: ShellReveal?
@@ -49,7 +50,6 @@ struct ShellLayout: Equatable {
         if let viewport = compactViewport { result.compactViewport = viewport.offsetBy(dx: x, dy: y) }
         return result
     }
-    /// Fit what is visible, not the full task strip hidden behind a pinned rail.
     func fitting(_ screen: NSRect) -> ShellLayout {
         let safe = screen.insetBy(dx: 8, dy: 8)
         let x = min(max(frame.minX, safe.minX), max(safe.minX, safe.maxX - frame.width))
@@ -62,8 +62,6 @@ struct ShellLayout: Equatable {
             ? NSSize(width: frame.width - content.width, height: 0)
             : NSSize(width: 0, height: frame.height - content.height)
     }
-    /// Live resizing owns the actual frame. Keep content and hit regions in that
-    /// frame on every event, rather than replaying an expansion after mouse-up.
     func resized(to frame: NSRect) -> ShellLayout {
         guard let edge else { return self }
         let chrome = chromeSize
@@ -93,8 +91,6 @@ struct ShellLayout: Equatable {
                        alignToCapsule: Bool) -> ShellLayout {
         let width = min(size.width, screen.width)
         let height = min(size.height, screen.height)
-        // Dock once on pin. Subsequent layout changes keep the right edge the
-        // user chose, including after a deliberate drag to another display.
         let desiredRight = alignToCapsule ? anchor.maxX : detail.maxX
         let right = min(screen.maxX, max(screen.minX + width, desiredRight))
         let top = min(screen.maxY, max(screen.minY + height, detail.maxY))
@@ -133,13 +129,11 @@ struct ShellLayout: Equatable {
     @MainActor func transitioning(from start: ShellLayout, progress: Double, source: NSRect? = nil) -> ShellLayout {
         if progress >= 1 { return self }
         let rail = CalmMotion.blend(start.compact, compact, progress)
-        // Keep one content layout throughout the reveal, attached to the moving rail.
         let detail = edge == nil ? start : self
         let content = start.edge != nil && edge != nil && (compactViewport != nil || start.compactViewport != nil)
             ? CalmMotion.blend(start.content, self.content, progress)
             : detail.content.offsetBy(dx: rail.minX - detail.compact.minX, dy: rail.maxY - detail.compact.maxY)
         let viewport = CalmMotion.blend(start.presentedCompact, presentedCompact, progress)
-        // A reversal continues the silhouette already on screen, including its source row.
         var reveal: ShellReveal?
         if detail.presentedCompact.size == detail.compact.size,
             start.edge == nil || edge == nil || start.reveal != nil {

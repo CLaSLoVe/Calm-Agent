@@ -1,8 +1,343 @@
 #if DEBUG
-    import AppKit
+    import SwiftUI
+
+    private final class HistoryDefaults: UserDefaults {
+        var rejectWork = false
+        override func set(_ value: Any?, forKey key: String) {
+            if rejectWork && key == "work.v1" { return }
+            super.set(value, forKey: key)
+        }
+    }
 
     @MainActor
     enum TaskHistoryCheck {
+        static func background() async {
+            var checks: [String] = []
+            let report = URL(fileURLWithPath: "/tmp/orvlet-task-history-checks.json")
+            do {
+                try await checkHistoryPanel(&checks)
+                try await recycleProjects(&checks)
+                try await closeSharedProjects(&checks)
+                try JSONSerialization.data(withJSONObject: ["ok": true, "checks": checks]).write(to: report)
+                exit(0)
+            } catch {
+                try? JSONSerialization.data(withJSONObject: ["ok": false, "checks": checks, "error": error.localizedDescription]).write(to: report)
+                exit(1)
+            }
+        }
+
+        private static func checkHistoryPanel(_ checks: inout [String]) async throws {
+            let suite = "orvlet-history-panel-" + UUID().uuidString
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let model = AppModel(defaults: defaults)
+            model.settings.autoAdapt = false
+            model.settings.allowAgents = false
+            model.settings.reduceMotion = true
+            model.settings.commandBarLanguage = .english
+            model.settings.appearance = .light
+            defer { model.taskClock?.invalidate(); model.taskRuntime.stopAll() }
+
+            let tea = try model.startTimer(seconds: 600, title: "Tea")
+            let item = SideTask(kind: .workspace, title: "壁上观")
+            model.sideTasks.append(item)
+            let request = UUID()
+            model.appendMessage("播放《壁上观》。", isUser: true, taskID: item.id, requestID: request)
+            model.appendMessage("正在播放《壁上观》。", isUser: false, taskID: item.id, requestID: request)
+            model.reportTaskIssue(item.id, source: .browser, detail: "The background browser disconnected. Reload to reconnect.")
+            model.reportTaskIssue(item.id, source: .interface, detail: "The data couldn’t be read because it isn’t in the correct format.")
+            model.requestProgress[request] = ["Finding playback…", "Starting music…"]
+            model.openTaskConversation(item.id)
+            let focus = BackgroundFocusCheck()
+            let panel = NSPanel(contentRect: NSRect(x: -18000, y: -18000, width: CommandBarLayout.width, height: model.commandWindowHeight),
+                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            let host = NSHostingView(rootView: CommandWindowView(model: model))
+            host.sizingOptions = []
+            panel.contentView = host
+            panel.orderBack(nil)
+            defer { panel.orderOut(nil) }
+            func settle() async throws {
+                panel.setContentSize(NSSize(width: CommandBarLayout.width, height: model.commandWindowHeight))
+                try await Task.sleep(for: .milliseconds(180))
+                host.layoutSubtreeIfNeeded()
+            }
+            // Query the actual SwiftUI accessibility tree in our own background window.
+            func displays(_ text: String, in node: NSObject, depth: Int = 0) -> Bool {
+                guard depth < 32 else { return false }
+                for name in ["accessibilityLabel","accessibilityValue","accessibilityTitle"] {
+                    if node.responds(to:NSSelectorFromString(name)), let value = node.value(forKey:name) as? String,
+                       value.contains(text) { return true }
+                }
+                guard node.responds(to:NSSelectorFromString("accessibilityChildren")),
+                      let children = node.value(forKey:"accessibilityChildren") as? [NSObject] else { return false }
+                return children.contains { displays(text,in:$0,depth:depth+1) }
+            }
+            func pressButton(_ id: String) async throws {
+                let action = #selector(NSAccessibilityProtocol.accessibilityPerformPress)
+                guard let control = DebugHarness.accessibleElement(id, in: host),
+                      control.responds(to: action) else { throw AppError.message("Missing history control " + id) }
+                _ = control.perform(action)
+                try await settle()
+            }
+            try await settle()
+            try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-history-thread-light.png")
+            model.settings.appearance = .dark
+            try await settle()
+            try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-history-thread-dark.png")
+            try StateMachineCheck.require(model.taskHistoryItems.first { $0.id == item.id }?.preview == "正在播放《壁上观》。",
+                "History previews the reply when later system issues arrive", &checks)
+            try await pressButton("conversation-activity")
+            try StateMachineCheck.require(displays("Finding playback",in:host),
+                "The activity disclosure opens from the rendered conversation", &checks)
+            try await pressButton("conversation-activity")
+            model.commandUnderstandingCheck = { _ in #"{"action":"ask","message":"Which movement?","options":[{"title":"First movement","detail":"Use the first movement"}]}"# }
+            model.command = "Play a movement"
+            model.sendCommand()
+            await model.dialogueJob?.value
+            model.cancelDialogue()
+            try await settle()
+            try await SideScreenCheck.snapshot(panel, path:"/tmp/orvlet-history-question.png")
+            let relaunch = AppModel(defaults:defaults)
+            defer { relaunch.taskClock?.invalidate(); relaunch.taskRuntime.stopAll(); relaunch.browser.dispose() }
+            relaunch.openTaskConversation(item.id)
+            try StateMachineCheck.require(displays("Which movement?",in:host) && displays("Play a movement",in:host)
+                && relaunch.visibleConversation.suffix(2).map(\.text) == ["Play a movement","Which movement?"]
+                && relaunch.visibleConversation.suffix(2).map(\.isUser) == [true,false],
+                "An unanswered clarification is visible in the normal transcript and reloads in order", &checks)
+            try await pressButton("delete-history-tasks")
+            try await pressButton("cancel-history-deletion")
+            try StateMachineCheck.require(model.visibleConversation.count == 6, "Cancelling keeps the task and its full conversation", &checks)
+            try await pressButton("delete-history-tasks")
+            try await pressButton("confirm-history-deletion")
+            try StateMachineCheck.require(model.conversationTaskID == nil && model.taskHistoryItems.map(\.id) == [tea],
+                "Confirming the thread trash removes only that card and thread and returns to History", &checks)
+
+            try await pressButton("open-task-trash")
+            try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-trash-dark.png")
+            try StateMachineCheck.require(displays("壁上观", in:host) && displays("Restore", in:host),
+                "Trash displays the removed task and Restore in the history panel", &checks)
+            try await pressButton("restore-" + item.id.uuidString)
+            try StateMachineCheck.require(model.conversationTaskID == item.id && model.visibleConversation.count == 6
+                && displays("Which movement?", in:host) && model.trashedTasks.isEmpty,
+                "Restore opens the complete original transcript including the clarification", &checks)
+            try await pressButton("delete-history-tasks")
+            try await pressButton("confirm-history-deletion")
+
+            let artifact = model.work.view(tea)!.selected
+            let other = UUID()
+            _ = try model.presentWork([artifact], layout: .single, title: "Tea", destination: other)
+            await model.deleteHistoryTasks([tea])
+            try StateMachineCheck.require(model.listedTasks.map(\.id) == [other] && model.taskHistoryItems.map(\.id) == [other]
+                && !model.restoreHistoryTask(tea) && model.timerEntries.first?.deadline != nil,
+                "Deleting a timer's original view preserves the other view's live countdown", &checks)
+            model.closeTask(other)
+            model.openTaskHistory()
+            model.settings.appearance = .light
+            try await settle()
+            try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-history-task-list.png")
+            try await pressButton("delete-history-tasks")
+            let keep = SideTask(kind: .calendar, title: "Design review")
+            model.sideTasks.append(keep)
+            model.commitTaskChanges()
+            try await pressButton("confirm-history-deletion")
+            let readback = AppModel(defaults: defaults)
+            readback.loadSideTasks()
+            defer { readback.taskClock?.invalidate(); readback.taskRuntime.stopAll() }
+            try StateMachineCheck.require(readback.taskHistoryItems.map(\.id) == [keep.id] && readback.listedTasks.map(\.id) == [keep.id]
+                && readback.work.artifact(artifact) == nil && readback.work.view(other) == nil && readback.work.view(tea) == nil
+                && readback.messages.isEmpty && !readback.restoreHistoryTask(item.id),
+                "Bulk deletion includes a closed, message-free task, survives restart and keeps a task added after confirmation opened", &checks)
+            try StateMachineCheck.require(Set(readback.trashedTasks.map(\.id)) == [tea,other,item.id],
+                "Trash survives relaunch for a shared pair and a standalone thread", &checks)
+            let copySuite = "orvlet-trash-shared-" + UUID().uuidString
+            let copy = UserDefaults(suiteName:copySuite)!
+            defer { copy.removePersistentDomain(forName:copySuite) }
+            copy.set(defaults.data(forKey:"work.v1"),forKey:"work.v1")
+            let shared = AppModel(defaults:copy)
+            defer { shared.taskClock?.invalidate(); shared.taskRuntime.stopAll() }
+            shared.restoreFromTrash(other)
+            let opened = shared.restoreHistoryTask(other)
+            try StateMachineCheck.require(opened && shared.work.view(tea)?.resourceOnly == true
+                && !shared.taskHistoryItems.contains { $0.id == tea } && shared.work.view(other)?.selected == artifact
+                && shared.sideTasks.first { $0.id == tea }?.deadline == nil,
+                "Restoring a secondary native view keeps its owner in Trash without restarting the countdown", &checks)
+            shared.restoreFromTrash(tea)
+            try StateMachineCheck.require(shared.work.view(tea)?.selected == artifact && shared.work.view(tea)?.resourceOnly != true
+                && shared.work.snapshot.artifacts.values.filter { $0.native?.id == tea }.map(\.id) == [artifact], "Restoring both views uses one native resource", &checks)
+            try await pressButton("open-task-trash")
+            try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-trash-light.png")
+            try StateMachineCheck.require(displays("Tea (1)",in:host) && displays("Tea (2)",in:host),
+                "Equal project names are distinct in the rendered Trash list", &checks)
+            try await pressButton("purge-" + item.id.uuidString)
+            try await pressButton("cancel-history-deletion")
+            try StateMachineCheck.require(model.trashedTasks.count == 3, "Cancelling permanent deletion keeps every entry", &checks)
+            try await pressButton("purge-" + item.id.uuidString)
+            try await pressButton("confirm-history-deletion")
+            try StateMachineCheck.require(model.trashedTasks.count == 2 && model.work.snapshot.trash?[item.id] == nil,
+                "Confirmed permanent deletion removes only the selected item", &checks)
+            try await pressButton("empty-task-trash")
+            try await pressButton("confirm-history-deletion")
+            try StateMachineCheck.require(model.trashedTasks.isEmpty && displays("Trash is empty",in:host)
+                && model.work.snapshot.recycledResults?.isEmpty == true, "Empty Trash removes the last shared result", &checks)
+            try await pressButton("back-to-history")
+            let restored = AppModel(defaults: defaults)
+            restored.loadSideTasks()
+            defer { restored.taskClock?.invalidate(); restored.taskRuntime.stopAll() }
+            var page = SideTask(kind: .web, title: "Reading list")
+            page.sourceURL = "https://example.org/reading"
+            restored.sideTasks.append(page)
+            restored.commitTaskChanges()
+            restored.sessions.put(SavedSession(url: page.sourceURL!, title: page.title, taskID: page.id))
+            let goal = UUID(), attempt = UUID()
+            restored.work.begin(goalID: goal, runID: attempt, request: "Summarize this reading")
+            let intermediate = try restored.work.retain(title: "Notes", values: ["count": "2"], definition: WorkDefinition(),
+                design: WorkDesign(), goalID: goal)
+            restored.work.finish(goalID: goal, runID: attempt, status: .completed, taskID: page.id)
+            let run = RequestRun(model: restored)
+            restored.commandRuns.append(run)
+            RequestRun.$current.withValue(run) {
+                restored.beginAmbientRequest("Continue reading", taskID: page.id)
+                run.job = Task {
+                    try? await Task.sleep(for: .seconds(60))
+                    restored.commandRuns.removeAll { $0 === run }
+                    run.context = nil
+                    run.job = nil
+                }
+            }
+            await restored.deleteHistoryTasks([page.id])
+            let resumed = AppModel(defaults: defaults)
+            resumed.loadSideTasks()
+            defer { resumed.taskClock?.invalidate(); resumed.taskRuntime.stopAll() }
+            if let session = resumed.sessions.entries.first { resumed.restoreSessionOnLaunch(session) }
+            try StateMachineCheck.require(run.stopping && resumed.work.artifact(intermediate) == nil
+                && resumed.work.snapshot.goals[goal] == nil && resumed.work.snapshot.attempts[attempt] == nil
+                && resumed.sessions.entries.isEmpty && resumed.taskHistoryItems.map(\.id) == [keep.id],
+                "Deletion waits for the task's request to stop, clears its retained work and removes its resume point", &checks)
+            defaults.set([keep.id.uuidString], forKey: "pendingTaskDeletion.v1")
+            let interrupted = AppModel(defaults: defaults)
+            interrupted.loadSideTasks()
+            try StateMachineCheck.require(interrupted.listedTasks.isEmpty && interrupted.taskHistoryItems.isEmpty
+                && defaults.object(forKey: "pendingTaskDeletion.v1") == nil,
+                "An interrupted deletion finishes before saved cards load on launch", &checks)
+            try StateMachineCheck.require(!focus.tookFocus, "History interactions leave desktop focus alone", &checks)
+        }
+
+        private static func closeSharedProjects(_ checks: inout [String]) async throws {
+            let suite = "ferrila-close-shared-" + UUID().uuidString
+            let defaults = HistoryDefaults(suiteName: suite)!
+            let model = AppModel(defaults: defaults)
+            model.settings.allowAgents = false
+            model.settings.autoAdapt = false
+            defer {
+                model.taskRuntime.stopAll()
+                model.taskClock?.invalidate()
+                defaults.removePersistentDomain(forName: suite)
+            }
+            let id = UUID()
+            let markup = CardMarkup(html: "<span data-bind='value'></span>",
+                                    compactHTML: "<span data-bind='value'></span>", css: "")
+            let sample = TaskSurface(title: "Exposure", markup: markup, fields: [], actions: [], state: [:],
+                                     runtime: .init(sources: [.init(key: "value", kind: .elapsed, format: .seconds)]))
+            try model.commitTaskSurface(sample, id: id, ticket: nil)
+            guard let result = model.work.view(id)?.selected else { throw AppError.message("Missing exposure clock") }
+            let other = try model.presentWork([result], layout: .single, title: "Darkroom", destination: UUID())[0]
+            defaults.rejectWork = true
+            model.closeTask(id)
+            try StateMachineCheck.require(model.listedTasks.contains { $0.id == id }
+                && model.taskRuntime.receipts[result] != nil && !model.archivedTaskHistory.contains { $0.id == id },
+                "A failed close keeps the project open and its scheduler attached", &checks)
+            defaults.rejectWork = false
+            model.closeTask(id)
+            try StateMachineCheck.require(model.work.view(id)?.closed == true && model.taskRuntime.receipts[result] != nil
+                && model.listedTasks.contains { $0.id == other }, "Closing one view preserves the other view's live data", &checks)
+            await model.deleteHistoryTasks([other])
+            let frozen = model.work.artifact(result)?.values["value"]
+            model.taskRuntime.tick(now: .now.addingTimeInterval(120))
+            try StateMachineCheck.require(frozen != nil && model.taskRuntime.receipts[result] == nil
+                && model.work.artifact(result)?.values["value"] == frozen,
+                "Deleting the last open view releases the shared resource and preserves the closed project", &checks)
+            model.restoreFromTrash(other, openConversation: false)
+            let readback = AppModel(defaults: defaults)
+            defer { readback.taskRuntime.stopAll(); readback.taskClock?.invalidate() }
+            readback.loadSideTasks()
+            try StateMachineCheck.require(readback.listedTasks.isEmpty && readback.restoreHistoryTask(other, showCard: false)
+                && readback.work.artifact(result)?.runtimeState?.phase == .paused
+                && readback.taskRuntime.receipts[result] == nil && readback.work.artifact(result)?.values["value"] == frozen,
+                "Trash recovery, restart and reopen retain the sample without restarting the scheduler", &checks)
+        }
+
+        private static func recycleProjects(_ checks: inout [String]) async throws {
+            let suite = "orvlet-trash-" + UUID().uuidString
+            let defaults = HistoryDefaults(suiteName:suite)!
+            defer { defaults.removePersistentDomain(forName:suite) }
+            let model = AppModel(defaults:defaults)
+            model.settings.allowAgents = false
+            model.settings.autoAdapt = false
+            defer { model.taskClock?.invalidate(); model.taskRuntime.stopAll() }
+            let result = try model.work.retain(title:"Tide book", values:["level":"2"], definition:WorkDefinition(),
+                design:WorkDesign(), goalID:nil)
+            let first = try model.presentWork([result],layout:.single,title:"Tide book")[0]
+            let second = try model.presentWork([result],layout:.single,title:"Harbor",destination:UUID())[0]
+            let message = model.appendMessage("Low water",isUser:true,taskID:first)
+            try model.storeAttachments([.clipboardText("tide notes")], to:first)
+            guard let attachment = model.attachments(for:first).first else { throw AppError.message("Attachment missing") }
+            let url = try model.attachmentURL(attachment)
+            defaults.rejectWork = true
+            await model.deleteHistoryTasks([first])
+            try StateMachineCheck.require(model.work.view(first) != nil && model.trashedTasks.isEmpty
+                && model.messages.contains { $0.id == message } && model.attachments(for:first) == [attachment],
+                "Rejected trash writes keep the live project, transcript and attachment", &checks)
+            defaults.rejectWork = false
+            await model.deleteHistoryTasks([first])
+            var snapshot = CommandSnapshot(model,owner:nil,forced:false)
+            snapshot.includeSavedProjects(model)
+            try StateMachineCheck.require(!snapshot.targets.values.contains { $0.id == first }
+                && snapshot.targets.values.contains { $0.id == second } && model.attachments(for:first).isEmpty,
+                "Saved project candidates exclude the trashed view and retain its sibling", &checks)
+            let prior = model.work.artifact(result)!
+            _ = model.work.update(result,expecting:prior.revision) { $0.values["level"] = "5" }
+            await model.deleteHistoryTasks([second])
+            let reload = AppModel(defaults:defaults)
+            reload.loadSideTasks()
+            defer { reload.taskClock?.invalidate(); reload.taskRuntime.stopAll() }
+            defaults.rejectWork = true
+            reload.restoreFromTrash(first)
+            try StateMachineCheck.require(reload.work.view(first) == nil && reload.trashedTasks.count == 2 && reload.messages.isEmpty,
+                "A failed restore does not consume the recoverable copy or expose its conversation", &checks)
+            defaults.rejectWork = false
+            reload.restoreFromTrash(first)
+            let content = try String(contentsOf:url,encoding:.utf8)
+            try StateMachineCheck.require(reload.visibleConversation.map(\.id) == [message]
+                && reload.attachments(for:first) == [attachment] && content == "tide notes"
+                && reload.restoreHistoryTask(first) && reload.selectedSideTask?.id == first
+                && reload.work.artifact(result)?.values["level"] == "5",
+                "Reload and restore preserve identity, the latest shared edits, conversation and actual attachment bytes", &checks)
+            let reopened = AppModel(defaults:defaults)
+            reopened.loadSideTasks()
+            defer { reopened.taskClock?.invalidate(); reopened.taskRuntime.stopAll() }
+            try StateMachineCheck.require(reopened.work.view(first)?.selected == result && reopened.messages.map(\.id) == [message]
+                && reopened.trashedTasks.map(\.id) == [second], "The restored project and transcript survive another launch", &checks)
+            reload.permanentlyDelete([second:reload.trashedTasks[0].date])
+            try StateMachineCheck.require(reload.work.artifact(result) != nil && reload.trashedTasks.isEmpty,
+                "Purging a sibling cannot destroy the restored project", &checks)
+            await reload.deleteHistoryTasks([first])
+            let oldDate = reload.trashedTasks[0].date
+            reload.restoreFromTrash(first)
+            await reload.deleteHistoryTasks([first])
+            reload.permanentlyDelete([first:oldDate])
+            try StateMachineCheck.require(reload.trashedTasks.count == 1 && FileManager.default.fileExists(atPath:url.path),
+                "An old confirmation cannot purge a newly trashed generation", &checks)
+            try StateMachineCheck.require(reload.clearChatMessages() && reload.trashedTasks.first?.messages.isEmpty == true,
+                "Clearing chat data also removes archived conversations without deleting the saved project", &checks)
+            try reload.work.purgeTrash([first:reload.trashedTasks[0].date],attachments:[attachment])
+            let final = AppModel(defaults:defaults)
+            final.loadSideTasks()
+            defer { final.taskClock?.invalidate(); final.taskRuntime.stopAll() }
+            try StateMachineCheck.require(final.trashedTasks.isEmpty && final.work.artifact(result) == nil
+                && final.messages.isEmpty && !FileManager.default.fileExists(atPath:url.path),
+                "Permanent deletion survives relaunch and deletes the owned attachment", &checks)
+        }
+
         static func run(_ model: AppModel, delegate: AppDelegate) async {
             model.isLiveTest = true
             model.persistHistory = false
@@ -73,11 +408,11 @@
                     "A background reply keeps its owner while another conversation is open")
                 model.finishAmbientRequest()
                 model.dismissFeedback()
-                model.dismissTask(clock.id)
+                model.collapse()
                 model.openTaskHistory()
                 try check(
-                    model.taskHistoryItems.first(where: { $0.id == clock.id })?.state == "Hidden",
-                    "Hidden cards remain in task history")
+                    model.taskHistoryItems.first(where: { $0.id == clock.id })?.state == "Open",
+                    "Folding keeps the card open in task history")
                 model.closeTask(clock.id)
                 try check(
                     model.taskHistoryItems.first(where: { $0.id == clock.id })?.state == "Closed"
@@ -92,7 +427,7 @@
                     restored.visibleConversation.count == 3 && restored.restoreHistoryTask(clock.id, showCard: false),
                     "A new model instance restores a closed task and its own conversation")
                 restored.command = "Discard this task's draft"
-                restored.deleteTaskHistory(clock.id)
+                await restored.deleteHistoryTasks([clock.id])
                 try check(
                     restored.conversationDrafts[clock.id] == nil, "Deleting the open task also discards its draft")
                 let reread = AppModel(defaults: defaults)
@@ -100,16 +435,12 @@
                     !reread.taskHistoryItems.contains { $0.id == clock.id }
                         && reread.messages.contains { $0.taskID == music.id },
                     "Deleting one task's history persists and leaves other conversations intact")
-                let legacy = [
-                    ChatMessage(text: "Old request A", isUser: true), ChatMessage(text: "Answer A", isUser: false),
-                    ChatMessage(text: "Old request B", isUser: true), ChatMessage(text: "Answer B", isUser: false),
-                ]
-                defaults.set(try JSONEncoder().encode(legacy), forKey: "conversation.v1")
-                let migrated = AppModel(defaults: defaults)
-                try check(
-                    Set(migrated.messages.compactMap(\.taskID)).count == 2
-                        && migrated.messages[0].taskID == migrated.messages[1].taskID,
-                    "Unattributed old requests migrate into separate conversations")
+                let unbound = ChatMessage(text: "Unowned", isUser: true)
+                let bound = ChatMessage(taskID: music.id, text: "Music", isUser: true)
+                defaults.set(try JSONEncoder().encode([unbound, bound]), forKey: "conversation.v1")
+                let reloaded = AppModel(defaults: defaults)
+                try check(reloaded.messages.map(\.id) == [bound.id],
+                    "Restoration never invents ownership for an unattributed message")
                 model.busy = true
                 let musicRun = RequestRun(model: model)
                 model.commandRuns.append(musicRun)
@@ -184,10 +515,12 @@
                 try await model.taskRuntime.verify(model.work.view(runtimeID)?.selected ?? runtimeID)
                 model.closeTask(runtimeID)
                 try check(model.restoreHistoryTask(runtimeID), "A closed running tool can be restored from History")
-                try await model.taskRuntime.verify(model.work.view(runtimeID)?.selected ?? runtimeID)
-                try check(
-                    model.sideTasks.first(where: { $0.id == runtimeID })?.runtimeState?.phase == .running,
-                    "Restoring a running local tool resumes its data engine")
+                let source = model.work.view(runtimeID)?.selected ?? runtimeID
+                try check(model.taskRuntime.receipts[source] == nil &&
+                    model.sideTasks.first(where: { $0.id == runtimeID })?.runtimeState?.phase == .paused,
+                    "Opening a saved tool leaves its data engine paused")
+                try check(model.taskRuntime.control(source, operation: "resume"), "Explicit resume restarts the saved tool")
+                try await model.taskRuntime.verify(source)
                 model.openTaskConversation(runtimeID)
                 model.selectedTaskID = music.id
                 model.agent.completionOverride = { _ in

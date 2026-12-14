@@ -87,7 +87,7 @@ enum ModelProfileRecoveryCheck {
         defer { panel.orderOut(nil); model.browser.dispose(); model.taskRuntime.stopAll() }
         for appearance in [AppAppearance.light, .dark] {
             model.settings.appearance = appearance
-            panel.contentView = NSHostingView(rootView: SettingsView(model: model, initialTab: 2))
+            panel.contentView = NSHostingView(rootView: SettingsView(model: model, initialTab: 1))
             panel.orderBack(nil)
             panel.contentView?.layoutSubtreeIfNeeded()
             try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-profile-recovery-\(appearance.rawValue).png")

@@ -2,8 +2,6 @@ import Foundation
 
 @MainActor
 extension AgentController {
-    /// Check the intended text as well as the selector. Recover a stale/incorrect
-    /// selector only when the exact value has one unambiguous observed match.
     func checkedPageReadings(_ readings: [CardReading], values: [String: String]?, observation: [String: Any]) throws -> [CardReading] {
         guard recovery.needsSourceReading || values != nil else { return readings }
         guard !readings.isEmpty else { throw ToolArgumentError(path: "$.readings", issue: "bind the requested source value before publishing") }
@@ -52,7 +50,6 @@ extension AgentController {
             let i = model.sideTasks.firstIndex(where: { $0.id == model.browser.id })
         {
             model.activeRequest?.expectsPlayback = true
-            // Semantic user intent makes transport available before autoplay or UI preparation.
             model.sideTasks[i].listening = true
             model.sideTasks[i].prefersSource = false
         }
@@ -89,7 +86,6 @@ extension AgentController {
         return true
     }
     func context(_ observation: [String: Any], detail: String? = nil, offset: Int = 0) -> [String: Any] {
-        // The next tool schema and its validation must refer to the same page evidence.
         model.lastObservation = observation
         var result = observation
         if model.activeRequest?.expectsPlayback == true || requestIntent.playbackIntent == "play" {
@@ -120,7 +116,6 @@ extension AgentController {
                 if observation["loginFormVisible"] as? Bool == true || observation["browserLoginRejected"] as? Bool == true,
                     let route = SiteMemory.Route(requested, client: profile.client), !route.login,
                     let path = URLComponents(string: requested)?.percentEncodedPath {
-                    // Keep the return route in this browser only. Drop analytics, return URLs and credentials.
                     model.browser.pendingSignInEntry = access.origin + path
                     if model.browser.waitingForInterface { model.browser.releaseInterface() }
                     if let index = model.sideTasks.firstIndex(where: { $0.id == model.browser.id }) {

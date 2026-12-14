@@ -118,7 +118,7 @@
                             text: text,
                             triage: RequestTriage(capability: .music), model: model)
                         let intent = try await model.agent.understand(
-                            text, clarification: nil, key: nil, globalRouting: true)
+                            text, key: nil, globalRouting: true)
                         emit([
                             "routingCase": [
                                 "request": text, "expectedExisting": player.id.uuidString,
@@ -139,7 +139,7 @@
                             text: text,
                             triage: RequestTriage(capability: .data), model: model)
                         let intent = try await model.agent.understand(
-                            text, clarification: nil, key: nil, globalRouting: true)
+                            text, key: nil, globalRouting: true)
                         let expected: String? = text.hasPrefix("再开") ? nil : weather.id.uuidString
                         emit([
                             "routingCase": [
@@ -158,7 +158,7 @@
                         text: text,
                         triage: RequestTriage(capability: .timer), model: model)
                     let intent = try await model.agent.understand(
-                        text, clarification: nil, key: nil, globalRouting: true)
+                        text, key: nil, globalRouting: true)
                     emit(["routingCase": ["request": text, "actualTarget": intent.targetTaskID as Any? ?? NSNull()]])
                     try check(intent.targetTaskID == nil && intent.isTimer, "Independent countdown was merged")
                     var archive = SideTask(kind: .web, title: "Archived Kyoto weather")
@@ -169,7 +169,7 @@
                     model.agent.preparedRequest = PreparedRequest(
                         text: restoreText, triage: RequestTriage(capability: .data), model: model)
                     let restored = try await model.agent.understand(
-                        restoreText, clarification: nil, key: nil, globalRouting: true)
+                        restoreText, key: nil, globalRouting: true)
                     emit([
                         "routingCase": [
                             "request": restoreText, "expectedTarget": archive.id.uuidString,
@@ -188,13 +188,13 @@
                     model.sideTasks = [older, current]
                     model.selectedTaskID = older.id
                     let continued = try await model.agent.understand(
-                        "jazz hiphop", clarification: nil, key: nil, globalRouting: true)
+                        "jazz hiphop", key: nil, globalRouting: true)
                     try check(
                         continued.targetTaskID == current.id.uuidString && continued.clarificationQuestion == nil,
                         "Real routing did not continue the current matching activity")
                     emit(["routing": ["case": "changed content with two existing instances", "ok": true]])
                     let additional = try await model.agent.understand(
-                        "另外开一个独立播放器听古典音乐", clarification: nil, key: nil, globalRouting: true)
+                        "另外开一个独立播放器听古典音乐", key: nil, globalRouting: true)
                     try check(
                         additional.targetTaskID == nil && additional.clarificationQuestion == nil,
                         "Real routing merged an explicitly additional instance")
@@ -274,9 +274,7 @@
                 } else if CommandLine.arguments.contains("--weather-clarification") {
                     let requestedAt = Date()
                     _ = try await submit("后天天气咋样")
-                    if CommandLine.arguments.contains("--empty-catalogue") {
-                        try check(model.agent.replyKind == .needsInput, "Missing city was not clarified")
-                    }
+                    try check(model.agent.replyKind == .needsInput, "Missing city was not clarified")
                     let owner = model.messages.last?.taskID
                     try check(owner != nil, "Initial request did not retain its conversation")
                     _ = try await submit("香港", owner: owner)

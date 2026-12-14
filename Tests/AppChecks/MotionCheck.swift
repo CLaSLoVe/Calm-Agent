@@ -352,7 +352,7 @@
             }
             func tabs() -> [NSRect] {
                 let nodes = elements(content)
-                return (0..<5).compactMap { index in
+                return (SettingsTabBar.titles.indices).compactMap { index in
                     let node = nodes.first {
                         $0.responds(to: NSSelectorFromString("accessibilityIdentifier"))
                             && $0.value(forKey: "accessibilityIdentifier") as? String == "settings-tab-\(index)"
@@ -362,18 +362,18 @@
             }
             try await Task.sleep(for: .milliseconds(500))
             let expected = tabs()
-            guard expected.count == 5, expected.allSatisfy({ $0.width >= 90 && $0.height >= 30 }) else {
-                throw AppError.message("Five accessible settings tabs must have full, equal hit regions: \(expected)")
+            guard expected.count == 3, expected.allSatisfy({ $0.width >= 90 && $0.height >= 30 }) else {
+                throw AppError.message("Three accessible settings tabs must have full, equal hit regions: \(expected)")
             }
             let frame = window.frame
-            var checks = ["Five settings tabs expose stable, full-size accessible hit regions"]
+            var checks = ["Three settings tabs expose stable, full-size accessible hit regions"]
             try await SideScreenCheck.snapshot(window, path: "/tmp/orvlet-motion-tabs-start.png")
-            model.settingsTabRequested = 4
+            model.settingsTabRequested = 2
             try await Task.sleep(for: .milliseconds(80))
             try await SideScreenCheck.snapshot(window, path: "/tmp/orvlet-motion-tabs-moving.png")
             try await Task.sleep(for: .milliseconds(400))
             try await SideScreenCheck.snapshot(window, path: "/tmp/orvlet-motion-tabs-end.png")
-            for tab in [2, 4, 1, 3, 0, 4, 2, 3] {
+            for tab in [1, 2, 1, 0, 2, 0, 1, 2] {
                 model.settingsTabRequested = tab
                 // Interrupt before the previous indicator/page transition has settled.
                 try await Task.sleep(for: .milliseconds(65))
@@ -388,7 +388,7 @@
             try await Task.sleep(for: .milliseconds(200))
             try await SideScreenCheck.snapshot(window, path: "/tmp/orvlet-motion-settings-dark.png")
             model.settings.reduceMotion = true
-            model.settingsTabRequested = 4
+            model.settingsTabRequested = 2
             try await Task.sleep(for: .milliseconds(80))
             guard tabs() == expected else { throw AppError.message("Reduce Motion changed tab geometry") }
             checks.append("Reduce Motion switches settings without moving the tab layout")

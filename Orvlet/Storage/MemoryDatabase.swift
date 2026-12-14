@@ -1,8 +1,6 @@
 import Foundation
 import SQLite3
 
-/// Each task snapshot contains both its facts and its compression cursor. Replacing
-/// one row commits both, including when the process exits during a background job.
 final class MemoryDatabase {
     private let handle: OpaquePointer?
     var isAvailable: Bool { handle != nil }
@@ -31,8 +29,6 @@ final class MemoryDatabase {
                 return
             }
         }
-        // macOS exposes the temporary directory through /var -> /private/var.
-        // Canonicalize the parent, keeping SQLITE_OPEN_NOFOLLOW on the database itself.
         let path: String
         if let url {
             guard let directory = realpath(url.deletingLastPathComponent().path, nil) else {

@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSAppleMusicUsageDescription</key>
+	<string>Allow access to your music library for media tasks.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Include system sound when you choose to record it.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Allow communication with nearby Bluetooth devices.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Allow contact access for tasks you authorize in Ferrila.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Use project files on the Desktop.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Use project files in Documents.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Use project files in Downloads.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Connect to local services and devices you choose.</string>
+	<key>NSLocationUsageDescription</key>
+	<string>Allow location access for location-based tasks.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Allow location access while using Ferrila.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>Use project files on network drives.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Allow saving project images to your library.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Use photos you authorize for project media.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Allow access to reminders for tasks you authorize in Ferrila.</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>Allow access to reminders for tasks you authorize in Ferrila.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Use project files on external drives.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Capture a window or display you select for a screenshot or recording.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Allow speech recognition for audio you choose.</string>
+</dict>
+</plist>

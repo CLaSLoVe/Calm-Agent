@@ -44,8 +44,8 @@ struct ModelAdvancedSettings: View {
                         }
                         Text(
                             endpoint.options.reasoning == .automatic
-                                ? "Keeps Orvlet’s existing optimizations where available; otherwise uses the provider default."
-                                : "Use an effort supported by your model. Provider default omits Orvlet’s reasoning parameters."
+                                ? "Keeps Ferrila’s existing optimizations where available; otherwise uses the provider default."
+                                : "Use an effort supported by your model. Provider default omits Ferrila’s reasoning parameters."
                         )
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                     }
@@ -69,14 +69,14 @@ struct ModelAdvancedSettings: View {
                     Toggle("Force required tool calls", isOn: $endpoint.options.forceTools)
                         .toggleStyle(.switch).controlSize(.small)
                     Text(
-                        "Turn off if your provider only supports automatic tool choice. Orvlet still validates the returned tool calls."
+                        "Turn off if your provider only supports automatic tool choice. Ferrila still validates the returned tool calls."
                     )
                     .font(.system(size: 10)).foregroundStyle(.secondary)
                     DisclosureGroup("Custom parameters & headers", isExpanded: $customExpanded) {
                         VStack(alignment: .leading, spacing: 12) {
                             jsonField("Request parameters (JSON)", value: $endpoint.options.parameters)
                             Text(
-                                "Overrides the options above. Use null to omit a parameter. Conversation, model and tool definitions stay managed by Orvlet."
+                                "Overrides the options above. Use null to omit a parameter. Conversation, model and tool definitions stay managed by Ferrila."
                             )
                             .font(.system(size: 10)).foregroundStyle(.secondary)
                             jsonField("Request headers (JSON)", value: $endpoint.options.headers)

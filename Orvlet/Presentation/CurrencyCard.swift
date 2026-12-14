@@ -7,9 +7,8 @@ struct CurrencyCardFields {
 }
 
 extension APIDataSpec {
-    /// Bind roles through the source's declared unit and identity checks, never task-title keywords.
     var currencyFields: CurrencyCardFields? {
-        guard calculation != nil, let output = outputs?.first(where: { $0.key == card?.primaryKey }) ?? outputs?.last,
+        guard card?.kind == .currency, calculation != nil, let output = outputs?.first(where: { $0.key == card?.primaryKey }) ?? outputs?.last,
             let unit = card?.unitKey ?? output.unitKey,
             let target = expectations?[unit], target.hasPrefix("{"), target.hasSuffix("}")
         else { return nil }
@@ -25,13 +24,8 @@ extension APIDataSpec {
         guard sources.count == 1, amounts.count == 1, inputs?.count == 3 else { return nil }
         return CurrencyCardFields(amount: amounts[0].key, from: sources[0], to: to)
     }
-    var resolvedCard: DataCardPreset? {
-        if let card { return card }
-        guard currencyFields != nil, let output = outputs?.last else { return nil }
-        return DataCardPreset(kind: .currency, primaryKey: output.key, unitKey: output.unitKey)
-    }
     var cardControls: [APIDataControl] {
-        guard customLayout != true, resolvedCard?.kind == .currency, let roles = currencyFields else {
+        guard customLayout != true, card?.kind == .currency, let roles = currencyFields else {
             return inputControls
         }
         return [roles.amount, roles.from, roles.to].compactMap { key in
@@ -61,10 +55,7 @@ extension APIDataSpec {
             let quote = expectations?.first(where: { $0.value == "{" + roles.to + "}" })?.key,
             state[base]?.caseInsensitiveCompare(from) == .orderedSame,
             state[quote]?.caseInsensitiveCompare(to) == .orderedSame else { return nil }
-        // Saved Frankfurter recipes predate the explicit quote-per-base slot.
-        let frankfurter = url == "https://api.frankfurter.dev/v2/rate/{" + roles.from + "}/{" + roles.to + "}"
-        let key = card?.rateKey ?? (frankfurter ? fields.first { $0.pointer == "/rate" }?.key : nil)
-        guard let key, let raw = state[key], let rate = Double(raw), rate.isFinite, rate > 0,
+        guard let key = card?.rateKey, let raw = state[key], let rate = Double(raw), rate.isFinite, rate > 0,
             from != to || rate == 1 else { return nil }
         let display = String(format: "%.8g", rate)
         return "1 " + from + (Double(display) == rate ? " = " : " ≈ ") + display + " " + to
@@ -87,11 +78,11 @@ extension APIDataSpec {
             result["sourceDateDisplay"] = formatter.string(from: date)
         }
         if result["sourceDate"] == "Source update time unavailable" { result["sourceDateDisplay"] = "" }
-        if resolvedCard?.kind == .currency {
+        if card?.kind == .currency {
             result["currencyPair"] = ""
             result["currencyRateEquation"] = ""
         }
-        guard resolvedCard?.kind == .currency, let roles = currencyFields else { return result }
+        guard card?.kind == .currency, let roles = currencyFields else { return result }
         result["currencyPair"] = (state[roles.from] ?? "") + " → " + (state[roles.to] ?? "")
         result["currencyRateEquation"] = unitRateEquation(state, roles: roles) ?? ""
         guard usesEnglishPresetCopy else { return result }

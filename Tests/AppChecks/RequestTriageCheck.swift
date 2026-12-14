@@ -135,14 +135,14 @@
                     text: text, triage: RequestTriage(capability: capability, target: currency.id, routeKnown: true),
                     model: model)
                 let corrected = try await model.agent.understand(
-                    text, clarification: nil, key: "TEST_ONLY", globalRouting: true)
+                    text, key: "TEST_ONLY", globalRouting: true)
                 try check(
                     corrected.targetTaskID == expected,
                     "Interpretation can correct a wrong Jev owner while preserving same-purpose reuse: " + text)
                 // The global router transfers the corrected plan without another call.
                 model.agent.preparedRequest = PreparedRequest(text: text, intent: corrected, triage: nil, model: model)
                 model.agent.requestEndpoint = Endpoint(baseURL: "http://127.0.0.1:1/unreachable", model: "fixture")
-                let transferred = try await model.agent.understand(text, clarification: nil, key: "TEST_ONLY")
+                let transferred = try await model.agent.understand(text, key: "TEST_ONLY")
                 try check(
                     transferred.targetTaskID == expected, "Corrected ownership transfers without a second model call")
                 model.agent.requestEndpoint = Endpoint(baseURL: "http://127.0.0.1:19244/ownership", model: "fixture")
@@ -169,19 +169,19 @@
                 return RequestIntent(kind: .information)
             }
             model.agent.preparedRequest = prepared
-            _ = try await model.agent.understand("Explain this", clarification: nil, key: "")
+            _ = try await model.agent.understand("Explain this", key: "")
             try check(interpretations == 0, "Executor consumes the global interpretation without another model call")
             model.agent.preparedRequest = PreparedRequest(
                 text: "Explain this", intent: full,
                 triage: RequestTriage(capability: .control), model: model)
-            _ = try await model.agent.understand("Explain this", clarification: nil, key: "")
+            _ = try await model.agent.understand("Explain this", key: "")
             try check(
                 model.agent.requestCapability == .control && interpretations == 0,
                 "Prepared global interpretations preserve their capability scope without expanding the executor catalogue"
             )
             model.sideTasks[0].sourceURL = "https://different.example"
             model.agent.preparedRequest = prepared
-            _ = try await model.agent.understand("Explain this", clarification: nil, key: "")
+            _ = try await model.agent.understand("Explain this", key: "")
             try check(interpretations == 1, "A changed task source invalidates the transferred interpretation")
             model.settings.useFast = false
             let disabled = await model.prepareFastRequest("Pause music", explicit: nil)
@@ -195,16 +195,16 @@
             model.settings.useFast = true
             model.agent.preparedRequest = PreparedRequest(
                 text: "Complex task", triage: RequestTriage(budget: .high), model: model)
-            _ = try await model.agent.understand("Complex task", clarification: nil, key: "")
+            _ = try await model.agent.understand("Complex task", key: "")
             try check(
                 model.agent.thinkingBudget == .high,
                 "Jev budget reaches execution without replacing detailed interpretation")
-            _ = try await model.agent.understand("Next ordinary task", clarification: nil, key: "")
+            _ = try await model.agent.understand("Next ordinary task", key: "")
             try check(model.agent.thinkingBudget == .standard, "Thinking budget does not leak into the next request")
             model.settings.useFast = false
             model.agent.preparedRequest = PreparedRequest(
                 text: "Complex task", triage: RequestTriage(budget: .high), model: model)
-            _ = try await model.agent.understand("Complex task", clarification: nil, key: "")
+            _ = try await model.agent.understand("Complex task", key: "")
             try check(
                 model.agent.thinkingBudget == .standard, "Disabling Jev invalidates even already-prepared budget advice"
             )
@@ -294,7 +294,7 @@
                         let mainStart = Date()
                         do {
                             let baseline = try await model.agent.understand(
-                                text, clarification: nil, key: mainKey, globalRouting: true)
+                                text, key: mainKey, globalRouting: true)
                             row["baselineKind"] = baseline.kind.rawValue
                             row["mainInterpretationSeconds"] = Date().timeIntervalSince(mainStart)
                         } catch { row["baselineError"] = error.localizedDescription }

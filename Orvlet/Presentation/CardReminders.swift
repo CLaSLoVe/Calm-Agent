@@ -45,7 +45,6 @@ struct PresentedCardReminder: Identifiable {
 }
 
 extension AppModel {
-    /// Routine notices take turns. Urgent and persistent notices are visible on arrival.
     var displayedReminders: [PresentedCardReminder] {
         let current = reminders.first(where: \.waitsForBriefSlot)?.id
         let displayed = reminders.reversed().filter { !$0.waitsForBriefSlot || $0.id == current }
@@ -63,7 +62,6 @@ extension AppModel {
             playMessageCue(event)
             return event
         }
-        if !commandPanelVisible || conversationTaskID != id { unreadReplyIDs.insert(event) }
         presentCardReminder(id, eventID: event, message: text, intensity: intensity, persistence: delivery.persistence,
                             destination: .card, saveForRelaunch: true, condition: condition)
         return event
@@ -73,23 +71,27 @@ extension AppModel {
                              persistence: ReminderPersistence = .brief, destination: ReminderDestination = .conversation,
                              restoring: Bool = false, saveForRelaunch: Bool = false, condition: SavedReminderCondition? = nil) {
         let nativeAlarm = sideTasks.contains { $0.id == owner && $0.pendingTimerReminderID == eventID }
-        guard work.view(owner)?.closed != true || (nativeAlarm && timerAlarmView(for: owner) != nil),
-              !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !reminders.contains(where: { $0.id == eventID }) else { return }
         let task = sideTasks.first { $0.id == owner }
         let reminder = PresentedCardReminder(attention: CapsuleAttention(eventID: eventID, intensity: intensity),
-                                    owner: owner, title: task?.title ?? "Orvlet",
+                                    owner: owner, title: task?.title ?? "Ferrila",
                                     symbol: task?.symbol ?? "bell", message: message,
                                     persistence: persistence, destination: destination)
-        let startsNow = !reminder.waitsForBriefSlot || !reminders.contains(where: \.waitsForBriefSlot)
+        let policy = attentionPolicy(for: owner)
+        let decision = policy.reminder(nativeAlarmHasView: nativeAlarm && timerAlarmView(for: owner) != nil,
+            restoring: restoring, briefSlotTaken: reminders.contains(where: \.waitsForBriefSlot),
+            waitsForBriefSlot: reminder.waitsForBriefSlot)
+        guard decision != .ignore else { return }
+        if !policy.reading { unreadReplyIDs.insert(eventID) }
         if saveForRelaunch, persistence == .persistent, let index = messages.lastIndex(where: { $0.id == eventID }) {
             messages[index].pendingReminder = SavedReminder(destination: destination, intensity: intensity, condition: condition)
         }
         reminders.append(reminder)
-        if restoring {
-            onRemindersChanged?()
-        } else if startsNow {
-            beginPresenting(reminder)
+        switch decision {
+        case .restore: onRemindersChanged?()
+        case .present: beginPresenting(reminder)
+        case .ignore, .queue: break
         }
         if persistence == .persistent { updateReminderRepeats() }
     }
@@ -98,20 +100,17 @@ extension AppModel {
         for index in messages.indices {
             let message = messages[index]
             guard let pending = message.pendingReminder, let owner = message.taskID else { continue }
-            // Older builds saved ordinary failure replies as pending conversation alarms.
             guard pending.destination != .conversation, work.view(owner)?.closed != true,
                   pending.condition.map({ cardReminderValues[owner]?.reconnect($0, eventID: message.id) == true }) ?? true else {
                 messages[index].pendingReminder = nil
                 unreadReplyIDs.remove(message.id)
                 continue
             }
-            unreadReplyIDs.insert(message.id)
             presentCardReminder(owner, eventID: message.id, message: message.text, intensity: pending.intensity,
                                 persistence: .persistent, destination: pending.destination, restoring: true)
         }
     }
 
-    /// A native countdown may outlive its original view when a generated card still shows it.
     func timerAlarmView(for owner: UUID) -> UUID? {
         guard let source = work.view(owner) else { return owner }
         guard source.closed == true else { return owner }
@@ -120,7 +119,6 @@ extension AppModel {
     }
 
     func presentTimerAlarm(for task: SideTask, eventID: UUID, restoring: Bool = false) {
-        if !commandPanelVisible || conversationTaskID != task.id { unreadReplyIDs.insert(eventID) }
         presentCardReminder(task.id, eventID: eventID, message: task.timerAlarmText,
                             intensity: task.nativeTimerAlarmRule?.intensity ?? .standard, persistence: .persistent,
                             destination: .card, restoring: restoring)
@@ -156,6 +154,12 @@ extension AppModel {
     }
 
     func openReminder(_ reminder: PresentedCardReminder) {
+        switch reminder.destination {
+        case .conversation, .reply:
+            if deferNavigation(.reminder(reminder.id)) { return }
+        case .card, .settings: break
+        }
+        pendingNavigation = nil
         dismissReminder(reminder.id)
         if NSApp.isHidden { NSApp.unhideWithoutActivation() }
         switch reminder.destination {
@@ -168,7 +172,7 @@ extension AppModel {
             openTaskConversation(reminder.owner)
         case .reply(let prefix):
             openTaskConversation(reminder.owner)
-            if command.isEmpty, let prefix { command = prefix }
+            if command.isEmpty, dialogueHint == nil, let prefix { command = prefix }
         case .settings:
             onSettings?()
         }
@@ -178,7 +182,7 @@ extension AppModel {
         if let reminder = reminders.first(where: { $0.id == id }),
            let task = sideTasks.first(where: { $0.id == reminder.owner && $0.pendingTimerReminderID == id }) {
             clearPendingTimerAlarm(for: task.id)
-            persistSideTasks()
+            commitTaskChanges()
             return
         }
         unreadReplyIDs.remove(id)

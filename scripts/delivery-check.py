@@ -4,6 +4,7 @@
 The app writes only in its own temporary directory. Inherited pipes carry the
 synthetic test state across launches without widening macOS file permissions.
 """
+from acceptance_model import require_standard_transport
 import argparse
 import base64
 import json
@@ -21,10 +22,11 @@ mode.add_argument('--history', action='store_true')
 mode.add_argument('--clock-only', action='store_true', help='Only clock creation and timezone correction')
 p.add_argument('--allow-live-services', action='store_true', required=True)
 a = p.parse_args()
+require_standard_transport(a.app / 'Contents/MacOS/Ferrila')
 a.output.mkdir(parents=True, exist_ok=True)
 flag = '--delivery-history' if a.history else '--delivery-restore' if a.restore else '--delivery-media' if a.media else '--delivery-check'
 saved = (a.output / 'orvlet-delivery-tasks.json').read_bytes() if a.restore or a.media else b''
-result = subprocess.run([str(a.app.resolve() / 'Contents/MacOS/Orvlet'), flag,
+result = subprocess.run([str(a.app.resolve() / 'Contents/MacOS/Ferrila'), flag,
                          '--allow-live-services'] + (['--clock-only'] if a.clock_only else []), input=saved,
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=900)
 artifacts = []

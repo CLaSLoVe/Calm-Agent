@@ -2,19 +2,17 @@ import Foundation
 
 @MainActor
 extension AppModel {
-    /// Upgrade only a recognized host template. Bespoke and deliberately edited designs keep ownership.
     func upgradeStandardCard(_ id: UUID) {
         guard let i = sideTasks.firstIndex(where: { $0.id == id }), var old = sideTasks[i].taskSurface,
             taskActionJobs[id] == nil, !(busy && ownsRequest(id))
         else { return }
         if let spec = old.apiData, spec.customLayout != true {
-            let legacy = old.markup.css == APIDataSpec.genericDataCSS && old.markup.html.contains("class='data-result'")
-            guard old.preset != nil || legacy,
-                let updated = try? spec.surface(title: old.title, state: sideTasks[i].state, request: sideTasks[i].intent ?? "")
+            guard old.preset != nil,
+                let updated = try? spec.surface(title: old.title, state: sideTasks[i].state)
             else { return }
             guard !old.markup.hasSameDesign(as: updated.markup) else { return }
             old = updated
-        } else if old.preset == "clock", old.runtime != nil {
+        } else if old.preset == "clock", old.runtime != nil, old.actions.isEmpty, old.fields.isEmpty {
             let updated = old.withClockControls
             guard !old.markup.hasSameDesign(as: updated.markup) else { return }
             old = updated
@@ -27,10 +25,10 @@ extension AppModel {
         sideTasks[i].markup = old.markup
         sideTasks[i].title = old.title
         interfaceMemory.remember(sideTasks[i], purpose: sideTasks[i].intent ?? sideTasks[i].title)
-        persistSideTasks()
-        if needsFreshFields { refreshAPIData(id, force: true) }
+        commitDataChanges()
+        if needsFreshFields, sideTasks[i].automaticRefreshPaused != true,
+           work.view(id).flatMap({ work.artifact($0.selected) })?.automaticRefreshPaused != true { refreshAPIData(id, force: true) }
     }
-    /// A single deadline follows retained tasks independently of window focus and visibility.
     func scheduleDataRefresh() {
         dataRefreshTimer?.invalidate()
         dataRefreshTimer = nil
@@ -38,7 +36,8 @@ extension AppModel {
         let ids = Set(sideTasks.map(\.id)).union(work.snapshot.artifacts.keys)
         dataRefreshAttempts = dataRefreshAttempts.filter { ids.contains($0.key) }
         let workDeadlines = work.snapshot.artifacts.values.compactMap { artifact -> Date? in
-            guard let interval = artifact.definition.apiData?.refreshSeconds, workJobs[artifact.id] == nil,
+            guard work.hasOpenView(for: artifact.id), artifact.automaticRefreshPaused != true,
+                let interval = artifact.definition.apiData?.refreshSeconds, workJobs[artifact.id] == nil,
                 artifact.status != "Stopped" else { return nil }
             return max(artifact.checked, dataRefreshAttempts[artifact.id] ?? .distantPast).addingTimeInterval(interval)
         }
@@ -51,7 +50,7 @@ extension AppModel {
     }
 
     private func nextDataRefresh(_ task: SideTask, now: Date) -> Date? {
-        guard work.view(task.id) == nil else { return nil }
+        guard work.view(task.id) == nil, task.automaticRefreshPaused != true else { return nil }
         guard let interval = task.taskSurface?.apiData?.refreshSeconds, task.terminalLabel == nil,
             task.status != "Input needed", taskActionJobs[task.id] == nil else { return nil }
         let last = max(task.dataUpdatedAt ?? task.created, dataRefreshAttempts[task.id] ?? .distantPast)
@@ -62,7 +61,8 @@ extension AppModel {
     private func refreshDueData() {
         let now = Date()
         for artifact in work.snapshot.artifacts.values {
-            guard let interval = artifact.definition.apiData?.refreshSeconds, workJobs[artifact.id] == nil,
+            guard work.hasOpenView(for: artifact.id), artifact.automaticRefreshPaused != true,
+                let interval = artifact.definition.apiData?.refreshSeconds, workJobs[artifact.id] == nil,
                 artifact.status != "Stopped", max(artifact.checked, dataRefreshAttempts[artifact.id] ?? .distantPast).addingTimeInterval(interval) <= now,
                 let action = artifact.definition.actions.first(where: { $0.operation == "refresh" }) else { continue }
             dataRefreshAttempts[artifact.id] = now
@@ -77,11 +77,12 @@ extension AppModel {
     }
 
     @discardableResult
-    func performDataAction(_ id: UUID, action: TaskSurfaceAction, fields: [String: String], requestID: UUID? = nil) -> Task<Void, Never>? {
+    func performDataAction(_ id: UUID, action: TaskSurfaceAction, fields: [String: String], requestID: UUID? = nil,
+                           onApplied: (() -> Void)? = nil) -> Task<Void, Never>? {
         guard let surface = sideTasks.first(where: { $0.id == id })?.taskSurface, let spec = surface.apiData,
             action.kind == .remote, let operation = action.operation,
             ["update", "refresh", "swap"].contains(operation),
-            Set(fields.keys).isSubset(of: Set(surface.fields)), fields.values.allSatisfy({ $0.utf8.count <= 8000 })
+            TaskValues.accepts(fields, declared: surface.fields)
         else { return nil }
         var inputs = fields
         if operation == "swap" {
@@ -90,16 +91,16 @@ extension AppModel {
             inputs[roles.from] = current[roles.to]
             inputs[roles.to] = current[roles.from]
         }
-        return refreshAPIData(id, fields: inputs, force: operation != "update", requestID: requestID)
+        return refreshAPIData(id, fields: inputs, force: operation != "update", requestID: requestID, userInitiated: requestID == nil, onApplied: onApplied)
     }
 
     @discardableResult
     func refreshAPIData(_ id: UUID, fields: [String: String] = [:], force: Bool = true, scheduled: Bool = false,
-                        requestID: UUID? = nil) -> Task<Void, Never>? {
+                        requestID: UUID? = nil, userInitiated: Bool = false, onApplied: (() -> Void)? = nil) -> Task<Void, Never>? {
         if let view = work.view(id), let artifact = work.artifact(view.selected),
             let operation = artifact.definition.actions.first(where: { $0.operation == (force ? "refresh" : "update") }) {
             if let requestID, activeRequest?.id != requestID { return nil }
-            return performWorkAction(viewID: id, action: operation.id, fields: fields)
+            return performWorkAction(viewID: id, action: operation.id, fields: fields, userInitiated: userInitiated)
         }
         guard let task = sideTasks.first(where: { $0.id == id }), var spec = task.taskSurface?.apiData else { return nil }
         if let requestID {
@@ -108,19 +109,16 @@ extension AppModel {
         guard Set(fields.keys).isSubset(of: Set((spec.inputs ?? [:]).keys)) else { return nil }
         spec = spec.updatingInputs(fields)
         dataRefreshAttempts[id] = Date()
-        // Only a successful read/calculation updates the verified snapshot. The editable
-        // live values can contain an invalid draft or belong to a superseded refresh.
         let previous = task.taskSurface?.state ?? task.liveValues ?? [:]
         let inputs = spec.inputs ?? [:]
         taskActionJobs.removeValue(forKey: id)?.cancel()
-        let ticket = beginTaskRevision(id, .execution)
+        let ticket = beginTaskRevision(id, .execution, userTitle: userInitiated ? task.title : nil)
         guard let index = sideTasks.firstIndex(where: { $0.id == id }) else { return nil }
+        if !scheduled { sideTasks[index].automaticRefreshPaused = nil }
         sideTasks[index].taskSurface?.apiData = spec
         let changed = inputs.contains { previous[$0.key] != $0.value }
         var display = previous
         if changed {
-            // Keep the last verified identity recognizable while new values are
-            // pending. Commit the new identity and its result together below.
             for key in spec.keys where key != spec.card?.displayNameKey { display[key] = "—" }
             for key in ["sourceDate", "sourceDateDisplay", "sourceChecked", "weatherSampleTime"] { display[key] = "" }
         }
@@ -137,7 +135,7 @@ extension AppModel {
             sideTasks[index].dataIssue = nil
             sideTasks[index].status = "Input needed"
             taskRevisions.finish(ticket)
-            persistSideTasks()
+            commitDataChanges()
             return nil
         }
         let cached = !force && apiData.canReuse(spec, state: previous, fetchedAt: task.dataUpdatedAt)
@@ -178,7 +176,8 @@ extension AppModel {
                 sideTasks[i].dataIssue = nil
                 sideTasks[i].status = "Ready"
                 resolveTaskIssue(id, source: .data)
-                persistSideTasks()
+                commitDataChanges()
+                onApplied?()
             } catch is CancellationError {} catch {
                 guard accepts(ticket), let i = sideTasks.firstIndex(where: { $0.id == id }) else { return }
                 if let failure = error as? SourceReadFailure, let status = failure.accessStatus {
@@ -195,7 +194,7 @@ extension AppModel {
                     sideTasks[i].dataIssue = changed ? "Couldn’t verify the new inputs." : "Couldn’t update the source. Showing the last checked result."
                     sideTasks[i].status = "Update unavailable"
                 }
-                persistSideTasks()
+                commitDataChanges()
             }
         }
         return taskActionJobs[id]

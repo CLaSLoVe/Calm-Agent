@@ -3,8 +3,8 @@ import Network
 
 @MainActor
 final class LocalBridge {
-    // Temporarily unavailable until external tabs can be isolated per task.
     static let browserPairingEnabled = false
+    private var rpcRun: RequestRun?
     unowned let model: AppModel
     let port: UInt16 = 19243
     private(set) var token = ""
@@ -66,6 +66,7 @@ final class LocalBridge {
         } catch { model.bridgeStatus = "Could not start local service." }
     }
     func stop() {
+        resetRPC()
         listener?.cancel()
         listener = nil
         heartbeat?.invalidate()
@@ -171,12 +172,6 @@ final class LocalBridge {
             return ["ok": true]
         }
         guard path == "/rpc", let name = input["tool"] as? String else { throw AppError.message("Unknown endpoint.") }
-        guard
-            !["calendar_create", "calendar_clarify", "timer_start", "run_code", "write_document", "present_ui", "reuse_saved_ui"]
-                .contains(name)
-        else {
-            throw AppError.message("Task execution must be requested through Orvlet's input window or task controls.")
-        }
         if name == "state" {
             return [
                 "collapsed": model.collapsed, "components": model.surface.components.map { $0.kind.rawValue },
@@ -184,8 +179,37 @@ final class LocalBridge {
                 "browserConnected": model.browserConnected,
             ]
         }
-        // Each authenticated RPC is a distinct command, not another round of the app's active request.
-        return try await model.agent.execute(name, input["arguments"] as? [String: Any] ?? [:], requestScoped: false)
+        guard let tool = AgentToolName(rawValue: name), tool.capability.bridgeEnabled else {
+            throw AppError.message("Task execution must be requested through Ferrila's input window or task controls.")
+        }
+        guard model.browserRun == nil else { throw AppError.message("The Ferrila browser is busy.") }
+        if let page = rpcRun?.context?.pageID, page != model.browser.id {
+            resetRPC()
+        }
+        if tool.capability.access == .observedPage, rpcRun?.context?.pageID == nil {
+            throw AppError.message("Observe the current page before acting on it.")
+        }
+        if tool == .navigate || tool == .restore { resetRPC() }
+        let run = rpcRun ?? RequestRun(model: model)
+        rpcRun = run
+        model.browserRun = run
+        defer {
+            if model.browserRun === run { model.browserRun = nil }
+            if tool == .finish, rpcRun === run { resetRPC() }
+        }
+        if run.context == nil {
+            run.context = TaskRequestContext(input: "", receivedAt: Date(), startPolicy: model.settings.taskStartPolicy)
+        }
+        if tool == .observe { run.context?.sourceCandidateID = model.browser.id }
+        return try await RequestRun.$current.withValue(run) {
+            try await DecisionLimit.$budget.withValue(DecisionLimit.Budget()) {
+                try await run.agent.execute(name, input["arguments"] as? [String: Any] ?? [:], requestScoped: false)
+            }
+        }
+    }
+    private func resetRPC() {
+        rpcRun?.agent.stop()
+        rpcRun = nil
     }
     func reply(_ connection: NWConnection, _ status: Int, _ object: [String: Any]) {
         let data = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)

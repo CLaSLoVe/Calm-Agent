@@ -5,14 +5,15 @@ import WebKit
 struct SourceNavigationBar: View {
     @Environment(\.openURL) private var openExternalURL
     @ObservedObject var model: AppModel
+    var taskBrowser: BrowserController? = nil
     @State private var address: URL?
     @State private var canGoBack = false
     @State private var canGoForward = false
     @State private var error: String?
     @State private var focused = false
 
-    private var browser: BrowserController? { model.visibleSourceBrowser }
-    private var web: WKWebView? { model.visibleHandoff?.webView ?? browser?.webView }
+    private var browser: BrowserController? { taskBrowser ?? model.visibleSourceBrowser }
+    private var web: WKWebView? { taskBrowser?.webView ?? model.visibleHandoff?.webView ?? browser?.webView }
     private var currentAddress: URL? {
         if let page = browser?.systemPage { return page.currentURL }
         return web?.url
@@ -43,16 +44,25 @@ struct SourceNavigationBar: View {
                 if #available(macOS 15.4, *) { BrowserExtensionMenu(host: model.extensions, web: web) }
             }
             WebAddressField(address: AppModel.externalPageURL(address)?.absoluteString ?? "",
-                            focusRequest: model.addressFocusRequest, editing: { editing in
+                            focusRequest: taskBrowser == nil ? model.addressFocusRequest : 0, editing: { editing in
                 focused = editing
-                model.editingWebAddress = editing
+                if taskBrowser == nil { model.editingWebAddress = editing }
             }, submit: submit)
                 .padding(.horizontal, 6).frame(maxWidth: .infinity).frame(height: 19)
                 .background(.primary.opacity(focused ? 0.07 : 0.035), in: RoundedRectangle(cornerRadius: 5))
             Button {
-                guard let url = AppModel.externalPageURL(currentAddress), let source = model.visibleWindowPlayer else { return }
+                guard let url = AppModel.externalPageURL(currentAddress), let source = taskBrowser?.windowPlayer ?? model.visibleWindowPlayer else { return }
                 openExternalURL(url) { accepted in
-                    if accepted { Task { await model.didOpenExternally(url, source: source) } }
+                    if accepted {
+                        Task {
+                            if let taskBrowser {
+                                guard await source.mediaState() == .playing, !taskBrowser.disposed,
+                                      source.address == url else { return }
+                                taskBrowser.setUserPlaybackPaused(true, origin: "external_open")
+                                await taskBrowser.applyPlaybackPolicy()
+                            } else { await model.didOpenExternally(url, source: source) }
+                        }
+                    }
                     else { error = "The default browser could not open this address." }
                 }
             } label: {
@@ -69,7 +79,7 @@ struct SourceNavigationBar: View {
             canGoBack = history.0
             canGoForward = history.1
         }
-        .onDisappear { if focused { model.editingWebAddress = false } }
+        .onDisappear { if focused && taskBrowser == nil { model.editingWebAddress = false } }
         .alert("Web address", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK") { error = nil }
         } message: { Text(error ?? "") }

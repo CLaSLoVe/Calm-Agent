@@ -4,7 +4,7 @@
 
 <p align="center">A new paradigm for human–agent interaction.</p>
 
-<p align="center">macOS · <a href="https://github.com/CLaSLoVe/Orvlet/releases/download/v1.13.0/Ferrila-WebKit-1.13.0-macOS-20261210-140614.zip">Download for Mac</a> · <a href="https://claslove.github.io/Orvlet/">Watch the demo · 2:05</a> · <a href="#get-started">Get started</a> · <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center">macOS · <a href="https://github.com/CLaSLoVe/Calm-Agent/releases/download/v1.14.4/Ferrila-WebKit-1.14.4-55.zip">Download for Mac</a> · <a href="https://claslove.github.io/Orvlet/">Watch the demo · 2:05</a> · <a href="#get-started">Get started</a> · <a href="README.zh-CN.md">简体中文</a></p>
 
 ## Turn one sentence into an interactive desktop card
 

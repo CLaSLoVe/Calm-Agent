@@ -29,7 +29,7 @@ final class AdBlocker {
             model.adBlockingError = nil
         } catch {
             if model.settings.blockAds {
-                model.adBlockingError = "Ad blocking could not start. Try reopening Orvlet."
+                model.adBlockingError = "Ad blocking could not start. Try reopening Ferrila."
             }
         }
     }

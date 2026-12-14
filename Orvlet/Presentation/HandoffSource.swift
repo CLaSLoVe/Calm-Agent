@@ -2,7 +2,6 @@ import Combine
 import SwiftUI
 import WebKit
 
-/// A source opened by the person, inside the side screen. This view has no agent script bridge.
 @MainActor
 final class HandoffSource: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
     private let adBlocker = AdBlocker()

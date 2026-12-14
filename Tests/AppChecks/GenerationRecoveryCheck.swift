@@ -10,6 +10,83 @@
 
     @MainActor
     enum GenerationRecoveryCheck {
+        static let code =
+                "const x=Number(input.value); if(!Number.isFinite(x))throw Error('Enter a number'); return {state:{result:String(x*2)}};"
+        static var spec: [String: Any] { [
+                "title": "Scale", "state": ["value": "3", "result": ""], "fields": ["value"],
+                "markup": [
+                    "html":
+                        "<input data-field='value'><button data-action='calculate'>Calculate</button><span data-bind='result'></span>",
+                    "compactHTML": "<span data-bind='result'></span>", "css": "", "height": 150,
+                ],
+                "actions": [["id": "calculate", "kind": "code", "code": code]],
+                "checks": [["action": "calculate", "input": ["value": "5"], "expected": ["result": "10"]]],
+                "initialize": "calculate", "complete": true,
+            ] }
+
+        static func program() async throws -> [String] {
+            let trial = FreshExperiment()
+            defer { trial.finish() }
+            let model = trial.model
+            model.settings.autoAdapt = false
+            model.settings.interfaceLanguage = "English"
+            model.settings.messageSound = .silent
+            var checks = [String]()
+            func check(_ ok: Bool,_ label: String) throws {
+                guard ok else { throw AppError.message(label) }
+                checks.append(label)
+            }
+            model.agent.interpretationOverride = { _ in
+                RequestIntent(kind:.general, behavior:.interactive, route:.local)
+            }
+            // The planner sees only tool responses. It must follow the host's revision
+            // handles and receives no artificial run receipt or fixture-backed artifact.
+            var iteration = 0
+            var previous = ""
+            let before = Set(model.work.snapshot.artifacts.keys)
+            model.agent.completionOverride = { turns in
+                iteration += 1
+                @MainActor func call(_ name: String, _ args: [String:Any]) -> [String:Any] {
+                    ["tool_calls":[RequestStep(tool:name,arguments:JSONText.encode(args)).call]]
+                }
+                if iteration == 1 {
+                    return call("develop",["code":"console.log(input.value); throw Error('draft failed')",
+                        "cases":[["input":["value":"7"],"expected":["state":["result":"14"]]],
+                                 ["input":["value":"-1"],"expected":["state":["result":"-2"]]]]])
+                }
+                guard let wire = turns.last(where: { $0["role"] as? String == "tool" })?["content"] as? String,
+                      let report = try JSONSerialization.jsonObject(with:Data(wire.utf8)) as? [String:Any],
+                      let base = report["base"] as? String, base != previous,
+                      let observations = report["observations"] as? [[String:Any]], observations.count == 2 else {
+                    throw AppError.message("No observed program revision at step \(iteration)")
+                }
+                previous = base
+                try check(Set(model.work.snapshot.artifacts.keys) == before && model.agent.lastToolVerification == nil,
+                          "Scratch step \(iteration) produced no permanent result or completion")
+                if iteration == 2 {
+                    try check((observations[0]["console"] as? [String]) == ["7"] && observations[0]["error"] != nil,
+                              "Thrown code returns worker diagnostics and actual console output")
+                    try check((try? model.agent.programs.resolve("run_code",["code":base])) == nil,"Broken program cannot run as a final delivery")
+                    return call("develop",["base":base,"code":code.replacingOccurrences(of:"x*2",with:"x*3")])
+                }
+                if iteration == 3 {
+                    try check(report["program"] == nil && wire.contains("21"),"A wrong value is observable and cannot be promoted")
+                    return call("develop",["base":base,"find":"x*3","replace":"x*2"])
+                }
+                guard iteration == 4, let handle = report["program"] as? String else { throw AppError.message("No deployable revision") }
+                var card = spec
+                card["actions"] = [["id":"calculate","kind":"code","code":handle]]
+                return call("present_ui",card)
+            }
+            _ = try await model.agent.run("Create a scale tool from a program")
+            let published = model.sideTasks.first { $0.id == model.agent.activeTaskID }
+            try check(iteration == 4 && published?.state["result"] == "6" && published?.taskSurface?.actions.first?.code == code,
+                      "Only the tested function ships, executed with fresh input instead of probe values")
+            try check((try? model.agent.programs.resolve("write_document",["code":previous])) == nil,
+                      "Program handles expire at request completion")
+            return checks
+        }
+
         static func run() async throws -> [String] {
             var checks: [String] = []
             func check(_ value: Bool, _ label: String) throws {
@@ -24,19 +101,6 @@
             model.persistHistory = false
             model.settings.autoAdapt = false
             defer { model.browser.dispose() }
-            let code =
-                "const x=Number(input.value); if(!Number.isFinite(x))throw Error('Enter a number'); return {state:{result:String(x*2)}};"
-            let spec: [String: Any] = [
-                "title": "Scale", "state": ["value": "3", "result": ""], "fields": ["value"],
-                "markup": [
-                    "html":
-                        "<input data-field='value'><button data-action='calculate'>Calculate</button><span data-bind='result'></span>",
-                    "compactHTML": "<span data-bind='result'></span>", "css": "", "height": 150,
-                ],
-                "actions": [["id": "calculate", "kind": "code", "code": code]],
-                "checks": [["action": "calculate", "input": ["value": "5"], "expected": ["result": "10"]]],
-                "initialize": "calculate", "complete": true,
-            ]
             for exploration in ["throw Error('Exploration failed');", "return {state:{value:'999',result:'999'}};"] {
                 model.agent.interpretationOverride = { _ in
                     var intent = RequestIntent(kind: .general, behavior: .interactive, route: .local)
@@ -81,8 +145,7 @@
             }
             _ = try await model.agent.run("Create a scale tool")
             try check(repairTurns == 3 && model.agent.lastToolVerification != nil, "A failed changed-input check is repaired without resending the card or handler")
-            // Replay a wire-format form: top-level component keys, numeric assertions and
-            // a long compact reading. Repair exactly the field path returned by the host.
+            // A long reading is a layout concern and must not cause a second model turn.
             var glanceTurns = 0
             let longValue = "This expanded reading is much too long for the capsule"
             model.agent.completionOverride = { turns in
@@ -96,38 +159,32 @@
                     definition["form"] = ["inputs": [["key": "value", "label": "Value", "kind": "number"]],
                                           "outputs": [["key": "result", "label": "Result"]]]
                     definition["title"] = "North Pier water level"
-                    definition["compactSubject"] = "Water level in cm"
+                    definition["compactSubject"] = "Pier A"
                     definition["compactKey"] = "summary"
                     definition["state"] = ["value": 3, "summary": longValue]
                     definition["checks"] = [["action": "calculate", "input": ["value": 5], "expected": ["result": 10]]]
                     step = RequestStep(tool: "present_ui", arguments: JSONText.encode(definition))
-                case 3:
-                    try check(turns.contains { ($0["content"] as? String)?.contains("$.form.compactKey") == true },
-                              "Overflow identifies the repairable compact field in its form")
-                    step = RequestStep(tool: "repair_step", arguments: JSONText.encode(["changes": ["$.form.compactKey": "result"]]))
-                default: throw AppError.message("Unexpected extra model call during compact-field repair")
+                default: throw AppError.message("Unexpected model retry for a long reading")
                 }
                 return ["tool_calls": [step.call]]
             }
-            _ = try await model.agent.run("Create a scale tool with a short glance")
+            _ = try await model.agent.run("Create a scale tool with a separate summary")
             let corrected = model.sideTasks.first { $0.id == model.agent.activeTaskID }
-            try check(glanceTurns == 3 && corrected?.state["result"] == "6"
-                      && corrected?.taskSurface?.markup.compactHTML.contains("data-bind='result'") == true,
-                      "One field patch repairs the retained form and its numeric verification passes")
-            try check(corrected?.taskSurface?.markup.compactHTML.contains("data-bind='title'") == true,
-                      "A metric sharing words with the task title cannot replace the named instance")
+            try check(glanceTurns == 2 && corrected?.state["result"] == "6"
+                      && corrected?.taskSurface?.markup.compactHTML.contains("data-bind='summary'") == true && corrected?.state["summary"] == longValue,
+                      "The author-selected reading and complete saved value survive publication without a retry")
+            try check(corrected?.taskSurface?.markup.compactHTML.contains(">Pier A<") == true,
+                      "The model's distinct short name survives publication even when it differs from the full title")
             let ranking = TaskForm(inputs: [], outputs: [.init(key: "winner", label: "Winner"),
                 .init(key: "east", label: "East"), .init(key: "west", label: "West")], buttons: [],
                 compactSubject: "East / West", compactKey: "winner")
             let rankedMarkup = try ranking.markup()
-            var nameOnlyRejected = false
-            do {
-                try rankedMarkup.validateMeasuredResult(primary: "winner", subjects: ["East / West"],
-                    state: ["winner": "East", "east": "32 min", "west": "47 min"], fieldPath: "$.form.compactKey")
-            } catch let issue as ToolArgumentError { nameOnlyRejected = issue.path == "$.form.compactKey" }
-            try check(nameOnlyRejected, "An option name alone cannot summarize two measured outcomes")
-            try rankedMarkup.validateMeasuredResult(primary: "winner", subjects: ["East / West"],
-                state: ["winner": "East", "east": "Open", "west": "Closed"], fieldPath: "$.form.compactKey")
+            for state in [["winner": "East", "east": "32 min", "west": "47 min"],
+                          ["winner": "East", "east": "Open", "west": "Closed"]] {
+                try rankedMarkup.validateBindings(available: Set(state.keys))
+                try check(CardMarkup.bindingKeys(in: rankedMarkup.compactHTML) == ["winner"],
+                          "Sibling value formats cannot change a declared primary state")
+            }
             let oneOutput = try ToolContract.arguments("present_ui", [
                 "title": "Result", "state": ["result": 10], "form": ["outputs": [["key": "result", "label": "Result"]]]
             ])
@@ -157,7 +214,7 @@
                             RequestStep(
                                 tool: "finish",
                                 arguments: JSONText.encode([
-                                    "outcome": "needs_input", "reply": "Which input should this tool use?",
+                                    "outcome": "needs_input", "reply": "Which input should this tool use?", "options": [["title":"Manual","detail":"Let me enter the data"]],
                                 ])
                             ).call
                         ]
@@ -264,13 +321,9 @@
             catch let error as ToolArgumentError { missingDuration = error.path == "$.timerSeconds" }
             try check(missingDuration, "Missing timer duration identifies the repair field")
             timer.timerSeconds = 120
-            timer.timerEvidence = "2 minutes"
-            _ = try timer.validated(for: "Wait 2 minutes")
-            timer.timerEvidence = "invented phrase"
-            var invalidQuote = false
-            do { _ = try timer.validated(for: "Wait 2 minutes") }
-            catch let error as ToolArgumentError { invalidQuote = error.path == "$.timerEvidence" }
-            try check(invalidQuote, "Timer evidence still requires an exact user quote")
+            _ = try timer.validated(for: "Use the suggested duration")
+            timer.timerSeconds = 0
+            try check((try? timer.validated(for: "Use it")) == nil, "Invalid seconds fail independently of phrasing")
             let object: [String: Any] = ["title": "Reading"]
             let doubleEncoded = String(decoding: try JSONEncoder().encode(JSONText.encode(object)), as: UTF8.self)
             try check(try ToolContract.payload(doubleEncoded, tool: "present_ui")["title"] as? String == "Reading", "Extra JSON encoding is repaired at the shared tool boundary")

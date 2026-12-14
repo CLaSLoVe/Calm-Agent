@@ -11,17 +11,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         #endif
         self.init(model: AppModel())
     }
-    init(model: AppModel) { self.model = model; super.init() }
+    init(model: AppModel) {
+        self.model = model
+        super.init()
+    }
     var reminderPanel: NSPanel?
+    lazy var answerWindow = AnswerPreviewWindow(model: model)
+    private var activityStrip: UserActivityStrip?
     var panel: ShellPanel!
-    // Task details stay attached to the compact shell; command input is a separate panel.
     private var lastRevealSource: CGRect?
     private var lastOrientation: CompactLayout?
     private var wasPinned = false
     private var lastContentSize: NSSize?
     var ambientFrame: NSRect { model.shellLayout.compact }
-    // The compact strip's parking position is independent of expanded geometry.
-    // Only an intentional window move (not resizing or fitting details) moves it.
     private var compactHome: NSRect?
     private var lastShowingWeb = false
     private var outsideMonitor: Any?
@@ -31,9 +33,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     weak var settingsOwner: AppModel?
     var commandPanel: ShellPanel?
     var previousApplication: NSRunningApplication?
-    lazy var shortcut = GlobalShortcut { [weak self] in
+    private var shortcutOpenedPanel = false
+    lazy var shortcut = GlobalShortcut { [weak self] event in
         guard let self else { return }
-        self.model.selectChat(!self.model.commandPanelVisible)
+        switch event {
+        case .down:
+            shortcutOpenedPanel = !model.commandPanelVisible
+            if shortcutOpenedPanel {
+                model.selectChat(true, automatic:true)
+            } else if let display = model.pointerDisplay, let window = commandPanel, !display.owns(window.frame) {
+                shortcutOpenedPanel = true
+                placeCommandPanel(on: display)
+                if !model.isLiveTest { window.makeKeyAndOrderFront(nil) }
+                model.commandFocusRequest += 1
+            }
+        case .tap:
+            if !shortcutOpenedPanel { model.hideCommandPanel() }
+        case .hold:
+            if model.commandPanelVisible && !model.commandThinking {
+                if model.conversationHistoryVisible && model.conversationTaskID == nil { model.selectChat(true) }
+                model.voiceInput.begin()
+            }
+        case .release: model.voiceInput.end()
+        }
     }
     private var programmaticResizeCount = 0
     private var userResizeActive = false
@@ -64,7 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel = ShellPanel(
             contentRect: home,
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.title = "Orvlet"
+        panel.title = "Ferrila"
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -76,7 +98,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.delegate = self
         panel.onMoveInteraction = { [weak self] in self?.windowMoveChanged($0) }
         let hosting = NSHostingView(rootView: ContentView(model: model))
-        // The panel owns its size. Intrinsic hosting constraints otherwise fight animated shrinking.
         hosting.sizingOptions = []
         hosting.frame = NSRect(origin: .zero, size: size)
         hosting.autoresizingMask = [.width, .height]
@@ -87,8 +108,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         container.layer?.cornerCurve = .continuous
         container.addSubview(hosting)
         panel.contentView = container
+        activityStrip = UserActivityStrip(model: model)
         installDismissalMonitors()
         model.onRemindersChanged = { [weak self] in self?.presentReminders() }
+        model.onAnswerPreviewChanged = { [weak self] in self?.answerWindow.update() }
+        model.commandSubmissionDisplay = { [weak self] in
+            self?.commandPanel?.screen.map { PresentationDisplay(frame: $0.frame, visible: $0.visibleFrame) }
+        }
+        model.onPresentTask = { [weak self] display in self?.placeShell(on: display) }
         model.onParkCapsule = { [weak self] in self?.parkCapsuleInCorner() }
         model.onResize = { [weak self] size in self?.resize(to: size) }
         model.onStackOpacity = { [weak self] value in
@@ -97,10 +124,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         model.refreshStackAttention()
         model.onHide = { [weak self] in self?.showShell(false) }
-        model.onShow = { [weak self] in self?.showShell(true) }
+        model.onShow = { [weak self] in self?.showPet() }
         model.onSettings = { [weak self] in self?.showSettings() }
         model.onSetup = { [weak self] in self?.showSetup() }
-        model.onSetupModels = { [weak self] in self?.openSettings(tab: 2) }
+        model.reservedWindowFrames = { [weak self] in
+            guard let self else { return [] }
+            var frames = [self.targetShellLayout?.frame, self.compactHome].compactMap { $0 }
+            let windows: [NSWindow?] = [self.reminderPanel, self.commandPanel, self.settingsWindow, self.answerWindow.panel,
+                                        self.activityStrip?.details]
+            for case let window? in windows where window.isVisible {
+                frames.append(window.frame)
+            }
+            return frames
+        }
         model.onCommandResize = { [weak self] _ in self?.resizeCommandPanel() }
         model.onCommandPanel = { [weak self] visible, restoreFocus in
             self?.showCommandPanel(visible, restoreFocus: restoreFocus)
@@ -108,25 +144,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.onShortcutChanged = { [weak self] in self?.registerShortcut() }
         resize(to: model.windowSize)
         registerShortcut()
+        Task { [weak self] in _ = self?.model.launchableApplications() }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         #if DEBUG
             statusItem.autosaveName = DebugHarness.selected() == nil ? "OrvletMenuBar" : "OrvletTestMenuBar"
         #else
             statusItem.autosaveName = "OrvletMenuBar"
         #endif
-        // The menu is the persistent entry point, including when all task windows are closed.
         statusItem.isVisible = true
-        statusItem.button?.toolTip = "Orvlet"
-        statusItem.button?.setAccessibilityLabel("Orvlet")
+        statusItem.button?.toolTip = "Ferrila"
+        statusItem.button?.setAccessibilityLabel("Ferrila")
         let statusMark = NSImage(named: "StatusMark")
         statusMark?.isTemplate = true
-        statusMark?.accessibilityDescription = "Orvlet"
+        statusMark?.accessibilityDescription = "Ferrila"
         statusItem.button?.image = statusMark
         let menu = NSMenu()
         for (title, action, key) in [
-            ("Ask Orvlet", #selector(askOrvlet), ""), ("Show cards", #selector(showPet), ""),
+            ("Ask Ferrila", #selector(askOrvlet), ""), ("Show cards", #selector(showPet), ""),
+            (model.userText("卡片管理器", "Card Library"), #selector(showCardLibrary), ""),
             ("Settings…", #selector(showSettings), ","),
-            ("Quit Orvlet", #selector(quit), "q"),
+            ("Quit Ferrila", #selector(quit), "q"),
         ] {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
             item.target = self
@@ -150,8 +187,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         #endif
         if model.settings.blockAds { Task { _ = try? await AdBlocker.ruleList() } }
         model.start()
+        model.restoreTaskWindows()
+        model.predictionEngine.start()
         model.checkStartupReadiness()
+        #if canImport(Sparkle)
+        model.updates.start(model)
+        #endif
         if !model.visibleTasks.isEmpty { showShell(true) }
+        if !model.isLiveTest && model.needsPermissionSetup {
+            openSettings(tab: 2, configureAccess: true)
+        }
     }
 
     func restoredCompactFrame(screens: [NSRect], main: NSRect) -> NSRect {
@@ -180,7 +225,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         compactHome = corner.align(model.fullCompactSize, to: screen.insetBy(dx: 8, dy: 8))
     }
 
-    func resize(to size: NSSize, in visibleFrame: NSRect? = nil) {
+    func placeShell(on display: PresentationDisplay) {
+        guard let panel, !userMoveActive, !userResizeActive, !model.sourceIsFullscreen,
+              !(model.pinned && model.shellExpanded) else { return }
+        let home = compactHome ?? (model.shellLayout.compact.isEmpty ? panel.frame : model.shellLayout.compact)
+        guard !display.owns(home) else { return }
+        let source = NSScreen.screens.first { $0.frame.contains(NSPoint(x: home.midX, y: home.midY)) }
+        shellMotion.cancel()
+        targetShellLayout = nil
+        lastRevealSource = nil
+        compactHome = display.anchor(home, from: source?.visibleFrame)
+        resize(to: model.windowSize, in: display.visible, immediately: true)
+    }
+
+    func resize(to size: NSSize, in visibleFrame: NSRect? = nil, immediately: Bool = false) {
         guard let panel, !userResizeActive, !userMoveActive else { return }
         programmaticResizeCount += 1
         defer { programmaticResizeCount -= 1 }
@@ -189,7 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let reference = model.compactRailTucked && model.shellLayout.edge != nil ? model.shellLayout.content : home
         let center = NSPoint(x: reference.midX, y: reference.midY)
         let screen = visibleFrame ?? NSScreen.screens.first(where: { $0.frame.contains(center) })?.visibleFrame
-            ?? panel.screen?.visibleFrame ?? NSScreen.main!.visibleFrame
+            ?? panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? home
         let full = DockCorner(anchor: home, screen: screen).align(model.fullCompactSize, to: home)
         let parked = ShellLayout.place(anchor: full, content: nil, orientation: model.settings.compactLayout, screen: screen).compact
         compactHome = parked
@@ -197,7 +255,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var layout = ShellLayout.place(anchor: parked, content: requested,
                                        orientation: model.settings.compactLayout, screen: screen)
         if requested == nil && model.stackDimmed {
-            // Crop the window around the resting tasks. Their layout stays in the full strip.
             layout.frame = NSRect(x: parked.maxX - compact.width, y: parked.minY,
                                   width: compact.width, height: compact.height)
             if model.ambientTasks.count == 1 {
@@ -214,7 +271,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
            target.edge == layout.edge, target.corner == layout.corner,
            target.frame.width <= screen.width - 16, target.frame.height <= screen.height - 16,
            target.compact.size == parked.size, (target.compactViewport != nil) == model.compactRailTucked {
-            // A refresh after live resize must keep the exact frame the person released.
             layout = target.fitting(screen)
         }
         if layout.edge != nil && (!shellMotion.isRunning || model.shellLayout.edge == nil) {
@@ -242,14 +298,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let start = model.shellLayout
             targetShellLayout = layout
             var duration =
-                model.motionReduced || !panel.isVisible || (stayingPinned && !shellMotion.isRunning)
+                immediately || model.motionReduced || !panel.isVisible || (stayingPinned && !shellMotion.isRunning)
                 ? 0 : (layout.edge == nil ? CalmMotion.collapse : CalmMotion.expand)
+            if layout.edge != nil, model.selectedSideTask?.reading != nil { duration = min(duration, 0.22) }
             if let reveal = start.reveal, (layout.edge == nil || layout.edge == start.edge) && layout.compactViewport == nil {
                 let remaining = layout.edge == nil ? reveal.fraction : 1 - reveal.fraction
                 duration *= sqrt(max(0, min(1, remaining)))
             }
-            // AppKit enforces minSize immediately. Install the webpage minimum once the
-            // transition lands so opening from a small card has no initial size jump.
             panel.minSize = NSSize(width: 44, height: 30)
             let source = lastRevealSource
             if duration > 0 { applyShellLayout(layout.transitioning(from: start, progress: 0, source: source)) }
@@ -269,9 +324,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         programmaticResizeCount += 1
         defer { programmaticResizeCount -= 1 }
         if panel.frame != layout.frame { panel.setFrame(layout.frame, display: true) }
-        // AppKit rounds animated window frames to screen pixels. Track the
-        // actual frame so a subsequent user drag cannot accumulate that rounding
-        // error into the compact anchor (one pixel per interrupt otherwise).
         var displayed = layout
         displayed.frame = panel.frame
         if model.shellLayout != displayed { model.shellLayout = displayed }
@@ -316,7 +368,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             shellMotion.cancel()
             if moveInterruptedAnimation { targetShellLayout = nil }
         } else {
-            // AppKit may deliver the last move notification after mouse-up.
             synchronizeWindowMove()
             saveCompactHome()
             moveInterruptedAnimation = false
@@ -354,7 +405,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !model.menuTracking, !model.sourceIsFullscreen else { return }
         if model.commandPanelVisible {
             if commandPanel?.frame.contains(point) == true { return }
-            model.selectChat(false, restoreFocus: false)
+            if model.commandThinking {
+                previousApplication = nil
+                return
+            }
+            model.hideCommandPanel(restoreFocus: false)
         }
         guard !panel.frame.contains(point) else { return }
         model.taskShelfVisible = false
@@ -368,26 +423,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let self else { return }
                 if event.type == .leftMouseUp {
                     self.panel.moveInteraction(false)
+                    self.model.predictionEngine.scheduleAnticipation()
                     return
                 }
                 WindowDragArea.DragView.cancelPendingClicks()
                 guard !self.model.isLiveTest else { return }
                 self.dismissDetails(at: NSEvent.mouseLocation)
+                self.model.predictionEngine.leaveTask()
             }
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [
-            .leftMouseDown, .rightMouseDown, .leftMouseUp, .keyDown,
+            .leftMouseDown, .rightMouseDown, .leftMouseUp, .keyDown, .scrollWheel,
         ]) {
             [weak self] event in
             guard let self else { return event }
+            if self.answerWindow.owns(event.window) {
+                if event.type == .keyDown, event.keyCode == 53 {
+                    self.model.dismissAnswerPreview()
+                    return nil
+                }
+                return event
+            }
+            if let window = event.window, event.type == .scrollWheel || event.type == .keyDown || event.type == .leftMouseDown {
+                if window === self.panel, !self.model.collapsed, !self.model.taskShelfVisible,
+                   let id = self.model.selectedTaskID, let content = window.contentView,
+                   self.model.shellLayout.localVisibleContent.contains(NSPoint(x: event.locationInWindow.x,
+                       y: content.bounds.height - event.locationInWindow.y)),
+                   event.locationInWindow.y < content.bounds.height - 32 {
+                    self.model.recordPanelInteraction(id)
+                } else if let id = self.model.detachedIDs.first(where: { self.model.floatingWindows.panel(for: $0) === window }),
+                          event.locationInWindow.y < window.frame.height - 36 {
+                    self.model.recordPanelInteraction(id)
+                }
+            }
+            if event.type == .scrollWheel { return event }
             if event.type == .leftMouseUp {
                 self.panel.moveInteraction(false)
                 return event
             }
-            // A second click, another control, Escape or an outside action owns
-            // the next interaction; never replay a delayed click after it.
             WindowDragArea.DragView.cancelPendingClicks()
             if event.type == .keyDown {
+                if event.window === self.commandPanel, self.model.commandThinking {
+                    if event.keyCode == 53 { self.model.cancelDialogue(); return nil }
+                    let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+                    if !event.modifierFlags.contains(.command) || ["v", "x", "z"].contains(key) { return nil }
+                }
+                if event.window === self.commandPanel, let editor = event.window?.firstResponder as? NSTextView,
+                    editor.hasMarkedText() { return event }
+                if self.handleAttachmentKey(event, from: .general) { return nil }
+                if event.window === self.commandPanel && event.keyCode == 53 {
+                    if self.model.inspectedDraftAttachment != nil {
+                        self.model.inspectedDraftAttachment = nil
+                        return nil
+                    }
+                    if self.model.voiceInput.active { self.model.voiceInput.cancel(); return nil }
+                }
                 if event.window === self.panel && event.keyCode == 53 {
                     if self.model.sourceIsFullscreen { self.model.activeWindowPlayer?.exit(); return nil }
                     if self.model.editingWebAddress { return event }
@@ -397,27 +487,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     event.modifierFlags.intersection([.command, .control, .option, .shift]) == .option,
                     let editor = input.firstResponder as? NSTextView, editor.isEditable, !editor.hasMarkedText()
                 {
-                    if !event.isARepeat { self.model.sendCommand(forceNewTask: true) }
+                    if !event.isARepeat && !self.model.voiceInput.active { self.model.sendCommand(forceNewTask: true) }
                     return nil
                 }
-                if event.window === self.commandPanel,
-                    event.keyCode == 53
-                        || (event.charactersIgnoringModifiers?.lowercased() == "w"
-                            && event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command)
-                {
-                    self.model.selectChat(false)
-                    return nil
-                }
-                if event.window === self.panel, event.charactersIgnoringModifiers?.lowercased() == "w",
-                    event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command
-                {
-                    if self.model.taskShelfVisible {
-                        self.model.taskShelfVisible = false
-                    } else if !self.model.collapsed, let id = self.model.selectedTaskID {
-                        self.model.closeTaskTool(id)
-                    } else {
-                        self.model.hide()
-                    }
+                if event.window === self.commandPanel, event.keyCode == 53 {
+                    self.model.discardCommandPanel()
                     return nil
                 }
                 if event.keyCode == 53, event.window === self.panel,
@@ -435,11 +509,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return nil
                 }
             } else {
-                if self.model.commandPanelVisible && event.window !== self.commandPanel {
-                    self.model.selectChat(false, restoreFocus: false)
+                if self.activityStrip?.owns(event.window) == true { return event }
+                if self.model.commandPanelVisible && event.window !== self.commandPanel && !self.model.commandThinking {
+                    self.model.hideCommandPanel(restoreFocus: false)
                 }
                 if event.window !== self.panel && event.window !== self.commandPanel {
                     self.dismissDetails(at: NSEvent.mouseLocation)
+                    self.model.predictionEngine.leaveTask()
                 }
             }
             return event
@@ -479,6 +555,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         targetShellLayout = layout
     }
 
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        guard finishedLaunching, !model.isLiveTest, let display = model.pointerDisplay else { return }
+        answerWindow.update()
+        defer { activityStrip?.update() }
+        let screens = NSScreen.screens
+        if let window = commandPanel, model.commandPanelVisible {
+            if screens.contains(where: { $0.frame.intersects(window.frame) }) {
+                resizeCommandPanel()
+            } else {
+                placeCommandPanel(on: display)
+            }
+        }
+        if let panel, !screens.contains(where: { $0.frame.intersects(panel.frame) }) {
+            resize(to: model.windowSize, in: display.visible, immediately: true)
+        }
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard model.systemBrowserHost.isRunning || NativeChromium.running else { return .terminateNow }
         Task {
@@ -490,15 +583,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return .terminateLater
     }
     func applicationWillTerminate(_ notification: Notification) {
+        model.taskRuntime.stopAll()
         saveCompactHome()
         model.stopReminderRepeats()
+        model.voiceInput.cancel()
         model.stopReminderSound()
         if let outsideMonitor { NSEvent.removeMonitor(outsideMonitor) }
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
         model.readinessTask?.cancel()
         model.connectionCheckTask?.cancel()
         model.saveSession(force: true)
-        model.persistSideTasks()
+        model.commitTaskChanges()
         model.handoffSource?.close()
         for browser in model.liveBrowsers { browser.dispose() }
         model.systemBrowserHost.stop()
@@ -509,13 +604,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.shortcutStatus =
             shortcut.register(model.settings.shortcut) ? "Ready" : "Shortcut is in use. Choose another combination."
     }
+    @objc func showCardLibrary() { model.showCardLibrary() }
     @objc func askOrvlet() { model.selectChat(true) }
     @objc func openNativeAddress() { model.requestAddress() }
     private func makeCommandPanel() -> ShellPanel {
         let window = ShellPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 440, height: model.commandWindowHeight),
+            contentRect: NSRect(x: 0, y: 0, width: CommandBarLayout.width, height: model.commandWindowHeight),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        window.title = "Ask Orvlet"
+        window.title = "Ask Ferrila"
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = true
@@ -530,53 +626,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.contentView = hosting
         return window
     }
-    func resizeCommandPanel() {
-        guard let window = commandPanel else { return }
-        let screen = window.screen?.visibleFrame ?? NSScreen.main!.visibleFrame
+    func resizeCommandPanel(in bounds: NSRect? = nil) {
+        guard let window = commandPanel, model.commandPanelVisible || !commandFade.isRunning else { return }
+        guard let screen = bounds ?? window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame else { return }
         let height = min(model.commandWindowHeight, screen.height - 32)
-        let frame = NSRect(
-            x: min(max(window.frame.minX, screen.minX + 16), screen.maxX - 440 - 16),
-            y: min(max(window.frame.maxY - height, screen.minY + 16), screen.maxY - height - 16), width: 440,
-            height: height)
-        guard targetCommandFrame != frame || (!commandResize.isRunning && window.frame != frame) else { return }
-        targetCommandFrame = frame
+        let width = min(CommandBarLayout.width, screen.width - 32)
         let start = window.frame
-        commandResize.run(
-            duration: model.motionReduced || !window.isVisible ? 0 : CalmMotion.expand, window: window,
-            update: { t in
-                window.setFrame(CalmMotion.blend(start, frame, t), display: true)
-            })
+        let frame = NSRect(x: min(max(start.minX, screen.minX + 16), screen.maxX - width - 16),
+                           y: min(max(start.maxY - height, screen.minY + 16), screen.maxY - height - 16),
+                           width: width, height: height)
+        guard targetCommandFrame != frame || (!commandResize.isRunning && start != frame) else { return }
+        targetCommandFrame = frame
+        let immediate = model.motionReduced || !window.isVisible || model.composerMarked || model.commandThinking
+        commandResize.run(duration: immediate ? 0 : 0.15, window: window) { t in
+            window.setFrame(CalmMotion.blend(start, frame, t), display: true)
+        }
     }
+
+    func placeCommandPanel(on display: PresentationDisplay, fresh: Bool = false) {
+        guard let window = commandPanel else { return }
+        if fresh || !display.owns(window.frame) {
+            commandResize.cancel()
+            targetCommandFrame = nil
+            let size = NSSize(width: CommandBarLayout.width, height: model.commandWindowHeight)
+            window.setFrame(display.commandFrame(size: size), display: true)
+        }
+        resizeCommandPanel(in: display.visible)
+        if model.collapsed { placeShell(on: display) }
+    }
+
     func showCommandPanel(_ visible: Bool, restoreFocus: Bool = true) {
         if visible {
-            if previousApplication == nil { previousApplication = NSWorkspace.shared.frontmostApplication }
+            if restoreFocus && previousApplication == nil { previousApplication = NSWorkspace.shared.frontmostApplication }
             let fresh = commandPanel == nil
             if fresh { commandPanel = makeCommandPanel() }
             guard let window = commandPanel else { return }
-            let screen =
-                NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })?.visibleFrame
-                ?? NSScreen.main!.visibleFrame
-            if fresh || !NSScreen.screens.contains(where: { window.frame.intersects($0.visibleFrame) }) {
-                window.setFrameOrigin(
-                    NSPoint(
-                        x: screen.midX - window.frame.width / 2,
-                        y: screen.midY + screen.height * 0.12 - window.frame.height / 2))
-            }
+            // A pending dismissal must not order out the restored panel.
+            commandFade.cancel()
+            if window.ignoresMouseEvents || !window.isVisible { commandResize.cancel(); targetCommandFrame = nil }
             model.commandPanelVisible = true
             model.chatVisible = true
-            resizeCommandPanel()
+            if (fresh || restoreFocus), let display = model.pointerDisplay {
+                placeCommandPanel(on: display, fresh: fresh)
+            } else {
+                resizeCommandPanel()
+            }
+            #if DEBUG
+            if model.isLiveTest {
+                window.alphaValue = 0
+                window.ignoresMouseEvents = true
+                window.orderBack(nil)
+                return
+            }
+            #endif
             if !window.isVisible { window.alphaValue = 0 }
             window.ignoresMouseEvents = false
-            window.makeKeyAndOrderFront(nil)
-            fade(window, to: 1, using: commandFade, duration: CalmMotion.content)
-            model.commandFocusRequest += 1
+            window.revealCommand(takingFocus: restoreFocus)
+            fade(window, to: 1, using: commandFade, duration: 0.12)
+            if restoreFocus { model.commandFocusRequest += 1 }
         } else {
             model.commandPanelVisible = false
             model.chatVisible = false
             if let window = commandPanel {
                 window.ignoresMouseEvents = true
                 window.resignKey()
-                fade(window, to: 0, using: commandFade, duration: CalmMotion.content) { window.orderOut(nil) }
+                commandResize.cancel()
+                targetCommandFrame = nil
+                fade(window, to: 0, using: commandFade, duration: window.isVisible ? 0.12 : 0) {
+                    window.orderOut(nil)
+                }
             }
             if restoreFocus, let previousApplication,
                 previousApplication.processIdentifier != ProcessInfo.processInfo.processIdentifier
@@ -587,13 +705,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc func showPet() { showShell(true) }
+    @objc func showPet() {
+        if let display = model.pointerDisplay { placeShell(on: display) }
+        showShell(true)
+    }
     @objc func quit() { NSApp.terminate(nil) }
     func showSetup(for previewModel: AppModel? = nil) {
-        openSettings(tab: 3, for: previewModel)
+        (previewModel ?? model).showPermissionsOnOpen = true
+        openSettings(tab: 2, for: previewModel)
     }
     @objc func showSettings() { openSettings(tab: 0) }
-    func openSettings(tab: Int, for previewModel: AppModel? = nil) {
+    func openSettings(tab: Int, for previewModel: AppModel? = nil, configureAccess: Bool = false) {
         let owner = previewModel ?? model
         let ownerChanged = settingsOwner !== owner
         settingsOwner = owner
@@ -602,15 +724,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let window = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 520, height: 710),
                 styleMask: [.titled, .closable], backing: .buffered, defer: false)
-            window.title = "Orvlet Settings"
+            window.title = "Ferrila Settings"
             window.delegate = self
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: SettingsView(model: owner, initialTab: tab))
             window.center()
             settingsWindow = window
         }
         if let window = settingsWindow, !window.isVisible || ownerChanged {
-            window.contentView = NSHostingView(rootView: SettingsView(model: owner, initialTab: tab))
+            if configureAccess {
+                window.contentView = NSHostingView(rootView: DailyPermissionSetup(model: owner) { [weak window] in
+                    window?.close()
+                })
+            } else {
+                window.contentView = NSHostingView(rootView: SettingsView(model: owner, initialTab: tab))
+            }
         }
         NSApp.activate(ignoringOtherApps: true)
         if let window = settingsWindow {

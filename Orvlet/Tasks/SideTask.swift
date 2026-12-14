@@ -25,7 +25,6 @@ struct CapsuleAction {
 }
 
 extension CapsuleAction {
-    /// The shortcut and its six-point gap share a 108-point capsule with the text.
     var textWidth: CGFloat { 102 - buttonWidth }
 
     var buttonWidth: CGFloat {
@@ -39,6 +38,18 @@ struct SideTask: Identifiable, Codable {
     var id = UUID()
     var kind: SideTaskKind
     var title: String
+    var reading: ReadingContent? = nil
+    var scratchpad: Scratchpad?
+    var conversationOnly: Bool?
+    var attachmentCollection: Bool?
+    var clipboardOrder: ClipboardOrder?
+    var collectionDesign: CollectionDesign?
+    var gallery: CollectionDesign? { attachmentCollection == true ? collectionDesign ?? CollectionDesign() : nil }
+    var isRetainedCard: Bool { kind != .result || attachmentCollection == true || reading?.references != nil }
+    var showsAttachmentTray: Bool?
+    var offersAttachmentTray: Bool { showsAttachmentTray == true || taskSurface?.attachmentTray == true }
+    var firstInteractionSucceeded: Bool?
+    var awaitingInteractionRecovery: Bool?
     var terminalLabel: String? = nil
     var detail = ""
     var status = ""
@@ -48,8 +59,10 @@ struct SideTask: Identifiable, Codable {
     var taskSurface: TaskSurface? = nil
     var artifactIDs: [UUID]? = nil
     var workFile: WorkFile? = nil
+    var codexWorkspaceID: UUID? = nil
     var runtimeState: TaskRuntimeState? = nil
     var resumeOnHistoryRestore: Bool? = nil
+    var automaticRefreshPaused: Bool?
     var dataUpdatedAt: Date? = nil
     var dataIssue: String? = nil
     var created = Date()
@@ -64,13 +77,12 @@ struct SideTask: Identifiable, Codable {
     var finished = false
     var muted: Bool? = nil
     var musicQueue: MusicQueue? = nil
-    // nil is a legacy or ordinary web task. Music requests record their session policy here.
     var musicSessionRole: MusicSessionRole? = nil
     var playing = false
     var hasMedia = false
     var mediaPrimary: Bool? = nil
-    var listening: Bool? = nil  // Verified task intent survives transient player/ad DOM changes.
-    var prefersSource: Bool? = nil  // Watching/browsing may explicitly prefer the source.
+    var listening: Bool? = nil
+    var prefersSource: Bool? = nil
     var liveValues: [String: String]? = nil
     var isMediaTask: Bool {
         kind == .web && (listening == true || (mediaPrimary != false && (plan?.hasMediaControls == true)))
@@ -86,8 +98,6 @@ struct SideTask: Identifiable, Codable {
                 prefersSource = nil
             }
         }
-        // Primary media is a page capability, not a requirement on generated bindings.
-        // Keep the established role across hidden/replaced players on the same page.
         if primary == true { mediaPrimary = true } else if mediaPrimary != true, let primary { mediaPrimary = primary }
     }
     var interfaceIssue: String? = nil
@@ -101,8 +111,8 @@ struct SideTask: Identifiable, Codable {
         case .web: return isMediaTask ? "music.note" : "globe"
         case .timer: return "timer"
         case .calendar: return "calendar"
-        case .workspace: return "square.grid.2x2"
-        case .result: return "text.bubble"
+        case .workspace: return taskSurface?.preset.flatMap(EverydayCard.init(rawValue:))?.names.symbol ?? "square.grid.2x2"
+        case .result: return attachmentCollection == true ? "photo.on.rectangle" : scratchpad?.card.names.symbol ?? "text.bubble"
         }
     }
 
@@ -148,8 +158,8 @@ struct SideTask: Identifiable, Codable {
             values["timerSubject"] = timerSubject
             values["timerDuration"] = total % 60 == 0 ? "\(total / 60) minute timer" : "\(total) second timer"
         }
-        if let surface = taskSurface, surface.preset == "clock" {
-            values.merge(surface.clockOffsets(at: Date())) { _, current in current }
+        if let surface = taskSurface, !surface.runtimeDefaults.isEmpty {
+            values.merge(surface.runtimeDefaults) { _, current in current }
         }
         if let spec = taskSurface?.apiData { values = spec.presentationState(values) }
         return values
@@ -163,7 +173,10 @@ struct SideTask: Identifiable, Codable {
         return result
     }
     var capsuleAction: CapsuleAction? {
-        if let action = taskSurface?.capsuleAction { return CapsuleAction(id: action.id, label: action.compactLabel) }
+        if let action = taskSurface?.capsuleAction {
+            guard action.workflow?.usesModel != true else { return nil }
+            return CapsuleAction(id: action.id, label: action.compactLabel)
+        }
         if let action = plan?.actions?.first(where: { $0.compactLabel != nil }) {
             return CapsuleAction(id: action.id, label: action.compactLabel)
         }
@@ -182,7 +195,6 @@ struct SideTask: Identifiable, Codable {
         if kind == .workspace { result.formUnion(taskSurface?.actions.map(\.id) ?? []) }
         return result
     }
-    /// Honest instant fallback for local tasks and old saved surfaces, replaced by generated markup when available.
     var presentation: CardMarkup {
         if let markup { return markup }
         if let markup = plan?.markup { return markup }

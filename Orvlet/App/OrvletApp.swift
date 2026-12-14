@@ -5,7 +5,66 @@ import SwiftUI
 @main
 enum OrvletEntry {
     static func main() {
+        if CommandLine.arguments.dropFirst().elementsEqual(["--check-selection-read"]) { SelectionProbe.run() }
+        if CommandLine.arguments.contains("--check-selection-access") {
+            print(AXIsProcessTrusted() ? "accessibility: granted" : "accessibility: unavailable")
+            return
+        }
+        if CommandLine.arguments.contains("--check-calendar-access") {
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            Task { @MainActor in
+                let result = await CalendarService().accessDiagnostic()
+                FileHandle.standardOutput.write(Data((result + "\n").utf8))
+                exit(0)
+            }
+            NSApplication.shared.run()
+            return
+        }
         if CommandLine.arguments.contains("--task-code-worker") { TaskCodeWorker.main() }
+        if CommandLine.arguments.contains("--check-card-runtime") {
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            Task { @MainActor in
+                do {
+                    let evidence = try await CardRuntimeDiagnostic.run(live:CommandLine.arguments.contains("--allow-live-services"))
+                    FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject:evidence))
+                    exit(0)
+                } catch {
+                    FileHandle.standardError.write(Data(error.localizedDescription.utf8))
+                    exit(1)
+                }
+            }
+            NSApplication.shared.run()
+            return
+        }
+        let args = Array(CommandLine.arguments.dropFirst())
+        let reset = AgentMemoryReset.desktop
+        if args == ["--finish-agent-memory-reset"] || args == ["--clear-agent-memory"] {
+            do {
+                if args == ["--clear-agent-memory"] {
+                    guard NSRunningApplication.runningApplications(withBundleIdentifier:reset.domain)
+                        .allSatisfy({ $0.processIdentifier == getpid() }) else {
+                        throw AppError.message("Quit Ferrila before clearing agent memory.")
+                    }
+                    let lock = try reset.acquire(exclusive:true, wait:false)
+                    defer { close(lock) }
+                    if !reset.pending { try reset.request() }
+                    try reset.finish()
+                } else { try reset.finishWhenIdle() }
+                print("Agent memory reset complete.")
+                return
+            } catch { FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8)); exit(1) }
+        }
+        var profileLock: Int32?
+        if !MemoryDatabase.runsChecks {
+            do { profileLock = try reset.enter() } catch {
+                let alert = NSAlert()
+                alert.messageText = "Ferrila could not open its local data"
+                alert.informativeText = error.localizedDescription
+                alert.runModal()
+                return
+            }
+        }
+        defer { if let profileLock { close(profileLock) } }
         NativeChromium.prepareApplication()
         if NativeChromium.runApplication() { return }
         #if DEBUG
@@ -32,6 +91,11 @@ struct OrvletApp: App {
 }
 
 final class ShellPanel: NSPanel {
+    func revealCommand(takingFocus: Bool) {
+        if takingFocus { makeKeyAndOrderFront(nil) }
+        else { orderFrontRegardless() }
+    }
+
     var onMoveInteraction: ((Bool) -> Void)?
     private var movingByGesture = false
     func moveInteraction(_ active: Bool) {

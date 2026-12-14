@@ -1,10 +1,30 @@
 import CoreFoundation
 import Foundation
 
-/// One boundary for model arguments. Errors describe structure, never argument values.
+enum CardCheckFailure: String {
+    case script, library, interaction, clipboard, result, layout, download, coverage, timeout
+    var message:String {
+        switch self {
+        case .timeout: "The card took too long to load or respond."
+        case .script: "The card’s script couldn’t run."
+        case .library: "A required library couldn’t load in the card."
+        case .interaction: "A control didn’t respond as expected."
+        case .clipboard: "The copy test couldn’t verify the clipboard contents."
+        case .result: "The card’s result didn’t match its test."
+        case .layout: "A control couldn’t be reached in the card."
+        case .download: "The card couldn’t produce the expected file."
+        case .coverage: "The card’s tests didn’t demonstrate the requested interaction."
+        }
+    }
+}
+
 struct ToolArgumentError: LocalizedError {
     let path: String
     let issue: String
+    var observationUnavailable = false
+    var checkFailure: CardCheckFailure?
+    var checkStep: Int?
+    var reasonCode:String? = nil
     var errorDescription: String? {
         "Invalid tool arguments at \(path): \(issue). Correct the arguments using the tool schema."
     }
@@ -45,22 +65,22 @@ enum ToolContract {
     static func arguments(_ name: String, _ input: [String: Any]) throws -> [String: Any] {
         let input = normalizedCardArguments(name, input)
         try validate(name, input)
-        let function = AgentToolRegistry.definitions.compactMap { $0["function"] as? [String: Any] }
-            .first { $0["name"] as? String == name }!
-        var arguments = omittingNullOptions(input, schema: function["parameters"] as! [String: Any]) as! [String: Any]
+        guard let schema = AgentToolRegistry.parameters[name],
+              var arguments = omittingNullOptions(input, schema: schema) as? [String: Any] else {
+            throw ToolArgumentError(path: "$", issue: "unknown tool")
+        }
         if name == "present_ui", let values = arguments["state"] as? [String: Any] {
             arguments["state"] = try values.mapValues { value -> String in
                 if let text = value as? String { return text }
                 if value is NSNull { return "" }
                 let bytes = try JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys])
-                guard bytes.count <= 16000 else { throw ToolArgumentError(path: "$.state", issue: "Keep each value within 16 KB") }
+                guard bytes.count <= CardProgram.storageBudget else { throw ToolArgumentError(path:"$.state", issue:"Use files for larger data.") }
                 return String(decoding: bytes, as: UTF8.self)
             }
         }
         return arguments
     }
 
-    /// Optional null means absent at every named-record boundary; dynamic dictionaries keep their values.
     private static func omittingNullOptions(_ value: Any, schema: [String: Any]) -> Any {
         if let object = value as? [String: Any] {
             let properties = schema["properties"] as? [String: [String: Any]] ?? [:]
@@ -93,8 +113,6 @@ enum ToolContract {
             result["title"] = form.removeValue(forKey: "title")
         }
         let fields = (TaskForm.schema["properties"] as? [String: Any] ?? [:]).keys
-        // Models sometimes place a component at the root. Move only unambiguous
-        // component properties; conflicting definitions still get a precise validation error.
         for key in fields where form[key] == nil && result[key] != nil { form[key] = result.removeValue(forKey: key) }
         if !form.isEmpty {
             if form["compactKey"] == nil, let outputs = form["outputs"] as? [[String: Any]], outputs.count == 1 {
@@ -131,14 +149,9 @@ enum ToolContract {
     }
 
     static func validate(_ name: String, _ input: [String: Any]) throws {
-        guard
-            let function = AgentToolRegistry.definitions.compactMap({ $0["function"] as? [String: Any] })
-                .first(where: { $0["name"] as? String == name }),
-            let schema = function["parameters"] as? [String: Any]
+        guard let schema = AgentToolRegistry.parameters[name]
         else { throw ToolArgumentError(path: "$", issue: "unknown tool") }
         var arguments = normalizedCardArguments(name, input)
-        // query_api decodes optional display blocks independently. Keep every acquisition
-        // parameter under the full tool contract even if one chart cannot be decoded.
         if name == "query_api", var source = arguments["source"] as? [String: Any] {
             source.removeValue(forKey: "visuals")
             arguments["source"] = source
@@ -205,7 +218,6 @@ enum ToolContract {
                 if let child = properties[key] {
                     try validate(object[key]!, schema: child, path: path + "." + key)
                 } else if let child = schema["additionalProperties"] as? [String: Any] {
-                    // Dynamic keys may contain user data; never include them in diagnostics.
                     try validate(object[key]!, schema: child, path: path + ".*")
                 } else if schema["additionalProperties"] as? Bool == false {
                     let field = key.range(of: "^[A-Za-z_][A-Za-z0-9_-]{0,39}$", options: .regularExpression) != nil ? path + "." + key : path

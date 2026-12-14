@@ -162,7 +162,7 @@
                     try await model.performMusicControl(id, operation: "next")
                     timings["next"] = Date().timeIntervalSince(t)
                     try await Task.sleep(for: .seconds(2))
-                    let afterNext = try await model.musicBrowser(id)!.observe()
+                    let afterNext = try await model.browserSessions.page(id)!.observe()
                     try check(
                         abs((afterNext["volume"] as? Double ?? 1) - 0.31) < 0.02,
                         "Volume survives YouTube initialization and track changes")
@@ -189,44 +189,43 @@
                     id = model.browser.id
                 }
                 try await model.performMusicControl(id, operation: "volume", value: 0.23)
-                var state = try await model.musicBrowser(id)!.observe()
+                var state = try await model.browserSessions.page(id)!.observe()
                 try check(abs((state["volume"] as? Double ?? 1) - 0.23) < 0.02, "Volume reaches the actual player")
                 try await model.performMusicControl(id, operation: "toggleMute")
-                state = try await model.musicBrowser(id)!.observe()
+                state = try await model.browserSessions.page(id)!.observe()
                 try check(state["muted"] as? Bool == true, "Mute reaches the actual player")
                 try await model.performMusicControl(id, operation: "toggleMute")
                 try await model.performMusicControl(id, operation: "seek", value: 8)
-                state = try await model.musicBrowser(id)!.observe()
+                state = try await model.browserSessions.page(id)!.observe()
                 try check(abs((state["currentTime"] as? Double ?? 0) - 8) < 2, "Seek changes the actual playhead")
                 try await model.performMusicControl(id, operation: "loop")
-                state = try await model.musicBrowser(id)!.observe()
+                state = try await model.browserSessions.page(id)!.observe()
                 try check(state["looping"] as? Bool == true, "Repeat is confirmed by the player")
                 try await model.performMusicControl(id, operation: "unloop")
                 try await model.performMusicControl(id, operation: "pause")
-                state = try await model.musicBrowser(id)!.observe()
+                state = try await model.browserSessions.page(id)!.observe()
                 try check(state["playing"] as? Bool == false, "Pause stops playback")
                 try await model.performMusicControl(id, operation: "play")
                 for _ in 0..<20 {
                     try await Task.sleep(for: .milliseconds(150))
-                    state = try await model.musicBrowser(id)!.observe()
+                    state = try await model.browserSessions.page(id)!.observe()
                     if state["playing"] as? Bool == true && (state["currentTime"] as? Double ?? 0) > 8.1 { break }
                 }
                 try check(
                     state["playing"] as? Bool == true && (state["currentTime"] as? Double ?? 0) > 8,
                     "Resume advances the player again")
                 if !live {
-                    let peer = BrowserController(model: model)
+                    let peer = try model.browserSessions.openBackground()
                     var peerTask = SideTask(id: peer.id, kind: .web, title: "Other music task")
                     peerTask.sourceURL = "http://127.0.0.1:19244/fixture?other-music"
                     peerTask.listening = true
                     model.sideTasks.append(peerTask)
-                    model.parkedBrowsers[peer.id] = peer
                     _ = try await peer.action(["action": "navigate", "url": peerTask.sourceURL!])
                     _ = try await peer.action(["action": "media", "operation": "play"])
                     try model.activateTaskSource(peer.id)
                     try await model.performMusicControl(id, operation: "volume", value: 0.17)
                     try await model.performMusicControl(id, operation: "pause")
-                    let ownerState = try await model.musicBrowser(id)!.observe()
+                    let ownerState = try await model.browserSessions.page(id)!.observe()
                     let peerState = try await peer.observe()
                     try check(
                         ownerState["playing"] as? Bool == false && peerState["playing"] as? Bool == true
@@ -285,7 +284,7 @@
                 write(true)
                 if CommandLine.arguments.contains("--keep-open") {
                     while true {
-                        if let current = model.musicBrowser(id), !current.disposed {
+                        if let current = model.browserSessions.page(id), !current.disposed {
                             let page = try await current.observe()
                             var report = page.filter {
                                 [

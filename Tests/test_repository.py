@@ -45,6 +45,15 @@ class PublicationChecks(unittest.TestCase):
         self.assertTrue(findings)
         self.assertNotIn(key, '\n'.join(findings))
 
+    def test_credential_urls_stay_within_one_binary_string(self):
+        name = 'Contents/MacOS/Ferrila'
+        for scheme in (b'http://', b'https://'):
+            for split in (scheme + b'\0user:password@host', scheme + b'user:password\0@host'):
+                self.assertFalse(credentials.inspect(name, split, bundle=True))
+                literal = scheme + b'user:password@host'
+                findings = credentials.inspect(name, split + b'\0' + literal + b'\0', bundle=True)
+                self.assertEqual(findings, [name + ': credential URL; value omitted'])
+
     def test_staged_and_old_committed_keys_are_blocked(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -116,13 +125,32 @@ class CheckRunnerReports(unittest.TestCase):
     def test_both_native_report_formats_are_supported(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'report.json'
-            for report in [{'ok': True, 'checks': ['one']}, {'passed': 1, 'checks': ['one']}]:
+            for report in [{'ok': True, 'checks': ['one']}, {'passed': 1, 'checks': ['one']},
+                           {'ok': True, 'checks': {'saved': True}, 'error': ''}]:
                 path.write_text(json.dumps(report))
                 self.assertEqual(runner.verify_report(path, 0), 1)
 
-    def test_default_runner_never_selects_live_scenarios(self):
-        self.assertEqual(set(runner.BACKGROUND_SUITES), {'state-machines', 'model-api', 'memory'})
-        self.assertTrue(set(runner.BACKGROUND_SUITES).issubset(runner.SUITES))
+    def test_partial_or_malformed_reports_are_not_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'report.json'
+            for report in [{'passed': 1, 'checks': ['first'], 'error': 'next check failed'},
+                           {'ok': False, 'passed': 1, 'checks': ['first']},
+                           {'ok': True, 'passed': 0, 'checks': ['first']},
+                           {'passed': True, 'checks': ['first']},
+                           {'ok': True, 'checks': {'saved': False}},
+                           {'ok': True, 'checks': 'partial'}, None]:
+                with self.subTest(report=report):
+                    path.write_text(json.dumps(report))
+                    with self.assertRaises(RuntimeError):
+                        runner.verify_report(path, 0)
+
+    def test_default_runner_only_runs_core(self):
+        self.assertEqual(runner.select_suites([], False, False), ['core'])
+        self.assertEqual(runner.select_suites(['memory', 'memory'], False, False), ['memory'])
+        self.assertEqual(runner.select_suites(['core', 'state-machines'], False, False), ['state-machines'])
+        self.assertEqual(set(runner.select_suites([], True, False)),
+                         {'composer-input', 'state-machines', 'model-api', 'memory'})
+        self.assertNotIn('core', runner.select_suites([], True, True))
 
 
 class MCPInterface(unittest.TestCase):

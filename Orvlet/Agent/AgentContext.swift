@@ -1,6 +1,5 @@
 import Foundation
 
-/// Model-facing projections. Full state stays with the host for validation and execution.
 enum AgentContext {
     static let stateKeys: Set<String> = [
         "url", "title", "documentReady", "hasMedia", "playing", "audible", "muted", "volume", "looping",
@@ -40,39 +39,80 @@ enum AgentContext {
         return summary
     }
 
+    static func modelValues(_ state: [String:String], surface: TaskSurface?) -> [String:String] {
+        guard let surface else { return state }
+        return modelValues(state, definition: WorkDefinition(surface: surface))
+    }
+
+    static func modelValues(_ state: [String:String], definition: WorkDefinition) -> [String:String] {
+        guard definition.privateState != true else { return [:] }
+        let actions = definition.actions
+        if actions.contains(where: { $0.folder != nil }) { return [:] }
+        guard actions.contains(where: { $0.workflow != nil }) else { return state }
+        let privateOutput = actions.contains { $0.workflow?.usesModel == true }
+        return state.filter { $0.key != "input" && (!privateOutput || $0.key != "result") }
+    }
     static func task(_ task: SideTask, definition: Bool = false) -> [String: Any] {
-        if definition, let surface = task.taskSurface,
-            let data = try? JSONEncoder().encode(surface),
-            var value = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        {
-            value["state"] = displayState(task.state, source: surface.apiData)
-            return value
+        if definition, var surface = task.taskSurface {
+            let state = modelValues(task.state, surface: surface)
+            let keys = surface.state.keys.sorted()
+            surface.state = displayState(state, source: surface.apiData)
+            surface.runtime?.refresh?.initialValues = nil
+            let aliases = surface.markup.program?.resources?.keys.sorted()
+            surface.markup.program?.testState = nil
+            surface.markup.program?.resources = nil
+            if let data = try? JSONEncoder().encode(surface),
+               var value = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                value["resourceNames"] = aliases
+                if surface.markup.program != nil { value["stateKeys"] = keys }
+                return value
+            }
         }
         var result: [String: Any] = [
             "id": task.id.uuidString, "title": task.title, "kind": task.kind.rawValue,
-            "status": task.status, "playing": task.playing, "state": task.state,
+            "status": task.status, "playing": task.playing,
             "purpose": String((task.intent ?? "").prefix(800)),
         ]
+        if let gallery = task.gallery {
+            result["renderer"] = "Native local gallery. Paste, drop, drag-out copies, preview, copy, remove and persistent storage are built in. Use manage_task(revise_view) for visual feedback, including a brief negative reaction to the current design. present_ui replaces the gallery with a workspace and is only for new behavior."
+            result["layout"] = gallery.description
+        }
         if let ids = task.artifactIDs { result["resultIDs"] = ids.map(\.uuidString) }
         if let surface = task.taskSurface {
+            if var app = surface.markup.program {
+                result["resourceNames"] = app.resources?.keys.sorted()
+                app.resources = nil
+                app.testState = nil
+                result["stateKeys"] = surface.state.keys.sorted()
+                result["renderer"] = "Local app. Live values are private and preserved on edits. Use present_ui with appEdit for targeted changes or supply the full revised app including interaction checks."
+                if let bytes = try? JSONEncoder().encode(app) { result["app"] = try? JSONSerialization.jsonObject(with:bytes) }
+            }
             result["inputs"] = surface.fields
-            result["state"] = displayState(task.liveValues ?? surface.state, source: surface.apiData)
+            let state = modelValues(task.liveValues ?? surface.state, surface:surface)
+            result["state"] = displayState(state, source: surface.apiData)
             result["actions"] = surface.actions.map { action in
                 var description = ["id": action.id, "kind": action.kind.rawValue]
                 description["operation"] = action.operation
+                if let recipe = action.workflow {
+                    if recipe.producesText && surface.markup.program == nil {
+                        description["preview"] = surface.markup.hasOutput ? "custom result layout" : "native plain text"
+                        description["revision"] = "manage_task(revise_view) can arrange attached image thumbnails next to inputs and place and style live output and its entries or individual fields anywhere in the card. Keep the existing operation and saved output for appearance edits."
+                    }
+                    description["workflow"] = ([recipe.source.rawValue] + recipe.steps.map(\.op.rawValue)).joined(separator:" → ")
+                }
                 return description
             }
             result["hasDefinition"] = true
             if let spec = surface.apiData {
                 let choices = spec.inputControls.filter { $0.kind == "select" }
                 if !choices.isEmpty {
-                    result["existingChoices"] = choices.map { ["key": $0.key, "label": $0.label, "current": task.state[$0.key] ?? ""] }
+                    result["existingChoices"] = choices.map { ["key": $0.key, "label": $0.label, "current": state[$0.key] ?? ""] }
                     result["choiceEdits"] = "These choices already have working bindings. For a visual edit that keeps or exposes them, use manage_task(revise_view)."
                 }
                 result["dataSource"] = ["kind": "publicAPI", "refreshSeconds": spec.refreshSeconds as Any? ?? NSNull()]
                 result["methodChanges"] = "To change the reading or background cadence, inspect the existing API definition, then load_tools(advanced_data) and query_api with its revised source. The host schedules source.refreshSeconds."
             }
-        }
+        } else { result["state"] = task.state }
         if let queue = task.musicQueue {
             result["music_queue"] = [
                 "current": queue.current?.title ?? "", "upcoming": queue.upcoming.prefix(6).map(\.title),
@@ -82,8 +122,6 @@ enum AgentContext {
         return result
     }
 
-    /// Keep one current page packet, including the initial packet (formerly a permanent user turn).
-    /// Preserve tool call IDs; earlier effects remain as receipts rather than stale page dumps.
     static func compact(_ turns: [[String: Any]]) -> [[String: Any]] {
         var result = turns
         let indexes = result.indices.filter {
@@ -102,4 +140,15 @@ enum AgentContext {
         }
         return result
     }
+}
+
+@MainActor
+extension AgentController {
+    func recordReading(on card: inout SideTask, message: UUID, answer: String, references: [DocumentReference]) {
+        card.intent = currentRequest
+        card.reading = ReadingContent(intent: .analysis, prompt: currentRequest, messageID: message,
+            answer: answer, phase: .complete, references: references)
+    }
+
+    func resultTitle(limit: Int) -> String { String(currentRequest.prefix(limit)) }
 }

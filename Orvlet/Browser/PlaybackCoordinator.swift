@@ -1,7 +1,5 @@
 import Foundation
 
-/// Audio ownership is independent of semantic task routing. The next owner is
-/// released only after every other source has acknowledged its playback hold.
 @MainActor
 final class PlaybackCoordinator {
     private struct Source { weak var browser: BrowserController? }

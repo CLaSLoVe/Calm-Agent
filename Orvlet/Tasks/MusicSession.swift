@@ -28,7 +28,6 @@ struct MusicTrack: Codable, Equatable, Identifiable {
     }
 }
 
-/// A source becomes eligible again when its media timeline advances.
 @MainActor
 final class PlaybackSourceMemory {
     private struct State: Codable {
@@ -47,12 +46,6 @@ final class PlaybackSourceMemory {
             state = saved
         } else {
             state = State()
-            let legacy = "mediaSourceCooldowns.v1"
-            if let old = defaults.dictionary(forKey: legacy) {
-                state.failed = Set(old.keys)
-                save()
-                defaults.removeObject(forKey: legacy)
-            }
         }
     }
 
@@ -94,44 +87,22 @@ final class PlaybackSourceMemory {
         return true
     }
 
-    private func queryKey(_ query: String) -> String {
-        let normalized = query.precomposedStringWithCanonicalMapping.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-        return Self.digest(normalized)
-    }
-    private func trackKey(_ track: MusicTrack) -> String {
-        if track.styleSelection == true {
-            return "style." + queryKey(track.searchQuery ?? track.title) + "." + track.id
-        }
-        return "video." + track.id
-    }
-    func preferredSong(_ query: String) -> MusicTrack? {
-        guard var saved = state.tracks["song." + queryKey(query)], !avoids(saved.url) else { return nil }
-        saved.searchQuery = query
-        saved.styleSelection = false
+    func preferredReplacement(for requested: MusicTrack) -> MusicTrack? {
+        guard requested.styleSelection != true, var saved = state.tracks["video." + requested.id],
+              saved.id != requested.id, !avoids(saved.url) else { return nil }
+        saved.searchQuery = requested.searchQuery
+        saved.styleSelection = requested.styleSelection
         return saved
     }
-    func preferredReplacement(for requested: MusicTrack) -> MusicTrack? {
-        var next = requested
-        var seen = Set([requested.id])
-        while var saved = state.tracks[trackKey(next)], seen.insert(saved.id).inserted {
-            saved.searchQuery = requested.searchQuery
-            saved.styleSelection = requested.styleSelection
-            if !avoids(saved.url) { return saved }
-            next = saved
-        }
-        if requested.styleSelection == false, let query = requested.searchQuery { return preferredSong(query) }
-        return nil
-    }
     func verified(_ candidate: MusicTrack, for requested: MusicTrack) {
+        guard candidate.id != requested.id, requested.styleSelection != true else { return }
         var saved = candidate
         saved.searchQuery = nil
         saved.styleSelection = nil
-        var keys: [String] = []
-        if candidate.id != requested.id { keys.append(trackKey(requested)) }
-        if requested.styleSelection == false, let query = requested.searchQuery { keys.append("song." + queryKey(query)) }
-        let changes = keys.filter { state.tracks[$0] != saved }
-        for key in changes { state.tracks[key] = saved }
-        if !changes.isEmpty { save() }
+        let key = "video." + requested.id
+        guard state.tracks[key] != saved else { return }
+        state.tracks[key] = saved
+        save()
     }
     func preferredMedia(for failed: String, among candidates: [String]) -> String? {
         guard var id = Self.identity(failed) else { return nil }
@@ -151,27 +122,30 @@ final class PlaybackSourceMemory {
 
     func play(_ requested: MusicTrack, replacement: (MusicTrack) async throws -> MusicTrack,
               attempt: (MusicTrack) async throws -> Void) async throws {
-        var candidate = requested
-        var tried = Set<String>()
-        for _ in 0..<3 {
-            try Task.checkCancellation()
-            if avoids(candidate.url) {
-                if let known = preferredReplacement(for: requested) { candidate = known }
-                else { candidate = try await replacement(requested) }
-            }
-            try Task.checkCancellation()
-            guard !avoids(candidate.url), tried.insert(candidate.id).inserted else { throw PlaybackSourceUnavailable() }
+        try Task.checkCancellation()
+        if !avoids(requested.url) {
             do {
-                try await attempt(candidate)
-                try Task.checkCancellation()
-                verified(candidate, for: requested)
+                try await attempt(requested)
                 return
             } catch is PlaybackSourceUnavailable {
                 try Task.checkCancellation()
-                record(candidate.url)
+                record(requested.url)
             }
         }
-        throw PlaybackSourceUnavailable()
+        let candidate: MusicTrack
+        if let known = preferredReplacement(for: requested) { candidate = known }
+        else { candidate = try await replacement(requested) }
+        try Task.checkCancellation()
+        guard candidate.id != requested.id, !avoids(candidate.url) else { throw PlaybackSourceUnavailable() }
+        do {
+            try await attempt(candidate)
+            try Task.checkCancellation()
+            verified(candidate, for: requested)
+        } catch is PlaybackSourceUnavailable {
+            try Task.checkCancellation()
+            record(candidate.url)
+            throw PlaybackSourceUnavailable()
+        }
     }
     func recovered(_ url: String) {
         guard !state.failed.isEmpty, let id = Self.identity(url), state.failed.remove(id) != nil else { return }
@@ -179,11 +153,10 @@ final class PlaybackSourceMemory {
     }
 }
 
-struct PlaybackSourceUnavailable: LocalizedError {
+struct PlaybackSourceUnavailable: LocalizedError, ConfirmedOperationFailure {
     var errorDescription: String? { "This playback source reported an error. Choose another source for the same request." }
 }
 
-/// Queue entries are chosen tracks, never alternate search results for the same song.
 struct MusicQueue: Codable, Equatable {
     static let upcomingLimit = 50
     static let historyLimit = 30
@@ -194,10 +167,6 @@ struct MusicQueue: Codable, Equatable {
     var volume: Double = 1
     var muted = false
 
-    func matchingReplacement(for track: MusicTrack, available: (MusicTrack) -> Bool) -> MusicTrack? {
-        guard track.styleSelection == true, let query = track.searchQuery else { return nil }
-        return upcoming.first { $0.id != track.id && $0.styleSelection == true && $0.searchQuery == query && available($0) }
-    }
     mutating func append(_ tracks: [MusicTrack], next: Bool = false) {
         var seen = Set(upcoming.map(\.id))
         if let current { seen.insert(current.id) }
@@ -287,7 +256,6 @@ extension SideTask {
         if musicSessionRole != nil { return true }
         guard listening == true else { return false }
         if let queue = musicQueue {
-            // Discovery supplies these fields even when false. Passive page observations do not.
             let tracks = [queue.current].compactMap { $0 } + queue.upcoming + queue.previous
             if tracks.contains(where: { $0.verifiedArtist != nil || $0.isLive != nil }) { return true }
         }
@@ -300,20 +268,12 @@ extension SideTask {
 }
 
 extension AppModel {
-    func reusableMusicSession(preferred: UUID?, eligible: Set<UUID>? = nil) -> SideTask? {
-        let candidates = sideTasks.filter { task in
-            guard task.isMusicSession, task.terminalLabel == nil, eligible?.contains(task.id) != false else { return false }
-            if let view = work.view(task.id) {
-                if view.closed == true { return false }
-                if let native = work.artifact(view.selected)?.native, native.id != task.id { return false }
-            }
-            return true
+    func musicSession(id: UUID) -> SideTask? {
+        guard let task = sideTasks.first(where: { $0.id == id }), task.isMusicSession, task.terminalLabel == nil else { return nil }
+        if let view = work.view(id) {
+            guard view.closed != true else { return nil }
+            if let native = work.artifact(view.selected)?.native, native.id != id { return nil }
         }
-        if let preferred, let choice = candidates.first(where: { $0.id == preferred }) { return choice }
-        let shared = candidates.filter { $0.musicSessionRole != .independent }
-        return shared.first(where: { $0.id == playbackCoordinator.owner })
-            ?? shared.first(where: { $0.playing }) ?? shared.first(where: { $0.id == preferredMediaTaskID })
-            ?? shared.first(where: { $0.id == browser.id })
-            ?? shared.first(where: { !$0.hidden }) ?? shared.first
+        return task
     }
 }

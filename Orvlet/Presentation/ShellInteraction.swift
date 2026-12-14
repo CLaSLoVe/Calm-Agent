@@ -87,6 +87,7 @@ extension AppModel {
         onShow?()
     }
     func collapse(keepingSource: Bool = false) {
+        if !collapsed, let id = selectedTaskID { captureLibraryPreview(id) }
         if !keepingSource { handoffSource = nil }
         taskShelfVisible = false
         clickExpanded = false
@@ -96,39 +97,171 @@ extension AppModel {
         pinned = false
         onResize?(windowSize)
     }
-    func openComposerOrUnreadReply() {
-        if let owner = latestUnreadReply?.taskID {
-            openTaskConversation(owner)
-        } else {
-            selectChat(!commandPanelVisible)
+    func openNewTask() {
+        pendingNavigation = nil
+        guard !commandThinking else { resumeParkedCommand(focus:true); return }
+        taskShelfVisible = false
+        selectChat(true, newTask:true)
+    }
+    func openLatestUnreadReply() {
+        guard let reply = latestUnreadReply, let owner = reply.taskID else { return }
+        taskShelfVisible = false
+        openTaskConversation(owner, showing: reply.id)
+    }
+    func updateCommandPresentation() {
+        if !commandThinking {
+            commandDismissal?.cancel()
+            commandDismissal = nil
+            if dialogue != nil { resumeParkedCommand() }
+            return
+        }
+        guard commandPanelVisible, onCommandPanel != nil else { return }
+        if commandDismissal == nil {
+            commandDismissal = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+                self?.parkWorkingCommand()
+            }
         }
     }
-    func selectChat(_ value: Bool, restoreFocus: Bool = true, editingInterface: UUID? = nil, conversation: UUID? = nil)
+
+    private func parkWorkingCommand() {
+        commandDismissal?.cancel()
+        commandDismissal = nil
+        guard commandPanelVisible, commandThinking else { return }
+        commandParked = true
+        commandPanelVisible = false
+        chatVisible = false
+        onCommandPanel?(false, false)
+    }
+
+    func resumeParkedCommand(focus: Bool = false) {
+        guard commandParked else { return }
+        commandParked = false
+        commandPanelVisible = true
+        chatVisible = true
+        onCommandPanel?(true, focus)
+    }
+
+    var hasUnfinishedBar: Bool {
+        commandPanelVisible && (!command.isEmpty || composerMarked || dialogue != nil || selectionConsent != nil ||
+            !attachments(for: commandAttachmentTarget).isEmpty)
+    }
+
+    func hideCommandPanel(restoreFocus: Bool = true) {
+        pendingNavigation = nil
+        guard commandPanelVisible else { return }
+        if commandThinking { parkWorkingCommand(); return }
+        let editor = composerField?.currentEditor() as? NSTextView
+        let composing = editor?.hasMarkedText() == true ? editor?.string : nil
+        guard hasUnfinishedBar || composing != nil else {
+            selectChat(false, restoreFocus: restoreFocus)
+            return
+        }
+        suspendedBar = SuspendedBar(selection: editor?.selectedRange())
+        barContext.suspend()
+        commandPanelVisible = false
+        chatVisible = false
+        if let composing {
+            editor?.unmarkText()
+            command = composing
+        }
+        voiceInput.cancel()
+        composerMarked = false
+        predictionEngine.pauseSuggestions()
+        onCommandPanel?(false, restoreFocus)
+        refreshHover()
+    }
+
+    func discardCommandPanel() {
+        pendingNavigation = nil
+        if conversationTaskID == nil, !conversationHistoryVisible {
+            do { try deleteAttachments(for: [commandAttachmentTarget ?? Self.globalAttachmentDraft]) }
+            catch { attachmentIssue = (nil, error.localizedDescription); return }
+        }
+        command = ""
+        selectChat(false)
+    }
+
+    private func presentBar(restoreFocus: Bool) {
+        let front = NSWorkspace.shared.frontmostApplication
+        let application = front?.processIdentifier == getpid() ? commandApplication : front?.bundleIdentifier
+        let show: @MainActor @Sendable () -> Void = { [weak self] in
+            guard let self else { return }
+            self.prepareCommandPredictions(application: application)
+            self.commandFocusRequest += 1
+            self.onCommandPanel?(true, restoreFocus)
+        }
+        if pendingSource != nil { show() }
+        else { barContext.captureContext(from: front, show: show) }
+    }
+
+    func selectChat(_ value: Bool, restoreFocus: Bool = true, conversation: UUID? = nil, history: Bool = false,
+                    newTask: Bool = false, automatic: Bool = false)
     {
-        editingInterfaceID = value ? editingInterface : nil
-        if value {
-            let destination = editingInterface ?? conversation
-            if destination != conversationTaskID {
-                if let current = conversationTaskID {
-                    conversationDrafts[current] = command
-                } else {
-                    newTaskDraft = command
-                }
-                command = destination.map { conversationDrafts[$0] ?? "" } ?? newTaskDraft
-            }
-            conversationTaskID = destination
-            conversationHistoryVisible = destination != nil
+        let mode: BarMode = newTask ? .newTask : conversation.map(BarMode.reply) ?? .automatic
+        if value { pendingNavigation = nil }
+        if value, commandThinking && !(dialogue?.deciding == false && (history || conversation != nil)) {
+            resumeParkedCommand(focus: true)
+            return
         }
-        commandPanelVisible = value
-        chatVisible = value
-        if value {
-            if let conversationTaskID {
-                unreadReplyIDs.subtract(messages.lazy.filter { $0.taskID == conversationTaskID }.map(\.id))
-            }
+        requestedReplyID = nil
+        let browsingHistory = conversationHistoryVisible && conversationTaskID == nil
+        let suspended = suspendedBar
+        suspendedBar = nil
+        restoredEditorSelection = nil
+        if let suspended, value, !history, !newTask,
+           automatic ? (barMode == .automatic && !browsingHistory) : (conversation == nil || conversation == conversationTaskID) {
+            restoredEditorSelection = suspended.selection
+            commandPanelVisible = true
+            chatVisible = true
             dismissFeedback()
-            commandFocusRequest += 1
+            presentBar(restoreFocus: restoreFocus)
+            refreshHover()
+            return
         }
-        onCommandPanel?(value, restoreFocus)
+        let wasParked = commandParked
+        commandParked = false
+        if case .delivering = dialogue {
+            if pendingCommandUnedited { command = "" }
+            dialogueTurns = []
+            dialogue = nil
+        } else {
+            cancelDialogue()
+        }
+        voiceInput.cancel()
+        composerMarked = false
+        let switching = mode != barMode || history != browsingHistory
+        let opening = value && (!commandPanelVisible || switching)
+        let ownsDraft = !browsingHistory && (commandPanelVisible || wasParked || suspended != nil || !command.isEmpty)
+        if ownsDraft && (switching || !value) {
+            if commandAttachmentTarget != nil || !attachments(for:nil).isEmpty {
+                let owner = commandAttachmentTarget ?? Self.globalAttachmentDraft
+                conversationDrafts[owner] = command.isEmpty ? nil : command
+            } else {
+                predictionEngine.parkDraft()
+            }
+            command = ""
+        }
+        if !value || opening {
+            barContext.reset()
+            predictionEngine.dismissLauncher()
+        }
+        barMode = value ? mode : .automatic
+        showingTrash = false
+        conversationHistoryVisible = value && (history || conversation != nil)
+        commandPanelVisible = value
+        if opening && !history {
+            if command.isEmpty {
+                command = conversationDrafts.removeValue(forKey: commandAttachmentTarget ?? Self.globalAttachmentDraft) ?? ""
+            }
+        } else if !value { commandSuggestions = []; selectedCommandSuggestion = nil }
+        chatVisible = value
+        if value { dismissFeedback() }
+        if opening && !history { presentBar(restoreFocus: restoreFocus) }
+        else if value || !wasParked {
+            if value { commandFocusRequest += 1 }
+            onCommandPanel?(value, restoreFocus)
+        }
         refreshHover()
     }
     func dismissDetailsFromOutsideClick() {

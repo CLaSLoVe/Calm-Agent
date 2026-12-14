@@ -1,10 +1,11 @@
 import SwiftUI
 
-/// Stable, local transport. Only discovery needs the agent; listening never waits for generated markup.
 struct MusicCard: View {
     @ObservedObject var model: AppModel
     let task: SideTask
+    var windowSize: CGSize? = nil
     @Environment(\.colorScheme) private var scheme
+    @State private var queueCollapsed = false
     @State private var seeking = false
     @State private var seekPosition = 0.0
     @State private var showRemainingTime = false
@@ -14,17 +15,91 @@ struct MusicCard: View {
     private var state: MusicPlayback { model.musicPlayback[task.id] ?? MusicPlayback() }
     private var queue: MusicQueue { task.musicQueue ?? MusicQueue() }
     private var loading: Bool { model.musicLoading.contains(task.id) }
-    private var expanded: Bool { model.musicQueueExpanded.contains(task.id) }
+    private var title: String { loading ? queue.current?.title ?? task.title : task.title }
+    private var expanded: Bool {
+        model.musicQueueExpanded.contains(task.id) || (roomForQueue && !queueCollapsed)
+    }
     private var tint: Color { CalmVisualStyle.tint(model.accent, scheme: scheme) }
 
+    private var roomForQueue: Bool {
+        (windowSize?.width ?? 0) >= 620 && !queue.upcoming.isEmpty
+    }
+    private var wide: Bool { roomForQueue && expanded }
+    private var jumpControls: Bool {
+        guard let size = windowSize else { return false }
+        let width = wide ? (min(size.width, 960) - 80) / 2 : min(size.width, 540) - 32
+        return state.seekable && width >= (task.musicQueue == nil ? 230 : 322)
+    }
+
+    private func jump(_ delta: Double) {
+        model.musicControl(task.id, operation: "seek", value: min(state.duration, max(0, state.position + delta)))
+    }
+
+    private var short: Bool { (windowSize?.height ?? .infinity) < 210 }
+    private var titleSize: CGFloat {
+        guard let size = windowSize else { return 19 }
+        return short ? 17 : min(30, max(19, size.width * (wide ? 0.033 : 0.05)))
+    }
+    private var queueHeight: CGFloat {
+        let rows = CGFloat(queue.upcoming.count) * 42
+        guard let size = windowSize else { return min(rows, 168) }
+        let available = size.height - (wide ? 52 : 226)
+        return min(rows, max(2, floor(available / 42)) * 42)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let layout = wide ? AnyLayout(HStackLayout(alignment: .center, spacing: 28))
+                          : AnyLayout(VStackLayout(alignment: .leading, spacing: 14))
+        layout {
+            player
+            if task.musicQueue != nil {
+                queueList
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.horizontal, wide ? 26 : 16).padding(.vertical, short ? 6 : 12)
+        .frame(maxWidth: windowSize == nil ? .infinity : wide ? 960 : 540)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: windowSize == nil ? .topLeading : .center)
+        .windowDraggableSurface()
+        .onDisappear {
+            showVolume = false
+            if seeking {
+                model.controlInteraction(false)
+                seeking = false
+            }
+            if editingVolume {
+                model.controlInteraction(false)
+                editingVolume = false
+            }
+        }
+    }
+
+    private func playbackButton(width: CGFloat, height: CGFloat) -> some View {
+        let name = loading ? "Stop loading" : task.playing ? "Pause" : "Play"
+        return Button {
+            model.musicControl(task.id, operation: loading ? "pause" : "toggle")
+        } label: {
+            Image(systemName: loading ? "stop.fill" : task.playing ? "pause.fill" : "play.fill")
+                .font(.system(size: min(17, height * 0.42), weight: .semibold))
+                .frame(width: width, height: height)
+                .foregroundStyle(tint)
+                .background(model.accent.opacity(0.16),
+                            in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        }
+        .buttonStyle(.plain).disabled(!state.ready && !loading && task.sourceURL == nil)
+        .accessibilityLabel(name).help(name)
+        .accessibilityIdentifier("music-playback")
+        .windowDragControl()
+    }
+
+    private var player: some View {
+        VStack(alignment: .leading, spacing: short ? 6 : 14) {
             VStack(alignment: .leading, spacing: 5) {
-                Text(loading ? queue.current?.title ?? task.title : task.title)
-                    .font(.system(size: 19, weight: .semibold, design: .rounded))
-                    .lineLimit(2).frame(height: 48, alignment: .topLeading)
+                Text(title)
+                    .font(.system(size: titleSize, weight: .semibold, design: .rounded))
+                    .lineLimit(short ? 1 : 2).frame(height: short ? nil : 48, alignment: .topLeading)
                 Text(loading ? "Opening…" : state.ad ? "Advertisement on " + sourceName : subtitle)
-                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    .font(.system(size: wide ? 13 : 11)).foregroundStyle(.secondary).lineLimit(1)
             }
             VStack(spacing: 3) {
                 if state.seekable {
@@ -79,20 +154,15 @@ struct MusicCard: View {
                     }
                     .disabled(loading || queue.previous.isEmpty).accessibilityIdentifier("music-previous")
                 }
-                Button {
-                    model.musicControl(task.id, operation: loading ? "pause" : "toggle")
-                } label: {
-                    Image(systemName: loading ? "stop.fill" : task.playing ? "pause.fill" : "play.fill")
-                        .font(.system(size: 17, weight: .semibold))
-                        .frame(width: 46, height: 40)
-                        .foregroundStyle(tint).background(
-                            model.accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 13))
-                }.buttonStyle(.plain).disabled(!state.ready && !loading)
-                    .accessibilityLabel(loading ? "Stop loading" : task.playing ? "Pause" : "Play").help(
-                        loading ? "Stop loading" : task.playing ? "Pause" : "Play"
-                    )
-                    .accessibilityIdentifier("music-playback")
-                    .windowDragControl()
+                if jumpControls {
+                    icon("Back 15 seconds", symbol: "gobackward.15") { jump(-15) }
+                        .disabled(loading).accessibilityIdentifier("music-back-15")
+                }
+                playbackButton(width: wide ? 52 : 46, height: wide ? 52 : 40)
+                if jumpControls {
+                    icon("Forward 15 seconds", symbol: "goforward.15") { jump(15) }
+                        .disabled(loading).accessibilityIdentifier("music-forward-15")
+                }
                 if task.musicQueue != nil {
                     icon("Next track", symbol: "forward.end.fill") { model.musicControl(task.id, operation: "next") }
                         .disabled(loading || queue.upcoming.isEmpty).accessibilityIdentifier("music-next")
@@ -122,69 +192,6 @@ struct MusicCard: View {
                         }.padding(14)
                     }
             }
-            if task.musicQueue != nil { VStack(alignment: .leading, spacing: 4) {
-                Button {
-                    if expanded {
-                        model.musicQueueExpanded.remove(task.id)
-                    } else {
-                        model.musicQueueExpanded.insert(task.id)
-                    }
-                    model.onResize?(model.windowSize)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "music.note.list")
-                        Text("Up next")
-                        if !queue.upcoming.isEmpty { Text("\(queue.upcoming.count)").foregroundStyle(.tertiary) }
-                        Spacer()
-                        Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: 9))
-                    }.frame(height: 24).contentShape(Rectangle())
-                }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.secondary)
-                    .accessibilityIdentifier("music-queue")
-                    .windowDragControl()
-                if expanded {
-                    if queue.upcoming.isEmpty {
-                        Text("Nothing queued yet").font(.system(size: 11)).foregroundStyle(.secondary).frame(height: 30)
-                    } else {
-                        ScrollView {
-                            VStack(spacing: 0) {
-                                ForEach(queue.upcoming) { track in
-                                    HStack(spacing: 8) {
-                                        Button {
-                                            model.startQueuedMusic(track, id: task.id)
-                                        } label: {
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(track.title).font(.system(size: 11, weight: .medium)).lineLimit(1)
-                                                if !track.subtitle.isEmpty {
-                                                    Text(track.subtitle).font(.system(size: 10)).foregroundStyle(
-                                                        .secondary
-                                                    ).lineLimit(1)
-                                                }
-                                            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                                        }.buttonStyle(.plain).disabled(loading)
-                                        Button {
-                                            model.removeQueuedMusic(track.id, id: task.id)
-                                        } label: {
-                                            Image(systemName: "xmark").font(.system(size: 9)).frame(
-                                                width: 24, height: 30)
-                                        }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel(
-                                            "Remove " + track.title)
-                                    }.frame(height: 42)
-                                        .draggable(task.id.uuidString + ":" + track.id)
-                                        .dropDestination(for: String.self) { items, _ in
-                                            guard let value = items.first, value.hasPrefix(task.id.uuidString + ":")
-                                            else { return false }
-                                            model.moveQueuedMusic(
-                                                String(value.dropFirst(37)), before: track.id, id: task.id)
-                                            return true
-                                        }
-                                }
-                            }
-                        }.frame(height: Double(min(queue.upcoming.count, 4)) * 42)
-                            .windowDragControl()
-                    }
-                }
-            }
-            }
             if let error = model.musicPlaybackIssue(task.id) {
                 HStack(spacing:8) {
                     Text(error).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(2)
@@ -196,23 +203,81 @@ struct MusicCard: View {
                         .windowDragControl()
                 }
             }
-        }.padding(.horizontal, 16).padding(.vertical, 12)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .windowDraggableSurface()
-            .onDisappear {
-                if seeking {
-                    model.controlInteraction(false)
-                    seeking = false
-                }
-                if editingVolume {
-                    model.controlInteraction(false)
-                    editingVolume = false
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var queueList: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                let collapse = expanded
+                queueCollapsed = collapse
+                if collapse { model.musicQueueExpanded.remove(task.id) }
+                else { model.musicQueueExpanded.insert(task.id) }
+                if windowSize == nil { model.onResize?(model.windowSize) }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "music.note.list")
+                    Text(model.settings.commandBarLanguage.text("接下来播放", "Up next"))
+                    if !queue.upcoming.isEmpty { Text("\(queue.upcoming.count)").foregroundStyle(.tertiary) }
+                    Spacer()
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: 9))
+                }.frame(height: 24).contentShape(Rectangle())
+            }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.secondary)
+                .accessibilityIdentifier("music-queue")
+                .windowDragControl()
+            if expanded {
+                if queue.upcoming.isEmpty {
+                    Text("Nothing queued yet").font(.system(size: 11)).foregroundStyle(.secondary).frame(height: 30)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(queue.upcoming) { track in
+                                HStack(spacing: 8) {
+                                    Button {
+                                        model.startQueuedMusic(track, id: task.id)
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(track.title).font(.system(size: wide ? 13 : 11, weight: .medium)).lineLimit(1)
+                                            if !track.subtitle.isEmpty {
+                                                Text(track.subtitle).font(.system(size: 10)).foregroundStyle(
+                                                    .secondary
+                                                ).lineLimit(1)
+                                            }
+                                        }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                                    }.buttonStyle(.plain).disabled(loading)
+                                    if wide && !track.durationLabel.isEmpty {
+                                        Text(track.durationLabel).monospacedDigit().font(.system(size: 11)).foregroundStyle(.secondary)
+                                    }
+                                    Button {
+                                        model.removeQueuedMusic(track.id, id: task.id)
+                                    } label: {
+                                        Image(systemName: "xmark").font(.system(size: 9)).frame(
+                                            width: 24, height: 30)
+                                    }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel(
+                                        "Remove " + track.title)
+                                }.frame(height: 42)
+                                    .draggable(task.id.uuidString + ":" + track.id)
+                                    .dropDestination(for: String.self) { items, _ in
+                                        guard let value = items.first, value.hasPrefix(task.id.uuidString + ":")
+                                        else { return false }
+                                        model.moveQueuedMusic(
+                                            String(value.dropFirst(37)), before: track.id, id: task.id)
+                                        return true
+                                    }
+                            }
+                        }
+                    }.frame(height: queueHeight)
+                        .windowDragControl()
                 }
             }
+        }
     }
+
     private var subtitle: String {
         let text = state.subtitle.isEmpty ? queue.current?.subtitle ?? "" : state.subtitle
-        return text.isEmpty ? sourceName : text + " (" + sourceName + ")"
+        if text.isEmpty { return sourceName }
+        return task.sourceURL != nil ? text + " (" + sourceName + ")" : text
     }
     private var sourceName: String {
         let host = URL(string:task.sourceURL ?? "")?.host ?? "Player"

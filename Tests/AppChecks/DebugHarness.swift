@@ -48,6 +48,7 @@
             case musicWorkflowCheck = "--music-workflow-check"
             case unifiedRequestLiveCheck = "--unified-request-live-check"
             case protectionCheck = "--protection-check"
+            case composerInputCheck = "--composer-input-check"
             case commandWindowCheck = "--command-window-check"
             case workflowBenchmark = "--workflow-benchmark"
             case backgroundReadingCheck = "--background-reading-check"
@@ -85,14 +86,9 @@
         }
         static func pipelineModel() -> AppModel? {
             guard CommandLine.arguments.contains("--request-pipeline-live") else { return nil }
-            let name = "orvlet.pipeline.live." + UUID().uuidString
+            let name = FreshExperiment.newSuite()
             pipelineSuite = name
             let store = UserDefaults(suiteName: name)!
-            if !CommandLine.arguments.contains("--empty-catalogue"),
-                let recipes = UserDefaults.standard.data(forKey: "interfaceRecipes.v1")
-            {
-                store.set(recipes, forKey: "interfaceRecipes.v1")
-            }
             let model = AppModel(defaults: store)
             model.isLiveTest = true
             model.persistHistory = false
@@ -120,11 +116,66 @@
         static func beforeWindows(_ delegate: AppDelegate) -> Bool {
             guard let mode = selected() else { return false }
             if mode != .supportDiagnostics {
-                Diagnostics.storage = UserDefaults(suiteName: "app.orvlet.test-diagnostics")!
+                Diagnostics.storage = UserDefaults(suiteName: ProcessInfo.processInfo.environment["ORVLET_CHECK_STATE"] == nil ? "app.orvlet.test-diagnostics" : FreshExperiment.newSuite())!
             }
-            if mode.requiresLiveServices && !CommandLine.arguments.contains("--allow-live-services") {
+            let offlineJournal = mode == .generativeLatency &&
+                ["delivery-restart","journal-fault","surface-replay"].contains(ProcessInfo.processInfo.environment["ORVLET_LATENCY_CASE"] ?? "")
+            if mode.requiresLiveServices && !offlineJournal && !CommandLine.arguments.contains("--allow-live-services") {
                 fputs("This check uses external services. Add --allow-live-services to opt in.\n", stderr)
                 exit(2)
+            }
+            if mode == .composerInputCheck {
+                if CommandLine.arguments.contains("--measure-composition") {
+                    Task { await CompositionBaseline.run() }
+                } else if CommandLine.arguments.contains("--verify-composition-only") {
+                    guard CommandLine.arguments.contains("--allow-live-services") else { exit(2) }
+                    Task { await CompositionLive.run() }
+                } else if CommandLine.arguments.contains("--verify-prediction-only") {
+                    guard CommandLine.arguments.contains("--allow-live-services") else { exit(2) }
+                    Task { await PredictionCheck.live() }
+                } else if CommandLine.arguments.contains("--verify-combinations-only") {
+                    guard CommandLine.arguments.contains("--allow-live-services") else { exit(2) }
+                    Task { await GeneralizationCheck.combinations() }
+                } else if CommandLine.arguments.contains("--verify-resources-only") {
+                    guard CommandLine.arguments.contains("--allow-live-services") else { exit(2) }
+                    Task { await GoalProtocolCheck.resourceLive() }
+                } else if CommandLine.arguments.contains("--verify-project-only") {
+                    guard CommandLine.arguments.contains("--allow-live-services") else { exit(2) }
+                    Task { await GoalProtocolCheck.projectLive() }
+                } else if CommandLine.arguments.contains("--verify-generalization-only") {
+                    guard CommandLine.arguments.contains("--allow-live-services") else { exit(2) }
+                    Task { await GeneralizationCheck.run() }
+                } else if CommandLine.arguments.contains("--verify-workflow-only") {
+                    guard CommandLine.arguments.contains("--allow-live-services") else { exit(2) }
+                    Task { await TaskLifecycleCheck.liveWorkflow() }
+                } else if CommandLine.arguments.contains("--verify-attachments-only") {
+                    guard CommandLine.arguments.contains("--allow-live-services") else { exit(2) }
+                    Task { await AttachmentCheck.live() }
+                } else if CommandLine.arguments.contains("--verify-intent-only") {
+                    guard CommandLine.arguments.contains("--allow-live-services") else { exit(2) }
+                    Task { await DialogueCheck.liveIntent() }
+                } else if CommandLine.arguments.contains("--verify-dialogue-only") {
+                    guard CommandLine.arguments.contains("--allow-live-services") else { exit(2) }
+                    Task { await DialogueCheck.live() }
+                } else { Task { await ComposerInputCheck.run() } }
+                return true
+            }
+            if mode == .taskHistoryCheck, CommandLine.arguments.contains("--background-checks") {
+                Task { await TaskHistoryCheck.background() }
+                return true
+            }
+            if mode == .requestPipelineLive, CommandLine.arguments.contains("--background-checks"),
+                let i = CommandLine.arguments.firstIndex(of: "--verify-placement"),
+                let scenario = CommandLine.arguments.dropFirst(i + 1).first,
+                ["scoped-edit", "future-edit", "decision-edit"].contains(scenario) {
+                Task {
+                    let code: Int32
+                    do { try await ParallelCardsCheck.verifyPlacement(delegate.model, scenario: scenario); code = 0 }
+                    catch { print(error.localizedDescription); code = 1 }
+                    if let suite = pipelineSuite { delegate.model.preferences.removePersistentDomain(forName: suite) }
+                    exit(code)
+                }
+                return true
             }
             if CommandLine.arguments.contains("--background-checks"), mode != .stateMachineCheck && mode != .memoryCheck && mode != .modelAPICheck && mode != .systemBrowserCheck && mode != .nativeBrowserCheck && mode != .generativeLatency {
                 fputs("This suite may show windows. It cannot run in background-check mode.\n", stderr)
@@ -140,7 +191,17 @@
                 return true
             }
             if mode == .nativeBrowserCheck {
+                #if NATIVE_CHROMIUM
                 Task { await NativeChromiumCheck.start() }
+                return true
+                #else
+                fputs("This check requires the native browser build.\n", stderr)
+                exit(2)
+                #endif
+            }
+            if mode == .stateMachineCheck, CommandLine.arguments.contains("--probe-command-destinations") {
+                guard CommandLine.arguments.contains("--allow-live-services") else { exit(2) }
+                Task { await CommandDestinationCheck.live(delegate.model) }
                 return true
             }
             if mode == .stateMachineCheck {

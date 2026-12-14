@@ -82,7 +82,7 @@
                 model.selectedTaskID == clockID
             else {
                 throw AppError.message(
-                    "Background pause: playing=\(String(describing:paused["playing"])), hold=\(source.userPausedPlayback), foreground=\(model.selectedTaskID == clockID), controllerRetained=\(model.parkedBrowsers[music.id] === source), role=\(model.sideTasks.first(where:{$0.id == music.id})?.isMediaTask == true), issue=\(model.feedback?.text ?? "none")"
+                    "Background pause: playing=\(String(describing:paused["playing"])), hold=\(source.userPausedPlayback), foreground=\(model.selectedTaskID == clockID), controllerRetained=\(model.browserSessions.parked[music.id] === source), role=\(model.sideTasks.first(where:{$0.id == music.id})?.isMediaTask == true), issue=\(model.feedback?.text ?? "none")"
                 )
             }
             model.timerAction(timer, action: "toggle")
@@ -121,11 +121,10 @@
                 throw AppError.message("Time readings did not advance from the real page.")
             }
             let initialRendered = try await renderedClock(model, id: task.id, delegate: delegate)
-            model.reviseInterface(
-                task.id,
-                instruction:
-                    "Make the time the main value; keep the compact view to the time only, with seconds and tabular digits. Keep the shared calm style. Preserve live webpage readings."
-            )
+            model.openTaskConversation(task.id)
+            model.command = "Make the time the main value; keep the compact view to the time only, with seconds and tabular digits. Keep the shared calm style. Preserve live webpage readings."
+            model.sendCommand()
+            await model.dialogueJob?.value
             try await Task.sleep(for: .milliseconds(600))
             guard model.taskActivity(model.sideTasks[0])?.isWorking == true else {
                 throw AppError.message("Interface work has no visible task state.")
@@ -200,7 +199,7 @@
             model.install(try plan.validated(observation: page))
             model.upsertWebTask(plan, activate: true)
             let id = model.browser.id
-            model.editInterface(id)
+            model.openTaskConversation(id)
             try await submit(model, "改成北京时间，显示实时秒数。")
             guard !model.taskFailed, model.sideTasks.count == 1, let task = model.sideTasks.first, task.id == id,
                 task.sourceURL != "https://time.is/New_York", task.plan?.readings?.count ?? 0 >= 2,

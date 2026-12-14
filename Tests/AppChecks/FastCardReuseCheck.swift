@@ -189,7 +189,7 @@
                 text: firstText, triage: RequestTriage(capability: .control, target: task.id, routeKnown: true),
                 model: model)
             let firstPlan = try await model.agent.understand(
-                firstText, clarification: nil, key: "", globalRouting: true)
+                firstText, key: "", globalRouting: true)
             model.agent.requestEndpoint = nil
             try check(
                 firstPlan.targetTaskID == task.id.uuidString && firstPlan.steps.first?.tool == "reuse_saved_ui",

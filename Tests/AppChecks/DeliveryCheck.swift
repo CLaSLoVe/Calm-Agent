@@ -37,7 +37,7 @@
         }
         static func submit(_ model: AppModel, _ text: String, taskID: UUID? = nil) async throws -> Double {
             let start = Date()
-            if let taskID { model.editInterface(taskID) } else { model.selectChat(true) }
+            if let taskID { model.openTaskConversation(taskID) } else { model.selectChat(true) }
             model.command = text
             model.sendCommand()
             while model.busy && Date().timeIntervalSince(start) < 150 { try await Task.sleep(for: .milliseconds(100)) }
@@ -201,13 +201,12 @@
                     let seconds = try await submit(model, "播放 dream funk")
                     let initial = try await model.observation()
                     model.selectTask(clock.id, expanded: true)
-                    model.dismissTask(clock.id)
                     model.collapse()
                     try await Task.sleep(for: .seconds(3))
                     let later = try await model.observation()
                     guard later["audible"] as? Bool == true,
                         (later["currentTime"] as? Double ?? 0) > (initial["currentTime"] as? Double ?? 0)
-                    else { throw AppError.message("Music did not continue while switching and hiding another task") }
+                    else { throw AppError.message("Music did not continue while switching and folding another card") }
                     try await model.taskRuntime.verify(clock.id)
                     // Selecting a running local task must make its pause local, not pause music.
                     model.selectTask(clock.id, expanded: true)
@@ -234,7 +233,7 @@
                     try JSONSerialization.data(
                         withJSONObject: [
                             "ok": true, "request": "播放 dream funk", "seconds": seconds, "audibleAdvancement": true,
-                            "hiddenRuntime": true, "localPauseIsolation": true, "musicPauseResume": true,
+                            "foldedRuntime": true, "localPauseIsolation": true, "musicPauseResume": true,
                         ], options: .prettyPrinted
                     ).write(to: URL(fileURLWithPath: path(reportName)))
                     model.taskRuntime.stopAll()

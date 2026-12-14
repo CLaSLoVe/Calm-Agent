@@ -4,19 +4,28 @@ The main model generates tool calls and task interfaces. The decision service on
 
 ## Main-model compatibility
 
-Official OpenAI GPT-6 profiles using a standard Chat Completions URL are migrated to Responses. The same model, credential reference, and conversation are retained. The runtime also normalizes unsaved connection tests. Other providers and explicitly pinned URLs retain their selected protocol.
+For the official OpenAI connection, Orvlet selects a model, processing tier and reasoning effort per Responses request. Old profile overrides for these three fields no longer control requests. The saved connection, credential reference and unrelated options are preserved. Custom providers and explicitly pinned URLs retain their own settings.
 
-Automatic reasoning on Responses uses a supported low effort for connection checks and short extraction calls, and medium/high for corresponding planning budgets. Ordinary requests retain the provider default. It never sets `none` merely to get function tools through Chat Completions. Explicit reasoning settings remain user-controlled. Response reasoning items and function-call results continue through the existing stateless Responses history adapter.
+| Work | Model | Processing | Reasoning |
+| --- | --- | --- | --- |
+| Draft completion, prediction ranking, reading suggestions and quick language edits | GPT-6 Luna | Fast | none |
+| Foreground tasks, interactive cards, tools, document reading and follow-ups | GPT-6.2 Sol | Ultrafast | low |
+| Background task memory extraction and compression | GPT-6.2 Sol | Standard | low |
+
+A quick language edit is the initial translation or rewrite of up to 1,000 characters typed or selected by the user. Full web pages and subsequent discussion use the foreground model. Decisions has a separate API and uses Luna without Responses processing or reasoning fields. Dictation and local prediction keep their own paths.
+
+## Tests and acceptance
+
+Live macOS checks request `gpt-6.2-sol` with `service_tier=default` (Standard), including foreground work and retries. A Codex CLI check explicitly selects the same model and standard configuration. The CLI omits the accelerated service tier field for Standard. Checks leave saved user preferences untouched. The Debug transport rejects third-party model endpoints before sending, since their billing tier cannot be verified. The local HTTP fixture can still exercise every provider format without a paid request. Rebuild older Debug apps before using them for live acceptance.
 
 ## Models settings
 
 Settings → Models offers **GPT** and **Custom**.
 
-- GPT shows one secure OpenAI API Key field and a model picker. The main model uses Responses; OpenAI Decisions automatically uses `gpt-6-luna` with the same credential reference. One connection test checks both services and identifies which service failed.
+- GPT shows a secure OpenAI API key field. One connection test checks the foreground model and Decisions. Both use the same credential reference. [Fast](https://developers.openai.com/api/docs/guides/fast-mode) and [Ultrafast](https://developers.openai.com/api/docs/guides/ultrafast-mode) have higher rates than Standard.
 - Custom shows the main model's base URL, model ID and key, followed by the Jev key. Protocol, authentication and custom Jev endpoint/model settings remain under Advanced.
 - Advanced model settings accept a context window in tokens. Orvlet defaults to a local budget of 128,000 and estimates the assembled request, including tool schemas and output headroom. For a smaller local model, enter its supported window. The provider applies its own tokenizer and limits.
-- Switching modes preserves saved connections, each provider's credentials and the last selected model. Unsubmitted key edits are retained per credential account. An empty key field keeps the saved key. Third-party GPT gateways remain Custom connections.
-- The built-in GPT list follows the [official model catalog](https://developers.openai.com/api/docs/models); saved model IDs outside that list remain selectable.
+- Switching modes preserves saved connections, each provider's credentials and the last selected connection. Unsubmitted key edits are retained per credential account. An empty key field keeps the saved key. Third-party GPT gateways remain Custom connections.
 
 ## Decisions
 

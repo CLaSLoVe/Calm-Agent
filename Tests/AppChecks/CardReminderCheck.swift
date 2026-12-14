@@ -48,10 +48,10 @@ enum CardReminderCheck {
         let surface = try JSONDecoder().decode(TaskSurface.self, from: Data(json.utf8))
         try model.commitTaskSurface(surface, id: owner, ticket: nil)
         guard let artifactID = model.work.view(owner)?.selected else { throw AppError.message("Missing generated view") }
-        model.dismissTask(owner)
+        model.collapse()
         model.hide()
         NSApp.hide(nil)
-        try check(model.reminders.isEmpty && sounds.isEmpty, "Mounting or hiding a generated card is silent")
+        try check(model.reminders.isEmpty && sounds.isEmpty, "Mounting or folding a generated card is silent")
 
         func transition(to value: String) throws {
             guard let artifact = model.work.artifact(artifactID),
@@ -63,14 +63,14 @@ enum CardReminderCheck {
         try transition(to: "Delivered")
         try await Task.sleep(for: .milliseconds(150))
         guard let first = model.reminders.first, let panel = delegate.reminderPanel else {
-            throw AppError.message("A hidden generated card did not present its notification")
+            throw AppError.message("A folded generated card did not present its notification")
         }
         try check(first.owner == owner && first.intensity == .strong && first.persistence == .persistent
                   && first.message == "Your parcel is ready for collection."
                   && panel.isVisible && !panel.isKeyWindow && !panel.canHide && panel.level > .normal && screen.contains(panel.frame)
                   && panel.collectionBehavior.contains([.canJoinAllSpaces, .fullScreenAuxiliary])
-                  && !shell.isVisible && model.work.view(owner)?.hidden == true,
-                  "A hidden, unmounted generated card presents its own foreground notification")
+                  && !shell.isVisible && model.work.view(owner)?.closed != true && model.collapsed,
+                  "A folded, unmounted generated card presents its own foreground notification")
         try check(sounds.count == 1 && sounds.first?.0 == .slowRise && sounds.first?.1 == .strong,
                   "The foreground reminder selects the configured sound at its requested intensity")
         try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-reminder-strong.png")
@@ -80,7 +80,7 @@ enum CardReminderCheck {
         for _ in 0..<60 where sounds.count == 1 { try await Task.sleep(for: .milliseconds(100)) }
         try check(sounds.count == 2 && sounds.last?.0 == .slowRise && sounds.last?.1 == .strong
                   && model.displayedReminders.first?.id == first.id && panel.isVisible,
-                  "The hidden card's pending condition sounds again with the same receipt and selected tone")
+                  "The folded card's pending condition sounds again with the same receipt and selected tone")
         model.settings.alarmSound = .silent
         model.settings.messageSound = .silent
         model.notifyFromGeneratedCard(owner, message: "Tracking history updated", intensity: .gentle)
@@ -135,7 +135,7 @@ enum CardReminderCheck {
         try await Task.sleep(for: .milliseconds(3400))
         try check(sounds.count == 3 && sounds.last?.0 == .keys && sounds.last?.1 == .strong && model.reminders.count == 1,
                   "A strong brief event sounds only at arrival and clearing the previous condition stops its cadence")
-        model.dismissTask(actionOwner)
+        model.collapse()
         if let notice = model.reminders.first { model.openReminder(notice) }
         try check(model.selectedTaskID == actionOwner && !model.collapsed && model.work.view(actionOwner)?.hidden == false,
                   "Opening a generated reminder reveals its own card on demand")
@@ -150,22 +150,10 @@ enum CardReminderCheck {
                   "A recovered background error leaves no foreground alert, glow, unread badge or sound")
         let saved = try JSONEncoder().encode(model.settings)
         let roundTrip = try JSONDecoder().decode(AppSettings.self, from: saved)
-        var legacy = try JSONSerialization.jsonObject(with: saved) as! [String: Any]
         try check(roundTrip.alarmSound == .slowRise && roundTrip.messageSound == .pop, "Alarm and message choices persist independently")
-        legacy["alarmSound"] = "alarm"
-        legacy["messageSound"] = "bamboo"
-        let upgraded = try JSONDecoder().decode(AppSettings.self, from: JSONSerialization.data(withJSONObject: legacy))
-        try check(upgraded.alarmSound == .slowRise && upgraded.messageSound == .bamboo,
-                  "The previous Alarm selection upgrades to Slow Rise and preserves Bamboo")
-        legacy.removeValue(forKey: "alarmSound")
-        legacy.removeValue(forKey: "messageSound")
-        for value in ["automatic", "chime", "silent", "tink"] {
-            legacy["reminderSound"] = value
-            let migrated = try JSONDecoder().decode(AppSettings.self, from: JSONSerialization.data(withJSONObject: legacy))
-            let explicit = ReminderSound(rawValue: value)
-            try check(migrated.alarmSound == (value == "silent" ? .silent : .slowRise) && migrated.messageSound == (explicit ?? .bamboo),
-                      "The shared \(value) preference migrates to both sound choices")
-        }
+        let defaultsOnly = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"reminderSound":"silent"}"#.utf8))
+        try check(defaultsOnly.alarmSound == .slowRise && defaultsOnly.messageSound == .bamboo,
+                  "An obsolete shared preference cannot override independent sound defaults")
         for sound in ReminderSound.allCases where sound != .silent {
             guard let url = sound.url, let cue = NSSound(contentsOf: url, byReference: true) else {
                 throw AppError.message("The native sound player could not load " + sound.title)
@@ -179,6 +167,12 @@ enum CardReminderCheck {
         defer { settingsPanel.orderOut(nil) }
         settingsPanel.contentView = NSHostingView(rootView: SettingsView(model: model, initialTab: 0))
         settingsPanel.orderBack(nil)
+        try await Task.sleep(for: .milliseconds(220))
+        guard let root = settingsPanel.contentView,
+              let soundsPage = DebugHarness.accessibleElement("settings-sounds", in: root) else {
+            throw AppError.message("Missing Sounds entry")
+        }
+        _ = soundsPage.perform(#selector(NSAccessibilityProtocol.accessibilityPerformPress))
         try await Task.sleep(for: .milliseconds(220))
         func popup(_ id: String, in view: NSView) -> NSPopUpButton? {
             if let button = view as? NSPopUpButton, button.identifier?.rawValue == id { return button }
@@ -210,25 +204,15 @@ enum CardReminderCheck {
         try check(changed.alarmSound == .ripples && changed.messageSound == .input,
                   "Both choices from the Settings menus survive saving and loading together")
         try await SideScreenCheck.snapshot(settingsPanel, path: "/tmp/orvlet-reminder-settings.png")
-        // Hit the two replay controls in the 520 × 710 Settings viewport captured above.
-        for (y, tone) in [(340, ReminderSound.ripples), (306, .input)] {
-            let point = NSPoint(x: 440, y: y)
+        // Follow each sound selector's row as settings above it change.
+        for (id, tone) in [("preview-persistent", ReminderSound.ripples), ("preview-brief", .input)] {
             for _ in 0..<2 {
                 let count = sounds.count
                 guard let content = settingsPanel.contentView,
-                      let hit = content.hitTest(content.convert(point, from: nil)) else {
-                    throw AppError.message("Missing Settings preview for " + tone.title)
-                }
-                if let button = hit as? NSButton {
-                    button.performClick(nil)
-                } else {
-                    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                        let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
-                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: settingsPanel.windowNumber,
-                            context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
-                        settingsPanel.sendEvent(event)
-                    }
-                }
+                      let preview = DebugHarness.accessibleElement(id, in: content),
+                      preview.responds(to: #selector(NSAccessibilityProtocol.accessibilityPerformPress))
+                else { throw AppError.message("Missing Settings preview for " + tone.title) }
+                _ = preview.perform(#selector(NSAccessibilityProtocol.accessibilityPerformPress))
                 try await Task.sleep(for: .milliseconds(120))
                 try check(sounds.count == count + 1 && sounds.last?.0 == tone, "Clicking the Settings preview replays " + tone.title)
             }
@@ -272,12 +256,26 @@ enum CardReminderCheck {
         model.settings.main = Endpoint()
         model.settings.useFast = false
         model.openTaskConversation(issueOwner)
+        let targets = CommandSnapshot(model, owner: issueOwner, forced: false).targets
+        guard let handle = targets.first(where: { $0.value.id == issueOwner })?.key else {
+            throw AppError.message("Missing timer target")
+        }
+        model.commandUnderstandingCheck = { _ in
+            JSONText.encode(["action":"control", "operation":"pause", "target":handle])
+        }
         model.command = "pause"
         model.sendCommand()
-        try check(model.reminders.contains { $0.id == question.id },
+        await model.dialogueJob?.value
+        try check(model.sideTasks.first(where: { $0.id == issueOwner })?.pausedSeconds != nil &&
+                  model.reminders.contains { $0.id == question.id },
                   "Using a timer control from the conversation leaves its clarification pending")
+        model.commandUnderstandingCheck = { _ in
+            JSONText.encode(["action":"task","deliveries":[["result": "Set timer", "evidence": "effect"]], "target":handle, "criteria":["Two minutes"]] as [String: Any])
+        }
         model.command = "Two minutes"
         model.sendCommand()
+        await model.dialogueJob?.value
+        model.commandUnderstandingCheck = nil
         try check(!model.reminders.contains { $0.id == question.id },
                   "Submitting a user reply on the question's conversation clears the question")
         checks += try await timerTool(in: screen)
@@ -340,7 +338,7 @@ enum CardReminderCheck {
         model.acknowledgeTimerFromTool(tea)
         try StateMachineCheck.require(model.reminders.map(\.owner) == [toast] && model.timerEntries.filter(\.finished).count == 2,
             "Acknowledging Tea leaves Toast ringing and keeps both finished entries available", &checks)
-        model.persistSideTasks()
+        model.commitTaskChanges()
         let restored = AppModel(defaults: defaults)
         restored.isLiveTest = true
         restored.loadSideTasks()
@@ -357,8 +355,8 @@ enum CardReminderCheck {
         let editor = NSHostingView(rootView: TimerCard(model: restored).background(Color.white))
         panel.contentView = editor
         try await Task.sleep(for: .milliseconds(250))
-        // Centers of the second preset and Start in the empty 328-point editor, measured from its top left.
-        for (x, y): (CGFloat, CGFloat) in [(87, 96), (275, 59)] {
+        // Physical hit test at the centers of 15 min and Start in the 328-point editor.
+        for (x, y): (CGFloat, CGFloat) in [(139, 96), (275, 59)] {
             let local = NSPoint(x: x, y: editor.isFlipped ? y : editor.bounds.height - y)
             let point = editor.convert(local, to: nil)
             for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
@@ -407,7 +405,7 @@ enum CardReminderCheck {
         }
         let tea = try model.startTimer(seconds: 1, title: "Steep the tea")
         let bread = try model.startTimer(seconds: 1, title: "Check the bread")
-        model.dismissTask(tea)
+        model.collapse()
         model.hide()
         try await Task.sleep(for: .milliseconds(1200))
         model.tickTasks()
@@ -420,7 +418,7 @@ enum CardReminderCheck {
         else { throw AppError.message("Both elapsed countdowns must remain on the foreground panel after ten seconds without acknowledgement") }
         for _ in 0..<30 where soundCount < 4 { try await Task.sleep(for: .milliseconds(100)) }
         try StateMachineCheck.require(!panel.isKeyWindow && model.visibleTasks.contains { $0.id == bread }
-            && !model.visibleTasks.contains { $0.id == tea } && soundCount == 4
+            && model.visibleTasks.contains { $0.id == tea } && soundCount == 4
             && soundTimes[2] - soundTimes[1] >= .seconds(4) && soundTimes[3] - soundTimes[2] >= .seconds(4),
             "Two elapsed timers keep their own visible receipts and share one repeating audible cadence", &checks)
         try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-countdown-awaiting-ack.png")
@@ -493,7 +491,7 @@ enum CardReminderCheck {
                          "intensity": "gentle", "delivery": "untilAcknowledged"]
         ])
         guard (result["views"] as? [String]) == [kiln.uuidString] else { throw AppError.message("Missing generated reminder view") }
-        late.dismissTask(kiln)
+        late.collapse()
         func kilnPhase(_ value: String) throws {
             guard let item = late.work.artifact(artifactID),
                   late.work.update(artifactID, expecting: item.revision, { $0.values["phase"] = value })
@@ -510,8 +508,8 @@ enum CardReminderCheck {
         }
         try StateMachineCheck.require(late.reminders.count == 1 && inspection.message == "Inspect batch 27."
             && inspection.intensity == .gentle && inspection.persistence == .persistent
-            && late.work.view(kiln)?.hidden == true && soundCount == afterAcknowledgement + 2,
-            "A generated event stays pending without an extra arrival sound when its hidden card advances", &checks)
+            && late.work.view(kiln)?.closed != true && late.collapsed && soundCount == afterAcknowledgement + 2,
+            "A generated event stays pending without an extra arrival sound when its folded card advances", &checks)
         try await SideScreenCheck.snapshot(eventPanel, path: "/tmp/orvlet-kiln-event.png")
         late.deliverReply("Choose a writable folder.", kind: .failure, taskID: export)
         guard let failureIndex = late.messages.lastIndex(where: { $0.taskID == export }) else {

@@ -1,7 +1,17 @@
 import Foundation
 
-/// Host execution facts consumed by capability verifiers. Legacy interpretation
-/// decoding is kept in Debug only to reproduce historical experiment fixtures.
+struct CardPresentationRule: Codable, Equatable {
+    let subject: String
+    let instruction: String
+}
+
+struct CardEditScope: Codable, Equatable {
+    let targetIDs: [UUID]
+    let futureRule: CardPresentationRule?
+    var includesExisting = true
+    var verifyExisting: Set<UUID> = []
+}
+
 struct RequestIntent: Codable {
     static let clarificationLimit = 160
     enum TaskAction: String, Codable { case perform, cancel, complete }
@@ -21,10 +31,11 @@ struct RequestIntent: Codable {
     var stepsComplete = false
     var goals: [String] = []
     var contextDetail = "state"
+    var includeOriginal: Bool? = nil
     var answer: String? = nil
     var timerSeconds: Double? = nil
-    var timerEvidence: String? = nil
     var targetTaskID: String? = nil
+    var cardEditScope: CardEditScope? = nil
     var referenceTaskID: UUID? = nil
     var placement: CardPlacement? = nil
     var restoreTaskID: String? = nil
@@ -32,6 +43,7 @@ struct RequestIntent: Codable {
     var initialURL: String? = nil
     var presentationOnly = false
     var clarificationQuestion: String? = nil
+    var clarificationOptions: [DialogueChoice]?
     var behavior: TaskBehavior = .snapshot
     var timeZones: [String] = []
     var route: Route = .auto
@@ -55,7 +67,6 @@ struct RequestIntent: Codable {
         }
 
         func validated(for request: String) throws -> RequestIntent {
-            // Waiting for human input is a non-executable state, not an incomplete execution plan.
             if let question = clarificationQuestion {
                 guard !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                     question.count <= Self.clarificationLimit
@@ -67,12 +78,10 @@ struct RequestIntent: Codable {
                 var asking = RequestIntent(
                     kind: kind, targetTaskID: targetTaskID,
                     requirements: Array(requirements.filter { $0.validated() }.prefix(6)),
-                    clarificationQuestion: question, route: route)
+                    clarificationQuestion: question, clarificationOptions: clarificationOptions, route: route)
                 asking.continuesClarification = continuesClarification
                 return asking
             }
-            // Category describes creation; existing-task controls carry their own
-            // capability and target. Normalize once, before steps are consumed.
             if kind == .timer, targetTaskID != nil, !steps.isEmpty,
                 steps.allSatisfy({ $0.tool == "control_task" }), timerSeconds == nil
             {
@@ -112,7 +121,7 @@ struct RequestIntent: Codable {
                 throw AppError.message("Unknown media setting.")
             }
             if let interval = updateIntervalSeconds {
-                guard interval.isFinite, (1...3600).contains(interval) else {
+                guard interval.isFinite, TaskRefresh.localInterval.contains(interval) else {
                     throw AppError.message("Use a bounded explicit update interval.")
                 }
             }
@@ -158,20 +167,11 @@ struct RequestIntent: Codable {
                 else { throw AppError.message("Initial navigation needs a valid web URL and a non-native request.") }
             }
             if isTimer && taskAction == .perform {
-                guard let seconds = timerSeconds, seconds.isFinite, seconds > 0, seconds <= 7 * 86400 else {
+                guard let seconds = timerSeconds, TimerRequest.valid(seconds: seconds) else {
                     throw ToolArgumentError(
                         path: "$.timerSeconds",
                         issue:
-                            "for a new timer, supply the explicitly requested duration converted to seconds (greater than zero, at most 604800); do not invent a duration"
-                    )
-                }
-                guard let evidence = timerEvidence?.trimmingCharacters(in: .whitespacesAndNewlines),
-                    !evidence.isEmpty, request.contains(evidence)
-                else {
-                    throw ToolArgumentError(
-                        path: "$.timerEvidence",
-                        issue:
-                            "copy the exact duration phrase from the human request; keep its original language and units"
+                            "for a new timer, supply the explicitly requested duration converted to seconds (1 through 604800); do not invent a duration"
                     )
                 }
             }
@@ -189,8 +189,6 @@ struct RequestIntent: Codable {
             return value
         }
 
-        /// Recover from providers that omit tool calls without bypassing semantic
-        /// validation or granting a default capability to an unclassified request.
         @MainActor
         static func interpret(
             _ request: String, messages: [[String: Any]], schema: [String: Any],
@@ -235,10 +233,7 @@ struct RequestIntent: Codable {
                         (error as? URLError).map {
                             [URLError.timedOut, .networkConnectionLost].contains($0.code)
                         } ?? false
-                    // Interpretation has no side effects. One transient transport recovery shares
-                    // the existing two-attempt budget; auth/rate-limit errors and tool writes never retry here.
                     if !received && !transport { throw error }
-                    // Diagnostics contain validation categories, never model content or user text.
                     var failure = String(describing: type(of: error))
                     if case DecodingError.keyNotFound(let key, _) = error {
                         failure = "missing_field:" + key.stringValue
@@ -265,8 +260,7 @@ struct RequestIntent: Codable {
                         if transport { throw error }
                         throw PipelineFailure.interpretation
                     }
-                    // Repair the actual candidate, not a fresh blind interpretation. Keep it
-                    // bounded and marked as data; the original request remains authoritative.
+                    try DecisionLimit.claimRetry(or: error)
                     if received,
                         let candidate = try? StructuredResponse.arguments(
                             response, named: "interpret_request", allowJSON: true),
@@ -291,9 +285,8 @@ struct RequestIntent: Codable {
         }
 
         func allows(_ tool: String) -> Bool {
-            if tool == "calendar_create" || tool == "calendar_clarify" { return isCalendar }
+            if tool == "calendar_create" { return isCalendar }
             if tool == "timer_start" { return isTimer }
-            // Native tasks do not need to visit a notice's tracking links or change music.
             if isNative { return tool == "finish" }
             if route == .local {
                 return ["run_code", "present_ui", "control_task", "reuse_saved_ui", "finish", "visibility"].contains(
@@ -323,11 +316,12 @@ extension RequestIntent {
         steps = try c.decodeIfPresent([RequestStep].self, forKey: .steps) ?? []
         stepsComplete = try c.decodeIfPresent(Bool.self, forKey: .stepsComplete) ?? false
         goals = try c.decodeIfPresent([String].self, forKey: .goals) ?? []
+        includeOriginal = try c.decodeIfPresent(Bool.self, forKey: .includeOriginal)
         contextDetail = try c.decodeIfPresent(String.self, forKey: .contextDetail) ?? "state"
         answer = try c.decodeIfPresent(String.self, forKey: .answer)
         timerSeconds = try c.decodeIfPresent(Double.self, forKey: .timerSeconds)
-        timerEvidence = try c.decodeIfPresent(String.self, forKey: .timerEvidence)
         targetTaskID = try c.decodeIfPresent(String.self, forKey: .targetTaskID)
+        cardEditScope = try c.decodeIfPresent(CardEditScope.self, forKey: .cardEditScope)
         placement = try c.decodeIfPresent(CardPlacement.self, forKey: .placement)
         referenceTaskID = try c.decodeIfPresent(UUID.self, forKey: .referenceTaskID)
         restoreTaskID = try c.decodeIfPresent(String.self, forKey: .restoreTaskID)
@@ -335,6 +329,7 @@ extension RequestIntent {
         initialURL = try c.decodeIfPresent(String.self, forKey: .initialURL)
         presentationOnly = try c.decodeIfPresent(Bool.self, forKey: .presentationOnly) ?? false
         clarificationQuestion = try c.decodeIfPresent(String.self, forKey: .clarificationQuestion)
+        clarificationOptions = try c.decodeIfPresent([DialogueChoice].self, forKey: .clarificationOptions)
         behavior = try c.decodeIfPresent(TaskBehavior.self, forKey: .behavior) ?? .snapshot
         timeZones = try c.decodeIfPresent([String].self, forKey: .timeZones) ?? []
         route = try c.decodeIfPresent(Route.self, forKey: .route) ?? .auto

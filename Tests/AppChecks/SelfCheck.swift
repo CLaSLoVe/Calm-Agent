@@ -14,7 +14,7 @@
                 let toolNames = AgentToolRegistry.definitions.compactMap {
                     ($0["function"] as? [String: Any])?["name"] as? String
                 }
-                let advertised = Set(AgentToolName.allCases.map(\.rawValue)).union(["separate_cards"])
+                let advertised = Set(AgentToolName.allCases.map(\.rawValue))
                 try check(
                     Set(toolNames) == advertised && toolNames.count == advertised.count,
                     "Every advertised tool has a registered executor or partition handler and no duplicate schema")
@@ -135,48 +135,16 @@
                 try check(
                     SurfaceCache(defaults: defaults).get(SurfaceCache.pageKey("https://example.com/watch?v=two")!)
                         == nil, "Different video IDs cannot inherit another track's generated HTML")
-                var staleMedia = validated
-                staleMedia.markup = CardMarkup(
-                    html: "<h2>Old song</h2><button data-action='toggle'>||</button>", css: "")
                 var mediaPage = observation
                 mediaPage["mediaPrimary"] = true
-                var staleRejected = false
-                do { _ = try staleMedia.validated(observation: mediaPage) } catch { staleRejected = true }
-                try check(staleRejected, "Saved media HTML with a baked song title and playback state is rejected")
-                var dynamicButton = validated
-                dynamicButton.actions = [
-                    BoundCardAction(
-                        id: "toggle",
-                        binding: PageBinding(
-                            action: "click", role: "button", name: "Pause label that has already changed"))
-                ]
-                dynamicButton.markup = CardMarkup(
-                    html:
-                        "<h2 data-bind='title'></h2><small data-bind='status'></small><button data-bind='toggleLabel' data-action='toggle'>Pause</button>",
-                    css: "")
-                let repairedTransport = try dynamicButton.validated(observation: mediaPage)
-                try check(
-                    repairedTransport.actions?.first?.binding.action == "media"
-                        && repairedTransport.actions?.first?.binding.operation == "toggle",
-                    "Live transport labels bind to media semantics even after the webpage button name changes")
-                var minimalTransport = repairedTransport
-                minimalTransport.markup?.html =
-                    "<h2 data-bind='title'></h2><button data-bind='toggleLabel' data-action='toggle'></button>"
-                try check(
-                    try minimalTransport.validated(observation: mediaPage).markup != nil,
-                    "A live transport label represents playback without requiring a redundant status row")
-                var muteButton = dynamicButton
-                muteButton.actions = [
-                    BoundCardAction(
-                        id: "sound", binding: PageBinding(action: "click", role: "button", name: "Obsolete mute name"))
-                ]
-                muteButton.markup = CardMarkup(
-                    html:
-                        "<h2 data-bind='title'></h2><small data-bind='status'></small><button data-bind='muteLabel' data-action='sound'></button>",
-                    css: "")
-                try check(
-                    try muteButton.validated(observation: mediaPage).actions?.first?.binding.operation == "toggleMute",
-                    "Mute labels canonicalize to semantic controls instead of unstable webpage names")
+                var player = validated
+                player.markup = CardMarkup(html:"<button data-action='sound' data-bind='muteLabel'></button>", css:"")
+                player.actions = [.init(id:"sound", binding:.init(action:"click",role:"button",name:"Obsolete mute name"))]
+                let staleTarget = (try? player.validated(observation:mediaPage)) == nil
+                try check(staleTarget, "A stale click target cannot be silently replaced by a media action")
+                player.actions = [.init(id:"sound",binding:.init(action:"media",operation:"mute"))]
+                try check(try player.validated(observation:mediaPage).actions?.first?.binding.operation == "mute",
+                          "A live label cannot change a one-way mute to a toggle")
                 let next = validated.components[1].actions![1].binding
                 _ = try await model.performBrowserAction(next.dictionary)
                 let result = try await model.browser.webView.evaluateJavaScript(
@@ -616,7 +584,7 @@
                     "You are cordially invited to a seminar. Speaker: Dr. Alex Example. Date: 5 November 2026 (Thursday). Time: 2:00 pm - 3:00 pm. Venue: Room 101."
                 let draft = CalendarDraft(
                     title: "Reliable Interactive Systems — Dr. Alex Example", start: "2026-11-05T14:00:00",
-                    end: "2026-11-05T15:00:00", timeZone: "Asia/Hong_Kong", category: "work", kind: "seminar",
+                    end: "2026-11-05T15:00:00", timeZone: "Asia/Hong_Kong", calendar: "工作",
                     location: "Room 101", notes: notice)
                 let prepared = try CalendarService.prepare(
                     draft, calendar: "工作", hostTimeZone: TimeZone(secondsFromGMT: 0)!)
@@ -625,10 +593,8 @@
                     "Calendar events convert source time zone to host-local AppleScript dates")
                 var missingEnd = draft
                 missingEnd.end = nil
-                let assumed = try CalendarService.prepare(missingEnd, calendar: "工作")
-                try check(
-                    assumed.assumedEnd && assumed.notes.contains("one hour"),
-                    "A seminar without an end gets an explicit one-hour assumption")
+                try check((try? CalendarService.prepare(missingEnd, calendar: "工作")) == nil,
+                    "Calendar execution never infers an end time from an event category")
                 var invalidDate = draft
                 invalidDate.start = "2026-02-30T14:00:00"
                 var rejectedDate = false
@@ -666,23 +632,26 @@
                     default: throw AppError.message("Unexpected calendar command")
                     }
                 }
-                let added = try await calendar.create(draft)
+                let scope = UUID()
+                let added = try await calendar.create(draft, scope: scope)
                 try check(
                     added["verified"] as? Bool == true && added["calendar"] as? String == "工作" && writes == 1,
-                    "Calendar action chooses a writable work calendar and requires read-back")
-                let duplicate = try await calendar.create(draft)
-                try check(
-                    duplicate["status"] as? String == "exists" && writes == 1,
-                    "Repeating the same calendar request does not create a duplicate")
+                    "Calendar writes only to the selected writable destination and requires read-back")
+                let conflict = try await calendar.create(draft, scope: scope)
+                var same = draft
+                same.resolution = (conflict["existing"] as? [[String:Any]])?.first?["reuse"] as? String
+                let duplicate = try await calendar.create(same, scope: scope)
+                try check(duplicate["status"] as? String == "exists" && writes == 1,
+                    "The selected existing event is read back without a second write")
                 var alternate = draft
                 alternate.title += " (Seminar)"
-                let possible = try await calendar.create(alternate)
+                let possible = try await calendar.create(alternate, scope: scope)
                 try check(
-                    possible["status"] as? String == "possible_duplicate" && writes == 1,
+                    possible["status"] as? String == "conflict" && writes == 1,
                     "A reworded event at the same time and venue is flagged before creating")
                 written = nil
                 var cancelledWrite = false
-                do { _ = try await calendar.create(draft, shouldProceed: { false }) } catch { cancelledWrite = true }
+                do { _ = try await calendar.create(draft, scope: scope, shouldProceed: { false }) } catch { cancelledWrite = true }
                 try check(
                     cancelledWrite && writes == 1, "A new user instruction can stop a calendar write before it commits")
                 calendar.journalDirectory = journalRoot.appendingPathComponent("uncertain")
@@ -695,9 +664,9 @@
                     }
                     throw AppError.message("Unexpected read")
                 }
-                do { _ = try await calendar.create(draft) } catch {}
+                do { _ = try await calendar.create(draft, scope: scope) } catch {}
                 let writesAfterFailure = writes
-                do { _ = try await calendar.create(draft) } catch {}
+                do { _ = try await calendar.create(draft, scope: scope) } catch {}
                 try check(
                     writes == writesAfterFailure, "An uncertain calendar write is journaled and never blindly retried")
                 let scriptValidation = try await CalendarService().run(["validate", "2026-11-05T14:00:00"])
@@ -757,8 +726,7 @@
                 let quiet = AppModel(defaults: defaults)
                 quiet.isLiveTest = true
                 quiet.persistHistory = false
-                let oldBrowser = BrowserController(model: quiet)
-                quiet.parkedBrowsers[oldBrowser.id] = oldBrowser
+                let oldBrowser = try quiet.browserSessions.openBackground()
                 var oldMusic = SideTask(id: oldBrowser.id, kind: .web, title: "Earlier paused song")
                 oldMusic.hasMedia = true
                 oldMusic.listening = true

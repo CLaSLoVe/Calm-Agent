@@ -52,16 +52,8 @@
                             && !anchor.intersects(layout.content)
                     }, "One shell stays on screen while preserving corner and center compact anchors")
                 try check(
-                    AppModel.timerSeconds("计时12分钟") == 720 && AppModel.timerSeconds("timer 1.5 minutes") == 90
-                        && AppModel.timerSeconds("不要计时12分钟") == nil, "Fast timer parsing accepts exact requests only")
-                try check(
-                    AppModel.timerSeconds("帮我计时十分钟") == 600 && AppModel.timerSeconds("请设一个半小时的计时器") == 1800
-                        && AppModel.timerSeconds("计时一分半") == 90
-                        && AppModel.timerSeconds("start a timer for 1 hour 20 minutes") == 4800,
-                    "Common Chinese and English durations bypass model interpretation")
-                try check(
-                    AppModel.timerSeconds("比如计时十分钟") == nil && AppModel.timerSeconds("解释一下计时10分钟") == nil,
-                    "Examples and explanations do not start a timer")
+                    TimerRequest.valid(seconds: 90) && !TimerRequest.valid(seconds: .nan),
+                    "Countdown arguments must be finite and within range")
                 model.busy = true
                 model.latestIntent = "Keep the unrelated task"
                 model.agent.interpretationOverride = { _ in RequestIntent(kind: .general) }
@@ -95,9 +87,9 @@
                     "Pause retains remaining time")
                 model.timerAction(timer, action: "toggle")
                 try check(model.sideTasks.first?.deadline != nil, "Resume uses retained duration")
-                model.dismissTask(timer)
+                model.collapse()
                 try check(
-                    model.sideTasks.first?.deadline != nil && model.visibleTasks.isEmpty, "Hiding does not stop a timer"
+                    model.sideTasks.first?.deadline != nil && model.visibleTasks.contains { $0.id == timer }, "Folding does not stop a timer"
                 )
                 model.selectTask(timer)
                 model.selectChat(true)
@@ -189,7 +181,7 @@
                 model.cardAction(first.id, action: "next", value: nil)
                 try await pause()
                 try check(
-                    first !== second && model.parkedBrowsers.count == 1,
+                    first !== second && model.browserSessions.parked.count == 1,
                     "Web tasks retain separate live source contexts")
                 try check(
                     (try await second.webView.evaluateJavaScript("document.querySelector('#result').textContent"))
@@ -385,15 +377,15 @@
                 try check(
                     ordered.orderedTasks.map(\.id) == [c.id, b.id, d.id, a.id],
                     "New tasks append to manual order and dropping after the final row moves to the end")
-                ordered.dismissTask(c.id)
+                ordered.closeTask(c.id)
                 try check(
                     ordered.ambientTasks.map(\.id) == [b.id, d.id],
-                    "Hidden tasks keep their position but do not consume a compact slot")
-                ordered.selectTask(c.id)
+                    "Closed tasks do not consume a compact slot")
+                ordered.openLibraryCard(c.id, inCapsule: true)
                 try check(
                     ordered.ambientTasks.map(\.id) == [c.id, b.id],
-                    "Restoring a hidden task recovers its manual position")
-                ordered.persistSideTasks()
+                    "Restoring a closed task recovers its manual position")
+                ordered.commitTaskChanges()
                 let recovered = AppModel(defaults: orderingStore)
                 recovered.settings = AppSettings()
                 recovered.loadSideTasks()
@@ -430,7 +422,7 @@
                 defer { store.removePersistentDomain(forName: storeName) }
                 let savedTasks = AppModel(defaults: store)
                 savedTasks.sideTasks = model.sideTasks
-                savedTasks.persistSideTasks()
+                savedTasks.commitTaskChanges()
                 let restoredTasks = AppModel(defaults: store)
                 restoredTasks.loadSideTasks()
                 try check(
@@ -520,16 +512,16 @@
                 try await pause()
                 try await snapshot(delegate.commandPanel!, path: "/tmp/orvlet-command.png")
                 model.selectChat(false)
-                model.dismissTask(timer)
+                model.collapse()
                 if let i = model.sideTasks.firstIndex(where: { $0.id == timer }) {
                     model.sideTasks[i].deadline = Date().addingTimeInterval(-1)
                 }
                 model.tickTasks()
                 try check(
                     model.sideTasks.first(where: { $0.id == timer })?.finished == true
-                        && !model.visibleTasks.contains(where: { $0.id == timer })
+                        && model.collapsed && model.visibleTasks.contains(where: { $0.id == timer })
                         && model.displayedReminders.contains(where: { $0.owner == timer && $0.persistence == .persistent }),
-                    "A hidden timer posts a persistent foreground reminder while its source card stays hidden")
+                    "A folded timer posts a persistent foreground reminder")
                 model.timerAction(timer, action: "stop")
                 try check(
                     model.sideTasks.first(where: { $0.id == timer })?.status == "Stopped"

@@ -1,10 +1,10 @@
 # Optional integrations
 
-These integrations are experimental developer surfaces. The built-in browser is the default, and **Allow local connections** is off by default. Neither integration requires a bundled provider key.
+These integrations are experimental developer surfaces. The built-in browser is the default, and **Local agent connections** is off by default. Neither integration requires a bundled provider key.
 
 ## Loopback bridge
 
-Enable **Settings → Advanced → Allow local connections**. The app listens on `127.0.0.1:19243`, generates a per-run pairing token, and writes a discovery file in its application-support directory. The token grants access to supported page/history operations; do not commit it or share it with an untrusted client. Disabling connections stops the listener and removes the discovery file.
+Enable **Settings → Data → Features & Permissions → Local agent connections**. The app listens on `127.0.0.1:19243`, generates a per-run pairing token, and writes a discovery file in its application-support directory. The token grants access to supported page/history operations; do not commit it or share it with an untrusted client. Disabling connections stops the listener and removes the discovery file.
 
 ## Chrome / Edge extension
 

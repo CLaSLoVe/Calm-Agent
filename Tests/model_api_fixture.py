@@ -18,6 +18,11 @@ def task_memory_response(body):
                     changes.append(dict(operation='set', kind='constraint', topic=topic,
                                         source=row['source'], quote=evidence))
         name, arguments = 'update_task_memory', {'changes': changes}
+    elif functions == ['place']:
+        packet = next(json.loads(m['content']) for m in messages if m['role'] == 'user' and m['content'].startswith('{'))
+        assert packet['request'] == '导出时用什么币种？只回复币种。'
+        assert 'keep_route' in body['tools'][0]['function']['parameters']['properties']['layout']['enum']
+        name, arguments = 'place', {'layout': 'keep_route'}
     else:
         facts = [m['content'] for m in messages if m['content'].startswith('Prior task constraint')]
         assert any('只看港股' in f for f in facts) and any('金额改用美元' in f for f in facts), facts
@@ -32,11 +37,10 @@ def task_memory_response(body):
 
 def respond(path, body, headers):
     if path.startswith('/api-wire/music-placement/'):
-        request = json.loads(body['messages'][-1]['content'])['request']
-        content = 'phonk' if request == '放点phonk' else ''
-        # The model picks the old card by title. The host owns the final destination.
-        placement = dict(layout='operate', context=['c0'], operationQuote=request, nextUse='act',
-                         musicContentQuote=content, members=[], sharedContent=True, method='none')
+        assert json.loads(body['messages'][-1]['content'])['request']
+        # The model explicitly selects c0 even when a different player is active.
+        placement = dict(layout='operate', context=['c0'], nextUse='act',
+                         members=[], method='none')
         return 200, {'choices': [{'message': {'role': 'assistant', 'tool_calls': [
             {'id': 'music_placement', 'type': 'function', 'function': {'name': 'place', 'arguments': json.dumps(placement)}}]}}]}
     if path.startswith('/api-wire/task-memory/'):
@@ -57,7 +61,8 @@ def respond(path, body, headers):
             if question['type'] == 'predicate':
                 answers.append({'name': name, 'type': 'predicate', 'probability': .95})
             else:
-                selected = {'route': 'new', 'instance': 'automatic', 'family': 'general', 'group': 'single', 'delivery': 'unspecified'}[name]
+                selected = {'route': 'new', 'instance': 'automatic', 'family': 'general', 'group': 'single',
+                            'delivery': 'unspecified', 'cardScope': 'ordinary'}[name]
                 choices = [option['value'] for option in question['choices']]
                 assert selected in choices and all('description' in option for option in question['choices'])
                 answers.append({'name': name, 'type': 'choice', 'choice': selected, 'confidence': 1,

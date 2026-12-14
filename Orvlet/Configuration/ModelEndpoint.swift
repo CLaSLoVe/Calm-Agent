@@ -33,7 +33,7 @@ enum ModelReasoning: String, Codable, CaseIterable {
     case automatic, provider, none, minimal, low, medium, high, xhigh, max
     var title: String {
         switch self {
-        case .automatic: "Automatic (Orvlet)"
+        case .automatic: "Automatic (Ferrila)"
         case .provider: "Provider default"
         default: rawValue.capitalized
         }
@@ -57,6 +57,9 @@ struct ModelOptions: Codable, Equatable {
     var parameters = ""
     var headers = ""
 
+    var requestParameters: [String: Any] {
+        get throws { try object(parameters, label: "Request parameters") }
+    }
     func object(_ source: String, label: String) throws -> [String: Any] {
         if source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return [:] }
         guard let data = source.data(using: .utf8),
@@ -77,14 +80,12 @@ struct ModelOptions: Codable, Equatable {
         if !timeout.isEmpty, Double(timeout).map({ $0.isFinite && $0 > 0 && $0 <= 3600 }) != true {
             throw AppError.message("Timeout must be between 0 and 3600 seconds, or blank.")
         }
-        let parameters = try object(parameters, label: "Request parameters")
-        // The host owns conversation state and tool definitions. Overrides tune the wire protocol,
-        // never silently replace the task or turn on a stream this client cannot consume.
+        let parameters = try requestParameters
         for key in [
             "model", "messages", "input", "tools", "stream", "previous_response_id", "conversation", "background",
         ]
         where parameters[key] != nil {
-            throw AppError.message("Orvlet manages ‘\(key)’. Remove it from request parameters.")
+            throw AppError.message("Ferrila manages ‘\(key)’. Remove it from request parameters.")
         }
         let headers = try object(headers, label: "Request headers")
         for (name, value) in headers {
@@ -93,7 +94,7 @@ struct ModelOptions: Codable, Equatable {
             else { throw AppError.message("Request headers need valid names and single-line text values.") }
             if ["host", "content-length", "content-type", "transfer-encoding", "connection"].contains(name.lowercased())
             {
-                throw AppError.message("Orvlet manages the \(name) header.")
+                throw AppError.message("Ferrila manages the \(name) header.")
             }
         }
         if authentication == .custom {
@@ -113,7 +114,12 @@ struct ModelOptions: Codable, Equatable {
     }
 }
 
+enum GPTMode: String, Codable, CaseIterable {
+    case economy, balanced, performance
+}
+
 struct Endpoint: Codable, Equatable {
+    var gptMode = GPTMode.performance
     var baseURL = ""
     var model = ""
     var vision = false
@@ -124,9 +130,10 @@ struct Endpoint: Codable, Equatable {
         self.vision = vision
         self.options = options
     }
-    enum CodingKeys: String, CodingKey { case baseURL, model, vision, options }
+    enum CodingKeys: String, CodingKey { case baseURL, model, vision, options, gptMode }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        gptMode = try c.decodeIfPresent(GPTMode.self, forKey: .gptMode) ?? .performance
         baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? ""
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
         vision = try c.decodeIfPresent(Bool.self, forKey: .vision) ?? false
@@ -144,7 +151,6 @@ struct Endpoint: Codable, Equatable {
         else { return nil }
         if !options.exactURL {
             var path = parts.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            // A supplied standard endpoint can also be switched to another protocol.
             for api in ModelAPI.allCases {
                 if path == api.path {
                     path = ""
@@ -163,8 +169,6 @@ struct Endpoint: Codable, Equatable {
 
 
 extension Endpoint {
-    /// Official GPT-6 tool workflows use Responses. Leave custom providers and
-    /// explicitly pinned URLs untouched; never downgrade reasoning to bypass a 400.
     var toolCompatible: Endpoint {
         guard completionURL?.host == "api.openai.com", (model.lowercased().hasPrefix("gpt-6-") || model.lowercased().hasPrefix("gpt-6.")),
             options.api == .chatCompletions, !options.exactURL else { return self }

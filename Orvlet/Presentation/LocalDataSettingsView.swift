@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import WebKit
 
@@ -8,61 +9,186 @@ struct LocalDataSettingsView: View {
     @State private var clearing: LocalDataKind?
     @State private var notice = ""
     @State private var reviewingMemory = false
+    @State private var resetPredictions = false
+
+    @State private var confirmingReset = false
+    @State private var resetApp = false
+    private var language: CommandBarLanguage { .init(interfaceLanguage:model.settings.preferredInterfaceLanguage) }
+    private var resetAvailable: Bool {
+        model.canClearLocalData && model.workJobs.isEmpty && model.journalQueue.isEmpty && clearing == nil
+    }
+
+    @State private var managing = false
+    @Environment(\.colorScheme) private var scheme
+    private var ink: Color { CalmVisualStyle.tint(model.settings.theme.color, scheme:scheme) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                Text(reviewingMemory ? "Saved memory" : "Local data")
-                    .font(.system(size: 16, weight: .medium, design: .rounded))
-                Spacer()
-                Button(reviewingMemory ? "Done" : "Review memory") {
-                    reviewingMemory.toggle()
-                }
-                .controlSize(.small)
-                .accessibilityIdentifier("review-saved-memory")
-            }
-            if reviewingMemory {
-                SavedMemoryList(model: model)
+        VStack(alignment: .leading, spacing: 12) {
+            if confirmingReset {
+                resetConfirmation
             } else {
-                VStack(spacing: 0) {
-                    ForEach(LocalDataKind.allCases) { kind in
-                        if kind != .interfaces { Divider().opacity(0.35).padding(.leading, 44) }
-                        row(kind)
+                HStack(spacing:12) {
+                    Text(reviewingMemory ? language.text("已保存的记忆","Saved memory") : language.text("本地数据","Local data"))
+                        .font(.system(size:16,weight:.semibold,design:.rounded))
+                    Spacer()
+                    Button(reviewingMemory ? language.text("完成","Done") : language.text("查看记忆","Review memory")) {
+                        managing = false
+                        reviewingMemory.toggle()
+                    }
+                    .font(.system(size:12,weight:.medium)).foregroundStyle(ink)
+                    .accessibilityIdentifier("review-saved-memory")
+                    if !reviewingMemory {
+                        Button {
+                            managing.toggle()
+                        } label: {
+                            Image(systemName:"ellipsis").font(.system(size:14,weight:.semibold))
+                                .frame(width:28,height:26)
+                                .background(managing ? Color.primary.opacity(0.07) : .clear,in:Capsule())
+                                .contentShape(Rectangle())
+                        }.foregroundStyle(.secondary).help(language.text("管理记忆","Manage memory"))
+                        .accessibilityLabel(language.text("管理记忆","Manage memory"))
+                        .accessibilityIdentifier("manage-agent-memory")
+                    }
+                }.buttonStyle(.plain)
+                if reviewingMemory {
+                    SavedMemoryList(model:model,interfaces:model.interfaceMemory)
+                } else if managing {
+                    VStack(spacing:0) {
+                        option(language.text("重置个性化偏好…","Reset personalization…"), icon:"slider.horizontal.3", id:"reset-personalization") {
+                            resetPredictions = true
+                        }
+                        Divider().opacity(0.35).padding(.leading,40)
+                        option(language.text("清除全部 Agent 记忆…","Clear all agent memory…"), icon:"eraser", id:"clear-agent-memory") {
+                            resetApp = false
+                            confirmingReset = true
+                            managing = false
+                        }.disabled(!resetAvailable)
+                        Divider().opacity(0.35).padding(.leading,40)
+                        option("Reset App…",icon:"arrow.counterclockwise",id:"reset-app") {
+                            resetApp = true
+                            confirmingReset = true
+                            managing = false
+                        }.disabled(!resetAvailable)
+                    }
+                    .confirmationDialog(language.text("重置指令、排序和窗口偏好？","Reset learned commands, task ranking and window preferences?"),
+                        isPresented:$resetPredictions,titleVisibility:.visible) {
+                        Button(language.text("重置","Reset"),role:.destructive) {
+                            model.resetPersonalization()
+                            managing = false
+                            notice = language.text("已重置个性化偏好。","Personalization reset.")
+                        }
+                        Button(language.text("取消","Cancel"),role:.cancel) {}
+                    }
+                } else {
+                    VStack(spacing:0) {
+                        ForEach(LocalDataKind.allCases) { kind in
+                            if kind != .interfaces { Divider().opacity(0.35).padding(.leading,40) }
+                            row(kind)
+                        }
+                        Divider().opacity(0.35).padding(.leading,40)
+                        Button {
+                            do {
+                                let folder = try AgentMemoryReset.desktop.userContent(model)
+                                if !NSWorkspace.shared.open(folder) { notice = "Could not open the folder." }
+                            } catch { notice = error.localizedDescription }
+                        } label: {
+                            HStack(spacing:12) {
+                                Image(systemName:"folder").font(.system(size:16)).frame(width:28).foregroundStyle(.secondary)
+                                Text(language.text("生成文件与附件","Generated files and attachments")).font(.system(size:12,weight:.medium))
+                                Spacer()
+                                HStack(spacing:5) {
+                                    Text(language.text("在 Finder 中显示","Reveal in Finder"))
+                                    Image(systemName:"arrow.up.right").font(.system(size:9,weight:.semibold))
+                                }.font(.system(size:11,weight:.medium)).foregroundStyle(ink)
+                            }.padding(.vertical,13).contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityIdentifier("reveal-agent-files")
                     }
                 }
-                if !notice.isEmpty {
-                    Text(notice).font(.system(size: 10)).foregroundStyle(.secondary)
-                }
             }
+            if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(.secondary) }
         }
         .padding(19).frame(maxWidth: .infinity, alignment: .leading)
         .background(.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 19))
         .overlay(RoundedRectangle(cornerRadius: 19).strokeBorder(.primary.opacity(0.06), lineWidth: 0.5))
         .task { model.resumePendingConversationClear(); await refreshSizes() }
         .confirmationDialog(
-            "Clear \(pendingClear?.title.lowercased() ?? "data")?",
+            language.text("清除\(pendingClear?.chineseTitle ?? "数据")？","Clear \(pendingClear?.title.lowercased() ?? "data")?"),
             isPresented: Binding(get: { pendingClear != nil }, set: { if !$0 { pendingClear = nil } }),
             titleVisibility: .visible, presenting: pendingClear
         ) { kind in
-            Button(kind == .interfaces ? "Clear & reset" : "Clear", role: .destructive) {
+            Button(language.text("清除",kind == .interfaces ? "Clear & reset" : "Clear"), role: .destructive) {
                 pendingClear = nil
                 clearing = kind
                 Task {
                     let cleared = await model.clearLocalData(kind)
                     notice =
                         cleared
-                        ? (kind == .interfaces
-                            ? "Saved interfaces reset." : "\(kind.title) cleared.")
-                        : (model.canClearLocalData ? "Could not finish clearing local data. Try again."
-                           : "Wait for the current request to finish, then try again.")
+                        ? language.text("已清除\(kind.chineseTitle)。",kind == .interfaces ? "Saved interfaces reset." : "\(kind.title) cleared.")
+                        : (model.canClearLocalData ? language.text("清理未完成，请重试。","Could not finish clearing local data. Try again.")
+                           : language.text("请等待当前请求结束后重试。","Wait for the current request to finish, then try again."))
                     await refreshSizes()
                     clearing = nil
                 }
             }
-            Button("Cancel", role: .cancel) { pendingClear = nil }
+            Button(language.text("取消","Cancel"), role: .cancel) { pendingClear = nil }
         } message: { kind in
-            Text(kind.confirmation)
+            Text(language.text(kind.chineseConfirmation,kind.confirmation))
         }
+    }
+
+    private func option(_ title:String, icon:String, id:String, action:@escaping () -> Void) -> some View {
+        Button(action:action) {
+            HStack(spacing:12) {
+                Image(systemName:icon).frame(width:28).foregroundStyle(.secondary)
+                Text(title).font(.system(size:13,weight:.medium))
+                Spacer()
+                Image(systemName:"chevron.right").font(.system(size:10,weight:.medium)).foregroundStyle(.tertiary)
+            }.frame(minHeight:42).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityIdentifier(id)
+    }
+
+    private var resetConfirmation: some View {
+        VStack(alignment:.leading,spacing:16) {
+            Text(resetApp ? "Reset App?" : "Clear agent memory?")
+                .font(.system(size:18,weight:.semibold,design:.rounded))
+            Grid(alignment:.leading, horizontalSpacing:16, verticalSpacing:9) {
+                GridRow {
+                    Text(language.text("清除","Clear")).foregroundStyle(.secondary)
+                    Text(language.text("任务、对话和使用记录","Tasks, conversations and learned history"))
+                }
+                GridRow {
+                    Text(language.text("保留","Keep")).foregroundStyle(.secondary)
+                    Text("Settings and sign-ins")
+                }
+                if resetApp {
+                    GridRow {
+                        Text("Restore").foregroundStyle(.secondary)
+                        Text("All built-in cards with default settings")
+                    }
+                }
+                GridRow {
+                    Text("Finder").foregroundStyle(.secondary)
+                    Text(language.text("生成的工具、文件和附件单独保存","Generated tools, files and attachments stay on disk"))
+                }
+            }.font(.system(size:12)).fixedSize(horizontal:false,vertical:true)
+            HStack(spacing:18) {
+                Spacer()
+                Button(language.text("取消","Cancel")) { confirmingReset = false }
+                    .font(.system(size:12,weight:.medium)).foregroundStyle(.secondary)
+                    .keyboardShortcut(.cancelAction).accessibilityIdentifier("cancel-agent-reset")
+                Button(role:.destructive) {
+                    guard resetAvailable, model.preferences === UserDefaults.standard,
+                          !model.isLiveTest, !MemoryDatabase.runsChecks else { return }
+                    do { try AgentMemoryReset.desktop.quitAndClear(resetApp:resetApp) }
+                    catch { notice = error.localizedDescription }
+                } label: {
+                    Text(resetApp ? "Reset and quit" : "Clear and quit").font(.system(size:12,weight:.semibold))
+                        .foregroundStyle(scheme == .dark ? Color.black : .white)
+                        .padding(.horizontal,14).frame(height:30)
+                        .background(scheme == .dark ? Color(white:0.85) : Color(white:0.22),in:RoundedRectangle(cornerRadius:8))
+                }.disabled(!resetAvailable).accessibilityIdentifier("confirm-agent-reset")
+            }.buttonStyle(.plain).padding(.top,4)
+        }.frame(maxWidth:.infinity,alignment:.leading)
     }
 
     private func row(_ kind: LocalDataKind) -> some View {
@@ -70,8 +196,8 @@ struct LocalDataSettingsView: View {
             Image(systemName: kind.symbol).font(.system(size: 16, weight: .regular))
                 .foregroundStyle(.secondary).frame(width: 28)
             VStack(alignment: .leading, spacing: 5) {
-                Text(kind.title).font(.system(size: 12, weight: .medium))
-                Text(kind.detail).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(2)
+                Text(language.text(kind.chineseTitle,kind.title)).font(.system(size: 12, weight: .medium))
+                Text(language.text(kind.chineseDetail,kind.detail)).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(2)
             }
             Spacer(minLength: 8)
             Text(kind == .web ? webSize : LocalDataSize.label(model.storedBytes(for: kind)))
@@ -117,16 +243,22 @@ struct LocalDataSettingsView: View {
 
 private struct SavedMemoryList: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var interfaces: InterfaceMemory
     @State private var confirming: String?
     @State private var notice = ""
 
     var body: some View {
+        let preferences = interfaces.cardRules.map { rule in
+            MemoryListItem(id: "card/" + rule.subject, kind: .card(rule), title: rule.instruction,
+                           detail: rule.subject, updated: nil)
+        }
         let tasks = model.taskMemoryItems
         let sites = model.siteMemoryItems
         VStack(alignment: .leading, spacing: 14) {
-            if tasks.isEmpty && sites.isEmpty {
+            if preferences.isEmpty && tasks.isEmpty && sites.isEmpty {
                 Text("No saved memory").font(.callout).foregroundStyle(.secondary)
             }
+            group("Card preferences", preferences)
             group("Task memory", tasks)
             group("Website experience", sites)
             if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(.secondary) }
@@ -138,14 +270,16 @@ private struct SavedMemoryList: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text(title).font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.secondary).padding(.bottom, 5)
-                ForEach(items.sorted { $0.updated > $1.updated }) { item in
+                ForEach(items.sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }) { item in
                     Divider().opacity(0.35)
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(item.title).font(.system(size: 13, weight: .medium))
                             Text(item.detail).font(.system(size: 11)).foregroundStyle(.secondary)
-                            Text(item.updated.formatted(date: .abbreviated, time: .shortened))
-                                .font(.system(size: 10)).foregroundStyle(.secondary)
+                            if let updated = item.updated {
+                                Text(updated.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                            }
                         }
                         .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 4)
@@ -153,8 +287,12 @@ private struct SavedMemoryList: View {
                             Button("Cancel") { confirming = nil }
                                 .controlSize(.small)
                             Button("Forget", role: .destructive) {
-                                let deleted = item.kind == .task
-                                    ? model.removeTaskMemoryItem(item.id) : model.removeSiteMemoryItem(item.id)
+                                let deleted: Bool
+                                switch item.kind {
+                                case .task: deleted = model.removeTaskMemoryItem(item.id)
+                                case .site: deleted = model.removeSiteMemoryItem(item.id)
+                                case .card(let rule): deleted = (try? interfaces.forget(rule)) != nil
+                                }
                                 confirming = nil
                                 notice = deleted ? "" : "Could not forget this memory."
                             }
@@ -174,5 +312,103 @@ private struct SavedMemoryList: View {
                 }
             }
         }
+    }
+}
+
+
+extension AppModel {
+    func resetPersonalization() {
+        predictionEngine.reset()
+        presentationMemory.reset()
+        taskRanking.reset()
+    }
+}
+
+struct PrivacyNotice: View {
+    let chinese: Bool
+    private static let sections: [String] = {
+        guard let url = Bundle.main.url(forResource: "PRIVACY", withExtension: "md"),
+              let policy = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        return policy.components(separatedBy: "\n## ")
+    }()
+
+    static func paragraphs(chinese: Bool) -> [String] {
+        let title = chinese ? "中文" : "English"
+        guard let section = sections.first(where: { $0.hasPrefix(title + "\n") }) else { return [] }
+        return section.split(separator: "\n").dropFirst().map(String.init)
+    }
+
+    var body: some View {
+        let paragraphs = Self.paragraphs(chinese: chinese)
+        VStack(alignment: .leading, spacing: 16) {
+            if paragraphs.isEmpty {
+                Text("Privacy policy unavailable.")
+            }
+            ForEach(paragraphs.indices, id: \.self) { index in
+                Text(LocalizedStringKey(paragraphs[index]))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .font(.system(size: 13)).lineSpacing(4).textSelection(.enabled)
+        .padding(.horizontal, 6).padding(.bottom, 12)
+        .accessibilityIdentifier("privacy-notice")
+    }
+}
+
+struct DailyPermissionSetup: View {
+    @ObservedObject var model: AppModel
+    let finish: () -> Void
+    @Environment(\.colorScheme) private var systemScheme
+    @State private var configured = false
+
+    private func label(_ zh: String, _ en: String) -> String {
+        model.settings.commandBarLanguage.text(zh, en)
+    }
+
+    var body: some View {
+        let scheme = model.settings.appearance.scheme ?? systemScheme
+        let catalog = model.featureCatalog
+        VStack(alignment: .leading, spacing: 22) {
+            Text(label("日常权限", "Everyday permissions"))
+                .font(.system(size: 25, weight: .semibold, design: .rounded))
+            ScrollView {
+                FeatureRows(model: model, features: catalog.everyday, preview: !configured)
+                    .padding(.trailing, 5)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                if configured { Task { await model.refreshSystemPermissions() } }
+            }
+            Spacer(minLength: 0)
+            Divider()
+            Text(label("macOS 会分别确认所需权限。授权长期有效，可在设置中撤销。Computer Use（实验性）单独开启，接管前仍会询问。",
+                       "macOS asks separately for system access. Choices persist until revoked in Settings. Computer Use (Experimental) is separate and always asks before takeover."))
+                .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 16) {
+                Spacer()
+                if configured {
+                    Button(label("完成", "Done"), action: finish).buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("finish-daily-permissions")
+                } else if model.configuringPermissions {
+                    ProgressView().controlSize(.small)
+                    Text(label("正在配置…", "Setting up…"))
+                } else {
+                    Button(label("稍后设置", "Not now"), action: finish)
+                        .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityIdentifier("skip-daily-permissions")
+                    Button(label("启用日常权限", "Enable everyday permissions")) {
+                        Task {
+                            await catalog.configureEveryday(in: model)
+                            configured = true
+                        }
+                    }
+                    .buttonStyle(.borderedProminent).accessibilityIdentifier("enable-daily-permissions")
+                }
+            }.controlSize(.large).frame(height: 36)
+        }
+        .padding(36).frame(width: 520, height: 710, alignment: .topLeading)
+        .background(CalmVisualStyle.windowFill(scheme))
+        .tint(CalmVisualStyle.tint(model.settings.theme.color, scheme: scheme))
+        .environment(\.colorScheme, scheme)
+        .preferredColorScheme(model.settings.appearance.scheme)
+        .onAppear { model.markPermissionsReviewed() }
     }
 }

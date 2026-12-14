@@ -1,5 +1,6 @@
 #if DEBUG
     import Foundation
+    import Carbon
 
     @MainActor
     enum CalendarOutcomeCheck {
@@ -26,8 +27,8 @@
             let request = "Add a seminar on 18 February 2027 from 10:00 to 11:00, Hong Kong time, in Example Room."
             let draft: [String: Any] = [
                 "title": "Example seminar", "start": "2027-02-18T10:00:00", "end": "2027-02-18T11:00:00",
-                "timeZone": "Asia/Hong_Kong", "kind": "seminar", "location": "Example Room",
-                "notes": "Synthetic test only",
+                "timeZone": "Asia/Hong_Kong", "calendar": "Work", "location": "Example Room",
+                "notes": "Synthetic test only", "authorization":"requested",
             ]
             let invented = "Event added to calendar: Example seminar."
             func tool(_ name: String, _ arguments: [String: Any]) -> [String: Any] {
@@ -76,13 +77,13 @@
             model.agent.completionOverride = { _ in
                 calls += 1
                 if calls == 1 { return response([tool("finish", ["outcome": "answer", "reply": invented])]) }
-                return response([tool("calendar_clarify", ["fields": ["date", "start"]])])
+                return response([tool("finish", ["outcome":"needs_input", "reply":"What should I use for the date, start time?", "options": [["title":"Later","detail":"I will provide the date and start time later"]]])])
             }
             let clarification = try await model.agent.run("Add a seminar to my calendar")
             try check(
                 clarification.hasPrefix("What should I use") && clarification.contains("date, start time")
                     && writes == 0,
-                "finish(answer) cannot forge a Calendar receipt; missing details use a host-generated question")
+                "finish(answer) cannot forge a Calendar receipt; missing details use a model-selected question")
 
             calls = 0
             model.agent.completionOverride = { _ in
@@ -112,22 +113,24 @@
                 if calls == 1 { return response([tool("calendar_create", draft)]) }
                 return ["role": "assistant", "content": invented]
             }
+            model.calendarService.permissionOverride = { _ in OSStatus(errAEEventNotPermitted) }
             var setupShown = 0
             model.onSetup = { setupShown += 1 }
             let accessReply = try await model.agent.run(request)
             try check(
                 !model.sideTasks.contains(where: { $0.kind == .calendar }) && calls == 1
-                    && model.agent.replyKind == .needsInput && model.calendarReadiness == .blocked && setupShown == 1
-                    && accessReply.contains("Setup") && accessReply.contains("Check Calendar"),
-                "A revoked Calendar permission opens setup and preserves the request without failure, retry or a false success"
+                    && model.agent.replyKind == .needsInput && model.calendarReadiness == .blocked && setupShown == 0
+                    && (accessReply.contains("Automation") || accessReply.contains("自动化")),
+                "A revoked Calendar permission gives a recovery path and preserves the request without failure, retry or a false success"
             )
 
+            model.calendarService.permissionOverride = nil
             calls = 0
             model.calendarService.runnerOverride = { args in
-                if args[0] == "list" { return "[{\"name\":\"Work\",\"writable\":true}]" }
+                if args[0] == "list" { return #"[{"name":"Work","writable":true}]"# }
                 if args[0] == "find" { return "[]" }
-                if args[0] == "create" { return "{\"uid\":\"fixture-event\",\"status\":\"created\"}" }
-                if args[0] == "read" { return "{\"uid\":\"wrong-event\"}" }
+                if args[0] == "create" { return #"{"uid":"fixture-event","status":"created"}"# }
+                if args[0] == "read" { return #"{"uid":"wrong-event"}"# }
                 throw AppError.message("Unexpected fixture command")
             }
             model.agent.completionOverride = { _ in

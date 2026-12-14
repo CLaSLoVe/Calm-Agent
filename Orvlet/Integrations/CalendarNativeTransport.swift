@@ -1,8 +1,10 @@
 import Carbon
 import Foundation
 
-/// Fixed Calendar Apple Events originate from Orvlet's signed process. A shell
-/// child cannot reliably use the app's scripting access-group entitlement.
+nonisolated struct CalendarSnapshotChanged: LocalizedError, ConfirmedOperationFailure {
+    var errorDescription: String? { "The observed objects changed before commit. Nothing was written. Observe again." }
+}
+
 nonisolated enum CalendarNativeTransport {
     static func code(_ value: String) -> OSType { value.utf8.reduce(0) { ($0 << 8) | UInt32($1) } }
     static func object(
@@ -39,9 +41,9 @@ nonisolated enum CalendarNativeTransport {
         for (key, value) in parameters { event.setParam(value, forKeyword: key) }
         return event
     }
-    static func send(_ event: NSAppleEventDescriptor, allowPrompt: Bool = false) throws -> NSAppleEventDescriptor {
+    static func send(_ event: NSAppleEventDescriptor) throws -> NSAppleEventDescriptor {
         let flags =
-            allowPrompt ? kAEWaitReply | kAECanInteract : kAEWaitReply | kAENeverInteract | kAEDoNotPromptForUserConsent
+            kAEWaitReply | kAENeverInteract | kAEDoNotPromptForUserConsent
         let options = NSAppleEventDescriptor.SendOptions(rawValue: UInt(flags))
         let reply = try event.sendEvent(options: options, timeout: 15)
         if let error = reply.paramDescriptor(forKeyword: AEKeyword(keyErrorNumber)), error.int32Value != 0 {
@@ -52,12 +54,12 @@ nonisolated enum CalendarNativeTransport {
         }
         return value
     }
-    static func get(_ object: NSAppleEventDescriptor, allowPrompt: Bool = false) throws -> NSAppleEventDescriptor {
+    static func get(_ object: NSAppleEventDescriptor) throws -> NSAppleEventDescriptor {
         try send(
-            request(OSType(kAEGetData), parameters: [AEKeyword(keyDirectObject): object]), allowPrompt: allowPrompt)
+            request(OSType(kAEGetData), parameters: [AEKeyword(keyDirectObject): object]))
     }
-    static func list(allowPrompt: Bool = false) throws -> String {
-        let calendars = try get(all(code("wres")), allowPrompt: allowPrompt)
+    static func list() throws -> String {
+        let calendars = try get(all(code("wres")))
         guard calendars.descriptorType == DescType(typeAEList) else {
             throw AppError.message("Calendar list could not be read")
         }
@@ -151,11 +153,11 @@ nonisolated enum CalendarNativeTransport {
                 AEKeyword(keyAEInsertHere): insertion, AEKeyword(keyAEPropData): properties,
             ])
     }
-    static func run(_ arguments: [String], allowPrompt: Bool = false) throws -> String {
+    static func run(_ arguments: [String]) throws -> String {
         func json(_ value: Any) throws -> String {
             String(decoding: try JSONSerialization.data(withJSONObject: value), as: UTF8.self)
         }
-        if arguments == ["list"] { return try list(allowPrompt: allowPrompt) }
+        if arguments == ["list"] { return try list() }
         guard let operation = arguments.first else { throw AppError.message("Missing Calendar operation") }
         if operation == "validate", arguments.count == 2 { return try formatter().string(from: date(arguments[1])) }
         if operation == "find", arguments.count == 3 { return try json(find(arguments[1], start: date(arguments[2]))) }
@@ -165,20 +167,15 @@ nonisolated enum CalendarNativeTransport {
                 container: calendar(arguments[1]))
             return try json(details(event, calendar: arguments[1], status: "confirmed"))
         }
-        guard operation == "create", arguments.count == 9 else {
+        guard operation == "create", arguments.count == 10 else {
             throw AppError.message("Unsupported Calendar operation")
         }
-        let command = try makeEventRequest(arguments)
+        let command = try makeEventRequest(Array(arguments.prefix(9)))
         guard try get(property(code("wr05"), of: calendar(arguments[1]))).booleanValue else {
             throw AppError.message("Calendar is not writable")
         }
-        if let existing = try find(arguments[1], start: date(arguments[3])).first(where: {
-            $0["title"] as? String == arguments[2]
-        }) {
-            return try json(existing)
-        }
-        // Exactly one creation send. If it times out, CalendarService retains
-        // its pending journal and will not blindly repeat the write.
+        let current = try find(arguments[1], start: date(arguments[3]))
+        guard try ToolConflict.version(current) == arguments[9] else { throw CalendarSnapshotChanged() }
         let event = try send(command)
         return try json(details(event, calendar: arguments[1], status: "created"))
     }

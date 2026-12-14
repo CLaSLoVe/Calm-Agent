@@ -128,7 +128,7 @@
                 if !coreOnly {
                     try await submit("放 Daft Punk 的 Get Lucky")
                     guard let music = model.sideTasks.first(where: { $0.isMediaTask }),
-                        let player = model.musicBrowser(music.id)
+                        let player = model.browserSessions.page(music.id)
                     else { throw AppError.message("Music player missing") }
                     func advancing() async throws {
                         let first = try await player.observe()

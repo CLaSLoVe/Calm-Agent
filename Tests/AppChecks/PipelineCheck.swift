@@ -3,7 +3,7 @@
 
     @MainActor
     enum PipelineCheck {
-        static func run() async throws -> [String] {
+        static func offlineContracts() async throws -> [String] {
             var checks: [String] = []
             func check(_ value: Bool, _ name: String) throws {
                 guard value else { throw AppError.message(name) }
@@ -16,8 +16,7 @@
                 name: "revise_interface", messages: [], schema: schema,
                 complete: { turns, _, _ in
                     attempts += 1
-                    if attempts == 1 { return ["content": "I changed it"] }
-                    if attempts == 2 {
+                    if attempts == 1 {
                         return ["content": "{\"html\":\"<span>10:00</span>\",\"compactHTML\":\"<span>10:00</span>\"}"]
                     }
                     try check(
@@ -34,8 +33,8 @@
                     return markup
                 })
             try check(
-                attempts == 3 && markup.bindingKeys == ["clock"],
-                "Malformed format and missing live bindings repair before a design can commit")
+                attempts == 2 && markup.bindingKeys == ["clock"],
+                "A missing binding gets one repair before a design can commit")
             attempts = 0
             do {
                 let _: CardMarkup = try await StructuredResponse.generate(
@@ -47,7 +46,7 @@
                 throw AppError.message("Invalid design unexpectedly accepted")
             } catch PipelineFailure.presentation {
                 try check(
-                    attempts == 3 && !PipelineFailure.presentation.localizedDescription.contains("data-bind"),
+                    attempts == 2 && !PipelineFailure.presentation.localizedDescription.contains("data-bind"),
                     "Exhausted design repair is bounded and exposes no implementation errors")
             }
             attempts = 0
@@ -96,7 +95,15 @@
             try OutcomeEvidence.verify(
                 requirements, evidence: proof, observation: observation("Time in Beijing"), plan: plan)
             checks.append("The requested primary source label and live value verify together")
+            return checks
+        }
 
+        static func run() async throws -> [String] {
+            var checks = try await offlineContracts()
+            func check(_ value: Bool, _ name: String) throws {
+                guard value else { throw AppError.message(name) }
+                checks.append(name)
+            }
             let suite = "orvlet-pipeline-" + UUID().uuidString
             let defaults = UserDefaults(suiteName: suite)!
             defer { defaults.removePersistentDomain(forName: suite) }
@@ -157,12 +164,12 @@
             let restoredBrowser = dormant.browser
             try await dormant.prepareTaskSource(savedPage.id)
             try check(
-                dormant.browser === restoredBrowser && dormant.parkedBrowsers.isEmpty,
+                dormant.browser === restoredBrowser && dormant.browserSessions.parked.isEmpty,
                 "Repeated source preparation reuses the same restored browser")
             dormant.closeTask(savedPage.id)
             dormant.browser.dispose()
             try check(
-                restoredBrowser.disposed && dormant.taskSourceRestorations[savedPage.id] == nil,
+                restoredBrowser.disposed && dormant.browserSessions.restorations[savedPage.id] == nil,
                 "Closing a restored task releases its browser and restoration job")
             return checks
         }

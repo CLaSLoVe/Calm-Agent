@@ -1,4 +1,3 @@
-// Keep the site's player, controls and media in their original document.
 (() => {
   if (window.__orvletExitWindowPlayer || !['http:', 'https:', 'about:', 'blob:'].includes(location.protocol)) return;
   let current = null;
@@ -42,7 +41,6 @@
     const root = element.getRootNode();
     const marker = 'data-orvlet-window-player';
     const hadMarker = element.hasAttribute(marker);
-    // Some players size a single video in pixels and resize only the outer shell.
     const videos = element.querySelectorAll('video');
     const mediaRule = videos.length === 1 ? `[${marker}] video {
       width: 100vw !important; height: 100vh !important; max-width: 100vw !important;
@@ -112,7 +110,6 @@
     if (event.data !== message || event.ports.length !== 1) return;
     const port = event.ports[0];
     const frame = Array.from(document.querySelectorAll('iframe')).find(f => f.contentWindow === event.source);
-    // A foreign player can expand only its own, explicitly delegated frame.
     const allow = frame?.getAttribute('allow')?.split(';').map(v => v.trim()).find(v => /^fullscreen(?:\s|$)/.test(v));
     const sameOrigin = event.origin !== 'null' && event.origin === location.origin;
     const origins = allow?.split(/\s+/).slice(1);

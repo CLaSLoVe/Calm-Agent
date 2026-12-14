@@ -1,7 +1,5 @@
 import Foundation
 
-/// Criteria are interpreted from the human request before execution. Completion
-/// checks read the source again; generated titles and model prose are not evidence.
 struct OutcomeRequirement: Codable {
     var label: String
     var anyOf: [String]

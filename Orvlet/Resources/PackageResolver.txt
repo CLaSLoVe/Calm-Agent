@@ -1,0 +1,117 @@
+# Runs without network inside the packaged interpreter. Each miss returns a
+# registry record identifier to the broker, never a command or arbitrary URL.
+import sys, pathlib, re, json
+wheel = next((pathlib.Path(sys.prefix)/'lib/python3.13/ensurepip/_bundled').glob('pip-*.whl'))
+sys.path.insert(0,str(wheel))
+from pip._vendor.packaging.requirements import Requirement
+from pip._vendor.packaging.specifiers import SpecifierSet
+from pip._vendor.packaging.tags import sys_tags
+from pip._vendor.packaging.utils import canonicalize_name, parse_wheel_filename
+from pip._vendor.packaging.version import Version, InvalidVersion
+
+data = json.load(open(sys.argv[1]))
+python = data['python']
+registry = data['records']
+tags = {v:i for i,v in enumerate(sys_tags())} if python else {}
+
+class Missing(Exception): pass
+def record(name,version=''):
+    key = name+'@'+version
+    if key not in registry: raise Missing(name,version)
+    return registry[key]
+
+def acceptable(version, constraint):
+    if python: return SpecifierSet(constraint).contains(version)
+    if not re.fullmatch(r'\d+\.\d+\.\d+', version): return False
+    def part(expr):
+        if expr in ('','*','x','X'): return True
+        m = re.fullmatch(r'(\^|~>?|>=?|<=?|=)?v?(0|[1-9]\d*|[xX*])(?:\.(0|[1-9]\d*|[xX*]))?(?:\.(0|[1-9]\d*|[xX*]))?(?:\+[\w.-]+)?',expr)
+        if not m: return False
+        op,*v = m.groups()
+        digits = []
+        for x in v:
+            if not x or not x.isdigit(): break
+            digits.append(int(x))
+        if not digits: return op not in ('<','>')
+        if op == '~>': op = '~'
+        base = tuple(digits+[0]*(3-len(digits)))
+        actual = tuple(map(int,version.split('.')))
+        if op in ('>','>=','<','<='):
+            # Partial comparators cover the entire specified prefix, including
+            # every patch of an inclusive minor upper bound.
+            prefix, bound = actual[:len(digits)], tuple(digits)
+            return {'>':prefix>bound,'>=':prefix>=bound,'<':prefix<bound,'<=':prefix<=bound}[op]
+        if op in ('^','~'):
+            width = min(len(digits),2) if op=='~' else next((i+1 for i,n in enumerate(digits) if n),len(digits))
+            return actual>=base and actual[:width]==base[:width]
+        return actual[:len(digits)]==tuple(digits)
+    def matches(group):
+        group = group.strip()
+        span = re.fullmatch(r'(\S+)\s+-\s+(\S+)',group)
+        if span: group = '>=' + span[1] + ' <=' + span[2]
+        group = re.sub(r'([<>=~^]+)\s+',r'\1',group)
+        return all(part(x) for x in group.split())
+    return any(matches(group) for group in constraint.split('||'))
+
+def options(name,requirements):
+    index = record(name)
+    versions = index['releases' if python else 'versions']
+    valid = []
+    for raw in versions:
+        try:
+            if all(acceptable(raw,c) for c in requirements): valid.append((Version(raw),raw))
+        except InvalidVersion: continue
+    for _,raw in sorted(valid,reverse=True):
+        if python:
+            candidates = []
+            for f in versions[raw]:
+                if f.get('yanked') or f.get('packagetype') != 'bdist_wheel': continue
+                if f.get('requires_python') and not SpecifierSet(f['requires_python']).contains('.'.join(map(str,sys.version_info[:3]))): continue
+                try: project,v,_,compatible = parse_wheel_filename(f['filename'])
+                except ValueError: continue
+                if project != name or v != Version(raw): continue
+                rank = min((tags[t] for t in compatible if t in tags),default=None)
+                if rank is not None: candidates.append((rank,f))
+            if not candidates: continue
+            f = min(candidates,key=lambda e:e[0])[1]
+            info = record(name,raw)['info']
+            edges = []
+            for dep in info.get('requires_dist') or []:
+                req = Requirement(dep)
+                if req.marker and not req.marker.evaluate({'extra':''}): continue
+                if req.url or req.extras: break
+                edges.append((canonicalize_name(req.name),str(req.specifier)))
+            else:
+                yield raw,edges,dict(url=f['url'],sha256=f['digests']['sha256'])
+        else:
+            meta = versions[raw]
+            if meta.get('type')=='module' or meta.get('peerDependencies') or meta.get('optionalDependencies'): continue
+            path = (meta.get('main') or 'index.js').removeprefix('./')
+            if not path.endswith(('.js','.cjs')): path += '.js'
+            if not re.fullmatch(r'[A-Za-z0-9_./-]+',path) or '..' in path or path.startswith('/'): continue
+            yield raw,list(meta.get('dependencies',{}).items()),dict(url='https://cdn.jsdelivr.net/npm/'+name+'@'+raw+'/'+path)
+
+def solve(pending,chosen):
+    if not pending: return chosen
+    name,rules = next(iter(pending.items()))
+    for version,edges,lock in options(name,rules):
+        rest = {k:list(v) for k,v in pending.items() if k!=name}
+        selected = {**chosen,name:{**lock,'package':name,'version':version}}
+        for child,rule in edges:
+            if child in selected:
+                if not acceptable(selected[child]['version'],rule): break
+            else: rest.setdefault(child,[]).append(rule)
+        else:
+            answer = solve(rest,selected)
+            if answer: return answer
+    return None
+
+try:
+    initial = {}
+    for name,rule in data['requirements'].items():
+        initial.setdefault(canonicalize_name(name) if python else name,[]).append(rule)
+    result = solve(initial,{})
+    reply = {'locks':list((result or {}).values())}
+except Missing as missing:
+    reply = {'need':missing.args}
+with open('resolution.json','w') as f: json.dump(reply,f)

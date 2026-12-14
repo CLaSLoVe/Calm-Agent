@@ -1,7 +1,5 @@
 import Foundation
 
-/// A provider format error is repairable internal work, never a new human task.
-/// This boundary is only for interpretation/design: it never retries side effects.
 @MainActor
 enum StructuredResponse {
     static func arguments(_ response: [String: Any], named name: String, allowJSON: Bool = true) throws -> String {
@@ -34,38 +32,82 @@ enum StructuredResponse {
 
     static func generate<Value>(
         name: String, messages: [[String: Any]], schema: [String: Any],
+        alternatives: [[String: Any]] = [],
+        acceptAlternative: (([String: Any]) throws -> Value?)? = nil,
         complete: ([[String: Any]], [[String: Any]], String?) async throws -> [String: Any],
-        validate: (String) throws -> Value
+        validate: (String) async throws -> Value
     ) async throws -> Value {
         var turns = messages
-        for attempt in 0..<3 {
+        for attempt in 0..<2 {
             try Task.checkCancellation()
-            // Transport/authentication failures are not schema errors. Do not hide
-            // them in a long retry loop or repeat a possibly completed action.
-            let response = try await complete(turns, attempt < 2 ? [schema] : [], attempt < 2 ? name : nil)
+            let response = try await complete(turns, [schema] + alternatives, alternatives.isEmpty ? name : nil)
             try Task.checkCancellation()
             do {
-                let value = try validate(arguments(response, named: name))
+                if let value = try acceptAlternative?(response) { return value }
+                let value = try await validate(arguments(response, named: name))
                 Diagnostics.record("structured_result", ["stage": name, "attempt": attempt + 1])
                 return value
             } catch is CancellationError { throw CancellationError() } catch {
-                Diagnostics.record("structured_repair", ["stage": name, "attempt": attempt + 1])
-                guard attempt < 2 else { throw PipelineFailure.presentation }
-                let parameters = (schema["function"] as? [String: Any])?["parameters"] ?? [:]
-                // Failed markup stays inside this bounded repair conversation.
-                if let raw = try? arguments(response, named: name) {
+                let argumentError = error as? ToolArgumentError ?? ToolArgumentError.decoding(error)
+                let field = argumentError?.path
+                let raw = try? arguments(response, named: name)
+                let event = attempt == 0 && DecisionLimit.budget?.retried != true ? "structured_repair" : "structured_rejected"
+                var details: [String:Any] = ["stage":name,"attempt":attempt + 1,"category":Diagnostics.category(error)]
+                if name == "resolve_command", let raw,
+                   let payload = try? JSONSerialization.jsonObject(with:Data(raw.utf8)) as? [String:Any],
+                   let action = payload["action"] as? String, let choice = CommandDecision.Action(rawValue:action) {
+                    details["choice"] = choice.rawValue
+                }
+                if let field { details["fieldPath"] = field }
+                if let reason = (error as? ToolArgumentError)?.reasonCode {
+                    details["reasonCode"] = reason
+                } else if field == "$.action" {
+                    switch error {
+                    case DecodingError.keyNotFound: details["reasonCode"] = "missing_action"
+                    case DecodingError.dataCorrupted: details["reasonCode"] = "unknown_action"
+                    case DecodingError.typeMismatch, DecodingError.valueNotFound: details["reasonCode"] = "invalid_action_type"
+                    default: break
+                    }
+                }
+                Diagnostics.record(event, details)
+                if let failure = error as? CardLayoutFailure, attempt > 0 || DecisionLimit.budget?.retried == true {
+                    Diagnostics.record("layout_failure", ["stage": name, "category": failure.rawValue])
+                    throw failure
+                }
+                if attempt > 0 || DecisionLimit.budget?.retried == true {
+                    switch name {
+                    case "command_domain", "card_choice", "system_action": throw CommandResolutionFailure.choice
+                    case "resolve_command":
+                        if let failure = error as? PipelineFailure, failure == .targetUnavailable { throw failure }
+                        throw CommandResolutionFailure.parameters(reason:argumentError?.reasonCode)
+                    default: break
+                    }
+                }
+                guard attempt == 0 else { throw PipelineFailure.presentation }
+                try DecisionLimit.claimRetry(or: error)
+                if let raw {
                     turns.append(["role": "assistant", "content": String(raw.prefix(36000))])
                 }
-                turns.append([
-                    "role": "system",
-                    "content": "Repair the previous result. Validation: " + error.localizedDescription
+                let repair: String
+                if name == "resolve_command" {
+                    // The same tool definitions are already sent on the repair turn.
+                    let issue = argumentError.map { $0.path + " — " + $0.issue } ?? error.localizedDescription
+                    repair = "No action ran. Correct the decision and return one complete tool call. Preserve the requested outcomes. " + issue
+                } else {
+                    let parameters = (schema["function"] as? [String: Any])?["parameters"] ?? [:]
+                    repair = "Repair the previous result. Validation: " + error.localizedDescription
                         + ". Return one complete replacement matching " + JSONText.encode(parameters)
-                        + (attempt == 0 ? ". Call \(name)." : ". Return only JSON, without tools or prose."),
-                ])
+                        + ". Call \(name)."
+                }
+                turns.append(["role":"system","content":repair])
             }
         }
         throw CancellationError()
     }
+}
+
+enum CommandResolutionFailure: Error {
+    case choice, parameters(reason:String?)
 }
 
 enum PipelineFailure: LocalizedError, Equatable {

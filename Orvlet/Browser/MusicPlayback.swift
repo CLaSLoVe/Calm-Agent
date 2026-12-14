@@ -2,25 +2,25 @@ import Foundation
 
 @MainActor
 extension AppModel {
-    /// Playback intent belongs to the activity, independently of its site or UI generation.
-    func markPlaybackTask(_ id: UUID) {
+    func markPlaybackTask(_ id: UUID, keepingSource: Bool = false) {
         if id == browser.id { upsertWebTask() }
         guard let i = sideTasks.firstIndex(where:{ $0.id == id && $0.kind == .web }) else { return }
         work.showView(id)
         sideTasks[i].listening = true
-        sideTasks[i].prefersSource = false
+        sideTasks[i].prefersSource = keepingSource
         sideTasks[i].hidden = false
-        if let controller = musicBrowser(id), !controller.lastState.isEmpty {
+        if let controller = browserSessions.page(id), !controller.lastState.isEmpty {
             sideTasks[i].status = mediaStatus(for: sideTasks[i], observation: controller.lastState, sourceAccessIssue: controller.sourceAccessIssue)
             receiveMusicState(id, data: controller.lastState)
         }
-        persistSideTasks()
+        commitNativeChanges()
     }
     func usesMusicCard(_ task: SideTask) -> Bool {
         task.usesMusicCard && !(externalBrowser && task.id == browser.id)
     }
     func musicPlaybackIssue(_ id: UUID) -> String? {
-        musicPlayback[id]?.unavailableReason ?? musicErrors[id]
+        let owner = work.view(id).flatMap { work.artifact($0.selected)?.native?.id } ?? id
+        return musicErrors[owner] ?? musicPlayback[owner]?.unavailableReason
     }
 
     func musicCardHeight(_ task: SideTask) -> Double {
@@ -35,7 +35,7 @@ extension AppModel {
         let state = MusicPlayback(data)
         let old = musicPlayback[id]
         if state != old { musicPlayback[id] = state }
-        if let raw = data["url"] as? String, let controller = musicBrowser(id), !controller.disposed, !controller.loading,
+        if let raw = data["url"] as? String, let controller = browserSessions.page(id), !controller.disposed, !controller.loading,
             controller.currentURL?.absoluteString == raw, !state.ad {
             if controller.tryAlternateMedia(raw, state: data) { return }
             if data["playbackFailed"] as? Bool == true {
@@ -61,24 +61,20 @@ extension AppModel {
             queue.repeatOne = state.looping
             if sideTasks[index].musicQueue != queue { sideTasks[index].musicQueue = queue }
         }
-        // Live evidence supersedes an old request failure, including a healthy
-        // paused player. Do not confuse an ad, another track, or a pending request
-        // with recovery of this resource.
         if state.ready, !state.ad, !musicLoading.contains(id), musicErrors[id] == nil,
             sideTasks[index].dataIssue == nil, data["url"] as? String == sideTasks[index].sourceURL,
-            let source = musicBrowser(id), !source.loading, !source.disposed, source.sourceAccessIssue == nil,
+            let source = browserSessions.page(id), !source.loading, !source.disposed, source.sourceAccessIssue == nil,
             runOwning(id) == nil, !(busy && ownsRequest(id)) {
             clearPlaybackFailure(id, playing: state.playing)
         }
         if state.ended, old?.ended != true, !state.looping, !state.ad, !musicLoading.contains(id),
-            let controller = musicBrowser(id), !controller.playbackSuspended,
+            let controller = browserSessions.page(id), !controller.playbackSuspended,
             sideTasks[index].musicQueue?.upcoming.isEmpty == false
         {
-            musicControl(id, operation: "next")
+            musicControl(id, operation: "next", userInitiated: false)
         }
     }
 
-    func musicBrowser(_ id: UUID) -> BrowserController? { id == browser.id ? browser : parkedBrowsers[id] }
 
     func recoveryTrack(_ task: SideTask, url: String) -> MusicTrack? {
         guard let id = MusicTrack.videoID(url) else { return nil }
@@ -93,14 +89,14 @@ extension AppModel {
         var queue = sideTasks[i].musicQueue ?? MusicQueue()
         queue.append(tracks, next: next)
         sideTasks[i].musicQueue = queue
-        persistSideTasks()
+        commitNativeChanges()
         onResize?(windowSize)
     }
 
     func removeQueuedMusic(_ track: String, id: UUID) {
         guard let i = sideTasks.firstIndex(where: { $0.id == id }) else { return }
         sideTasks[i].musicQueue?.upcoming.removeAll { $0.id == track }
-        persistSideTasks()
+        commitNativeChanges()
         onResize?(windowSize)
     }
 
@@ -112,14 +108,31 @@ extension AppModel {
         guard let to = queue.upcoming.firstIndex(where: { $0.id == target }) else { return }
         queue.upcoming.insert(track, at: to)
         sideTasks[i].musicQueue = queue
-        persistSideTasks()
+        commitNativeChanges()
     }
 
-    /// The same operation powers native controls and checks. It always addresses the owning page.
-    func performMusicControl(_ id: UUID, operation: String, value: Double? = nil, requestedAt: Date = Date()) async throws {
-        try await wakeDormantSource(id, replacingMedia: ["play", "toggle", "next", "previous"].contains(operation))
+    func performMusicControl(_ id: UUID, operation: String, value: Double? = nil, requestedAt: Date = Date(),
+                             recovering: Bool = false) async throws {
+        try Task.checkCancellation()
+        if recovering { try checkPlaybackRecovery(id) }
+        let replacing = ["play", "toggle", "next", "previous"].contains(operation)
+        if let job = browserSessions.restorations[id] {
+            try await job.value
+        } else if dormantLaunchSession?.taskID == id {
+            try await wakeDormantSource(id, replacingMedia: replacing)
+        } else if browserSessions.page(id) == nil,
+                  let saved = sideTasks.first(where: { $0.id == id && $0.isMediaTask }) {
+            guard saved.sourceURL.map({ SessionStore.validURL($0) }) == true ||
+                    sessions.entries.contains(where: { $0.taskID == id }) else {
+                throw AppError.message(userText("这条记录没有可用的播放地址，请重新选择音源。",
+                                                "This recording has no usable address. Choose another source."))
+            }
+            try await beginTaskSourceRestore(saved, replacingMedia: replacing).value
+        }
+        try Task.checkCancellation()
+        if recovering { try checkPlaybackRecovery(id) }
         guard let task = sideTasks.first(where: { $0.id == id }), task.isMediaTask,
-            let controller = musicBrowser(id), !controller.disposed
+            let controller = browserSessions.page(id), !controller.disposed
         else { throw CancellationError() }
         if operation == "next" || operation == "previous" {
             var queue = task.musicQueue ?? MusicQueue()
@@ -137,8 +150,11 @@ extension AppModel {
             return
         }
         let op = operation == "toggle" ? (task.playing ? "pause" : "play") : operation
-        guard ["play", "pause", "seek", "volume", "toggleMute", "loop", "unloop"].contains(op) else {
+        guard ["play", "pause", "seek", "volume", "mute", "unmute", "toggleMute", "loop", "unloop"].contains(op) else {
             throw AppError.message("Unsupported music control.")
+        }
+        if ["volume", "seek"].contains(op), value == nil {
+            throw AppError.message(userText("这个播放操作需要指定数值。", "This playback control requires a value."))
         }
         if op == "play", let url = task.sourceURL, playbackSources.avoids(url) {
             guard let track = recoveryTrack(task, url: url) else { throw PlaybackSourceUnavailable() }
@@ -148,7 +164,7 @@ extension AppModel {
         let navigation = controller.navigationGeneration
         @MainActor func checkSource() throws {
             try Task.checkCancellation()
-            guard musicBrowser(id) === controller, !controller.disposed, controller.navigationGeneration == navigation
+            guard browserSessions.page(id) === controller, !controller.disposed, controller.navigationGeneration == navigation
             else { throw CancellationError() }
         }
         if op == "pause" || op == "play" {
@@ -157,6 +173,18 @@ extension AppModel {
             else { try controller.authorizePlayback(requestedAt: requestedAt, origin: "direct") }
             await controller.applyPlaybackPolicy()
             try checkSource()
+        }
+        let expectedMute: Bool?
+        switch op {
+        case "toggleMute":
+            let before = try await controller.observe()
+            try checkSource()
+            guard let muted = before["muted"] as? Bool else {
+                throw AppError.message(userText("无法读取播放器的静音状态。", "The player did not report its mute state."))
+            }
+            expectedMute = !muted
+        case "mute", "unmute": expectedMute = op == "mute"
+        default: expectedMute = nil
         }
         var input: [String: Any] = ["action": "media", "operation": op]
         if let value { input["value"] = value }
@@ -170,13 +198,19 @@ extension AppModel {
             }
             throw error
         }
-        let page = try await controller.observe()
+        var page = try await controller.observe()
         try checkSource()
+        if op == "play" {
+            page = try await verifyPlaybackProgress(controller, from: page)
+            try checkSource()
+        }
         let actual = MusicPlayback(page)
         guard actual.ready else {
             throw AppError.message(actual.unavailableReason ?? "No controllable media on this page.")
         }
-        if op == "play", !actual.playing { throw AppError.message("The player has not started playback.") }
+        if let expectedMute, page["muted"] as? Bool != expectedMute {
+            throw AppError.message(userText("播放器未确认静音状态已改变。", "The player did not confirm the mute change."))
+        }
         if op == "volume", let value, abs(actual.volume - value) > 0.02 {
             throw AppError.message("The player did not accept the volume change.")
         }
@@ -187,7 +221,7 @@ extension AppModel {
         receiveMusicState(id, data: page)
         confirmMusicControl(id, operation: op, controller: controller)
         clearPlaybackFailure(id, playing: actual.playing)
-        persistSideTasks()
+        commitNativeChanges()
     }
 
     func confirmMusicControl(_ id: UUID, operation: String, controller: BrowserController?) {
@@ -203,14 +237,21 @@ extension AppModel {
     func reportMusicControlError(_ id: UUID, operation: String, detail: String) {
         musicErrors[id] = detail
         let messageID = reportTaskIssue(id, source: .playback, detail: detail, operation: operation)
-        guard operation == "play", let controller = musicBrowser(id), let page = controller.currentURL?.absoluteString,
+        guard operation == "play", let controller = browserSessions.page(id), let page = controller.currentURL?.absoluteString,
             let messageID else { return }
         let media = controller.lastState["activeMediaSource"] as? String
         controller.failedPlayControl = (page, media?.isEmpty == false ? media : nil, detail, messageID)
     }
 
-    func musicControl(_ id: UUID, operation: String, value: Double? = nil) {
-        if operation == "pause" || (operation == "toggle" && sideTasks.first(where: { $0.id == id })?.playing == true) {
+    func musicControl(_ id: UUID, operation: String, value: Double? = nil, origin: UUID? = nil, recovering: Bool = false,
+                      userInitiated: Bool = true) {
+        if origin == nil, let target = playbackTarget(id), target.id != id {
+            musicControl(target.id, operation: operation, value: value, origin: id, recovering: recovering, userInitiated: userInitiated)
+            return
+        }
+        let playing = (browserSessions.page(id)?.lastState["playing"] as? Bool)
+            ?? musicPlayback[id]?.playing ?? (sideTasks.first(where: { $0.id == id })?.playing == true)
+        if operation == "pause" || (operation == "toggle" && playing) {
             musicJobs.removeValue(forKey: id)?.cancel()
             musicRevisions[id] = UUID()
             musicLoading.remove(id)
@@ -218,14 +259,26 @@ extension AppModel {
             return
         }
         let requested = operation == "toggle"
-            ? (sideTasks.first(where: { $0.id == id })?.playing == true ? "pause" : "play") : operation
-        taskRanking.record(id, .control)
-        musicJobs[id] = Task { [weak self] in
+            ? (playing ? "pause" : "play") : operation
+        let owner = origin ?? id
+        let received = Date()
+        recordTaskEvent(owner, requested + " requested")
+        let title = userInitiated ? sideTasks.first(where: { $0.id == id })?.title : nil
+        musicJobs[id] = directAction(title, detail: settings.commandBarLanguage.text("正在控制播放", "Updating playback")) { [weak self] in
             guard let self else { return }
-            do { try await performMusicControl(id, operation: requested, value: value) } catch is CancellationError {
+            do {
+                try await performMusicControl(id, operation: requested, value: value, requestedAt: received, recovering: recovering)
+                try Task.checkCancellation()
+                taskRanking.record(owner, .control)
+                recordTaskEvent(owner, requested + " verified")
+            } catch is CancellationError {
+            } catch is EffectUnconfirmed {
+                recordTaskEvent(owner, requested + " unconfirmed")
             } catch {
-                if sideTasks.contains(where: { $0.id == id }) {
+                if !Task.isCancelled, sideTasks.contains(where: { $0.id == id }) {
                     reportMusicControlError(id, operation: requested, detail: error.localizedDescription)
+                    recordTaskEvent(owner, requested + " failed")
+                    if owner != id { try? projectWorkView(owner) }
                 }
             }
             onResize?(windowSize)
@@ -236,7 +289,9 @@ extension AppModel {
         guard !musicLoading.contains(id) else { return }
         musicJobs[id] = Task { [weak self] in
             guard let self else { return }
-            do { try await playMusicTrack(track, id: id) } catch is CancellationError {} catch {
+            do { try await playMusicTrack(track, id: id) } catch is CancellationError {} catch is EffectUnconfirmed {
+                recordTaskEvent(id, "playback unconfirmed")
+            } catch {
                 musicErrors[id] = error.localizedDescription
                 reportTaskIssue(id, source: .playback, detail: error.localizedDescription, operation: "queue")
             }
@@ -247,7 +302,7 @@ extension AppModel {
     func playMusicTrack(_ track: MusicTrack, id: UUID, requestedAt: Date = Date()) async throws {
         try Task.checkCancellation()
         try await wakeDormantSource(id, replacingMedia: true)
-        guard let controller = musicBrowser(id), !controller.disposed,
+        guard let controller = browserSessions.page(id), !controller.disposed,
             let index = sideTasks.firstIndex(where: { $0.id == id })
         else { throw CancellationError() }
         try controller.authorizePlayback(requestedAt: requestedAt, origin: "music_selection")
@@ -257,25 +312,21 @@ extension AppModel {
         musicErrors[id] = nil
         let queue = sideTasks[index].musicQueue ?? MusicQueue()
         sideTasks[index].listening = true
-        sideTasks[index].prefersSource = false
+        if !detachedIDs.contains(id) { sideTasks[index].prefersSource = false }
         defer {
             if musicRevisions[id] == ticket { musicLoading.remove(id) }
-            persistSideTasks()
+            commitNativeChanges()
             onResize?(windowSize)
         }
         if (activeRequest?.startPolicy ?? settings.taskStartPolicy) == .interfaceFirst { controller.waitForInterface() }
         await controller.applyPlaybackPolicy()
         func checkOwner() throws {
             try Task.checkCancellation()
-            guard musicRevisions[id] == ticket, musicBrowser(id) === controller, !controller.disposed,
+            guard musicRevisions[id] == ticket, browserSessions.page(id) === controller, !controller.disposed,
                 !controller.userPausedPlayback, sideTasks.contains(where: { $0.id == id }) else { throw CancellationError() }
         }
         try await playbackSources.play(track, replacement: { original in
             try checkOwner()
-            if let queue = sideTasks.first(where: { $0.id == id })?.musicQueue,
-                let next = queue.matchingReplacement(for: original, available: { !playbackSources.avoids($0.url) }) {
-                return next
-            }
             let generation = controller.navigationGeneration
             let focus = controller.audioFocusHeld
             let replacement = try await YouTubeDiscovery.replacement(for: original, model: self)
@@ -340,7 +391,6 @@ extension AppModel {
                     }
                 }
                 if !state.playing, !startedPlayback {
-                    // A single attempt; never repeatedly restart a buffering player or an ad.
                     startedPlayback = true
                     do { _ = try await controller.action(["action": "media", "operation": "play"]) }
                     catch {
@@ -369,7 +419,6 @@ extension AppModel {
             }
             try await Task.sleep(for: .milliseconds(200))
         } while Date().timeIntervalSince(start) < 30
-        throw AppError.message(
-            "YouTube has not started this track. Open the source to check loading or sign-in, then try Play.")
+        throw EffectUnconfirmed()
     }
 }

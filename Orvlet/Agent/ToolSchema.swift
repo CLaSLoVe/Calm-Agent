@@ -14,7 +14,20 @@ enum ToolSchema {
         ]
     }
 
-    /// Named records are closed; explicitly typed dictionaries and free-form state stay open.
+    // When the shared instructions already describe the fields, send their structure only.
+    // Preserve property names (even one called "description"), types, bounds and enums.
+    nonisolated static func structure(_ schema: [String:Any]) -> [String:Any] {
+        var result = schema
+        result["description"] = nil
+        if let properties = schema["properties"] as? [String:[String:Any]] {
+            result["properties"] = properties.mapValues { structure($0) }
+        }
+        for name in ["items", "additionalProperties"] {
+            if let field = schema[name] as? [String:Any] { result[name] = structure(field) }
+        }
+        return result
+    }
+
     static func closed(_ schema: [String: Any]) -> [String: Any] {
         var result = schema
         if let alternatives = schema["anyOf"] as? [[String: Any]] { result["anyOf"] = alternatives.map(closed) }

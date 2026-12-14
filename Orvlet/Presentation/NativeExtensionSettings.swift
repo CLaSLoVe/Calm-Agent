@@ -39,7 +39,7 @@ struct NativeExtensionSettings: View {
                 }
             }
             if host.restartRequired {
-                Text("Restart Orvlet to apply browser changes.").font(.system(size: 11)).foregroundStyle(.secondary)
+                Text("Restart Ferrila to apply browser changes.").font(.system(size: 11)).foregroundStyle(.secondary)
             }
             if let issue = host.issue { Text(issue).font(.system(size: 11)).foregroundStyle(.secondary) }
         }

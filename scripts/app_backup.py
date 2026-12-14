@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Back up the local Orvlet app and keep the latest two completed backups."""
+"""Back up the local Ferrila app and keep the latest two completed backups."""
 import argparse
 import datetime
 import fcntl
@@ -34,18 +34,18 @@ def rotate(root, source=None):
         fcntl.flock(lock, fcntl.LOCK_EX)
         if source is not None:
             if not is_orvlet(source) or source.resolve().is_relative_to(folder):
-                raise ValueError('Expected an Orvlet application outside the backup directory')
+                raise ValueError('Expected a Ferrila application outside the backup directory')
             stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S%f')
-            target = folder / f'Orvlet-backup-{stamp}.app'
+            target = folder / f'Ferrila-backup-{stamp}.app'
             with tempfile.TemporaryDirectory(prefix='.staging-', dir=os.environ.get(RUN_ENV, folder)) as temporary:
-                staged = Path(temporary) / 'Orvlet.app'
+                staged = Path(temporary) / 'Ferrila.app'
                 subprocess.run(['ditto', source, staged], check=True)
                 subprocess.run(['codesign', '--verify', '--deep', '--strict', staged], check=True)
                 staged.rename(target)
 
         backups = []
         for bundle in folder.iterdir():
-            match = re.fullmatch(r'Orvlet-.*?(\d{8}-\d{6})(\d{1,6})?\.app', bundle.name)
+            match = re.fullmatch(r'(?:Ferrila|Orvlet)-.*?(\d{8}-\d{6})(\d{1,6})?\.app', bundle.name)
             if match and is_orvlet(bundle):
                 stamp = match[1] + (match[2] or '').ljust(6, '0')
                 backups.append((stamp, bundle))

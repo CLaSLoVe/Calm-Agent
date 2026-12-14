@@ -161,8 +161,8 @@
             try check(model.messages.last?.taskID == other.id && model.messages.last?.issueResolved != true,
                 "Resolving one task does not alter another task's failure history")
             model.onShow = nil
-            let resourceA = model.work.retain(title: "First source", values: ["value": "1"], definition: WorkDefinition(), design: WorkDesign(), goalID: nil)
-            let resourceB = model.work.retain(title: "Second source", values: ["value": "2"], definition: WorkDefinition(), design: WorkDesign(), goalID: nil)
+            let resourceA = try model.work.retain(title: "First source", values: ["value": "1"], definition: WorkDefinition(), design: WorkDesign(), goalID: nil)
+            let resourceB = try model.work.retain(title: "Second source", values: ["value": "2"], definition: WorkDefinition(), design: WorkDesign(), goalID: nil)
             let combined = UUID()
             try model.work.putView(WorkView(id: combined, artifacts: [resourceA, resourceB], selected: resourceA, layout: .together, title: "Comparison"))
             model.reportTaskIssue(resourceA, source: .data, detail: "HTTP 503")
@@ -208,7 +208,16 @@
 
             // Exercise the real direct-control path against a held local player; no sound or external source is opened.
             _ = try await browser.action(["action": "navigate", "url": "http://127.0.0.1:19244/fixture"])
-            _ = try await browser.evaluate("const recording = document.querySelector('audio'); recording.srcObject = new MediaStream(); recording.pause(); true")
+            let fixture = try await browser.evaluate("""
+                (() => {
+                    const recording = document.querySelector('audio');
+                    if (!recording) return 'missing player ' + location.pathname + ' ' + document.readyState;
+                    recording.srcObject = new MediaStream();
+                    recording.pause();
+                    return 'paused';
+                })()
+                """) as? String
+            guard fixture == "paused" else { throw AppError.message("Playback fixture: " + (fixture ?? "no document")) }
             // Changing hosts clears listening intent; explicitly opt this local fixture into music controls.
             if let index = model.sideTasks.firstIndex(where: { $0.id == id }) {
                 model.sideTasks[index].listening = true

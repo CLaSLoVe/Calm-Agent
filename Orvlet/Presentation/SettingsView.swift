@@ -7,49 +7,77 @@ struct SettingsView: View {
     init(model: AppModel, initialTab: Int = 0) {
         self.model = model
         var settings = model.settings
-        settings.ensureProfiles()
-        settings.configureModelProvider()
+        if settings.main == Endpoint() && settings.profiles.allSatisfy({ $0.endpoint == Endpoint() }) {
+            settings.selectModelProvider(.gpt)
+        } else {
+            settings.ensureProfiles()
+            settings.configureModelProvider()
+        }
         _draft = State(initialValue: settings)
         _selectedTab = State(initialValue: initialTab)
         _connectionDetails = State(initialValue: false)
     }
+    @State private var showDailySetup = false
     @State private var mainKey = ""
     @State private var fastKey = ""
+    enum GeneralSection: String {
+        case sounds = "Sounds"
+        case browser = "Browser & Extensions"
+        case advanced = "Advanced"
+    }
+    @State private var expanded: Set<GeneralSection> = []
+    enum Detail: String {
+        case permissions = "Features & Permissions"
+        case privacy = "Privacy policy"
+        case usage = "Token usage"
+    }
+    @State private var detail: Detail?
     @State private var notice = ""
     @State private var modelNotice = ""
+    @State private var promptNotice = ""
     @State private var mainResult = ""
     @State private var fastResult = ""
     @State private var testing = ""
     @State private var selectedTab = 0
     @State private var advancedDecision = false
+    @State private var showServices = false
     @State private var savedKeyAccounts: Set<String> = []
     @State private var keyEdits: [String: String] = [:]
     @State private var connectionDetails = false
     @State private var optionHeld = false
     @State private var modifierMonitor: Any?
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var systemScheme
     private var scheme: ColorScheme { draft.appearance.scheme ?? systemScheme }
     var body: some View {
+        if showDailySetup {
+            DailyPermissionSetup(model: model) { showDailySetup = false }
+        } else {
+            settingsBody
+        }
+    }
+    private var settingsBody: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Orvlet").font(.system(size: 23, weight: .medium, design: .rounded))
-                    Text(model.settings.main.isConfigured ? "Settings" : "Connect your model")
-                        .font(.system(size: 12)).foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                if let detail {
+                    Button { self.detail = nil } label: {
+                        Image(systemName: "chevron.left").frame(width: 24, height: 28)
+                    }.buttonStyle(.plain).accessibilityLabel("Back").accessibilityIdentifier("settings-back")
+                    Text(detail.rawValue)
+                } else {
+                    Text("Ferrila")
                 }
                 Spacer()
-            }.padding(.horizontal, 28).padding(.top, 22).padding(.bottom, 20)
-            SettingsTabBar(selection: $selectedTab, accent: draft.theme.color, reducedMotion: model.motionReduced)
+            }.font(.system(size: 19, weight: .medium, design: .rounded))
+                .frame(height: 32).padding(.horizontal, 28).padding(.vertical, 15)
+            SettingsTabBar(selection: Binding(get: { selectedTab }, set: { detail = nil; selectedTab = $0 }), accent: draft.theme.color, reducedMotion: model.motionReduced)
                 .padding(.horizontal, 25).padding(.bottom, 16)
-            // A fixed viewport owns the transition. Outgoing pages never participate
-            // in a ScrollView's content sizing or push the tab bar out of position.
             ZStack(alignment: .top) {
-                settingsPage.id(selectedTab).transition(.opacity)
+                settingsPage.id(detail?.rawValue ?? String(selectedTab)).transition(.opacity)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .clipped()
             .animation(CalmMotion.animation(reduced: model.motionReduced), value: selectedTab)
+            .animation(CalmMotion.animation(reduced: model.motionReduced), value: detail)
 
         }.frame(width: 520, height: 710).tint(draft.theme.color)
             .background(CalmVisualStyle.windowFill(scheme))
@@ -62,6 +90,7 @@ struct SettingsView: View {
             .onChange(of: model.settings.compactLayout) { _, value in draft.compactLayout = value }
             .onChange(of: model.settings.compactTaskLimit) { _, value in draft.compactTaskLimit = value }
             .onAppear {
+                if model.showPermissionsOnOpen { detail = .permissions; model.showPermissionsOnOpen = false }
                 model.settingsTabRequested = nil
                 optionHeld = NSEvent.modifierFlags.contains(.option)
                 if modifierMonitor == nil {
@@ -69,6 +98,12 @@ struct SettingsView: View {
                         optionHeld = event.modifierFlags.contains(.option)
                         return event
                     }
+                }
+            }
+            .onChange(of: selectedTab) { old, _ in
+                if old == 0 {
+                    model.stopReminderPreview()
+                    notice = ""
                 }
             }
             .onDisappear {
@@ -97,6 +132,8 @@ struct SettingsView: View {
             }
             .onChange(of: model.settingsTabRequested) { _, value in
                 if let value {
+                    detail = model.showPermissionsOnOpen ? .permissions : nil
+                    model.showPermissionsOnOpen = false
                     selectedTab = value
                     model.settingsTabRequested = nil
                 }
@@ -113,34 +150,34 @@ struct SettingsView: View {
             .onChange(of: draft.theme) { _, _ in persistPreferences() }
             .onChange(of: draft.appearance) { _, _ in persistPreferences() }
             .onChange(of: draft.expandOnHover) { _, _ in persistPreferences() }
-            .onChange(of: draft.reduceMotion) { _, _ in persistPreferences() }
             .onChange(of: draft.inactiveStackOpacity) { _, _ in persistPreferences() }
             .onChange(of: draft.browserEngine) { _, _ in persistPreferences() }
-            .onChange(of: draft.blockAds) { _, _ in persistPreferences() }
-            .onChange(of: draft.interfaceLanguage) { _, _ in persistPreferences() }
+            .onChange(of: draft.commandSuggestionRowCount) { _, _ in persistPreferences() }
             .onChange(of: draft.shortcut) { _, _ in persistPreferences() }
-            .onChange(of: draft.taskStartPolicy) { _, _ in persistPreferences() }
             .onChange(of: draft.restoreLastSession) { _, _ in persistPreferences() }
             .onChange(of: draft.resumePlaybackOnLaunch) { _, _ in persistPreferences() }
-            .onChange(of: draft.autoAdapt) { _, _ in persistPreferences() }
 
     }
     private var settingsPage: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(spacing: 15) {
-                    switch selectedTab {
-                    case 0: general
-                    case 1: appearance
-                    case 2: intelligence
-                    case 3: access
-                    default: dataSettings
+                    switch detail {
+                    case .permissions: permissions
+                    case .usage: TokenUsageView()
+                    case .privacy: PrivacyNotice(chinese: false)
+                    case nil:
+                        switch selectedTab {
+                        case 0: general
+                        case 1: intelligence
+                        default: dataSettings
+                        }
                     }
                 }
                 .padding(.horizontal, 25).padding(.bottom, 18)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             }.scrollIndicators(.automatic)
-            if selectedTab == 2 {
+            if selectedTab == 1 && detail == nil {
                 Divider().opacity(0.4)
                 HStack(spacing: 12) {
                     Label(
@@ -150,6 +187,7 @@ struct SettingsView: View {
                     .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
                     Spacer()
                     Button("Save changes") { save() }
+                        .accessibilityIdentifier("save-model-settings")
                         .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction).disabled(
                             !testing.isEmpty)
                 }.padding(.horizontal, 25).padding(.vertical, 18)
@@ -165,10 +203,59 @@ struct SettingsView: View {
         if shortcutChanged { model.onShortcutChanged?() }
         model.refreshHover()
     }
-    var general: some View {
-        VStack(spacing: 15) {
+    private func destination(_ page: Detail, _ icon: String) -> some View {
+        Button { detail = page } label: {
+            HStack(spacing: 10) {
+                Image(systemName: icon).frame(width: 20).foregroundStyle(.secondary)
+                Text(page.rawValue)
+                Spacer()
+                Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
+            }.frame(height: 28).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityIdentifier("settings-\(page)")
+    }
+
+    private func disclosure<Content: View>(
+        _ section: GeneralSection, _ icon: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let open = expanded.contains(section)
+        let motion = CalmMotion.layout(reduced: model.motionReduced)
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                if open && section == .sounds { model.stopReminderPreview() }
+                if section == .advanced { notice = "" }
+                withAnimation(motion) {
+                    if open { expanded.remove(section) } else { expanded.insert(section) }
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: icon).frame(width: 20).foregroundStyle(.secondary)
+                    Text(section.rawValue)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(open ? 90 : 0))
+                }.frame(height: 30).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("settings-\(section)")
+            .accessibilityValue(open ? "Expanded" : "Collapsed")
+            VStack(alignment: .leading, spacing: 0) {
+                if open {
+                    VStack(alignment: .leading, spacing: 13, content: content)
+                        .padding(.leading, 30).padding(.vertical, 12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .background(RevealExpandedControls())
+                        .transition(.opacity.combined(with: .offset(y: -6)))
+                }
+            }.clipped()
+        }
+    }
+
+    private var general: some View {
+        VStack(spacing: 12) {
             card {
-                Text("Open Orvlet").font(.system(size: 13, weight: .medium))
                 HStack {
                     Text("Keyboard shortcut")
                     Spacer()
@@ -181,45 +268,61 @@ struct SettingsView: View {
                 }
                 preferenceToggle("Expand on hover", value: $draft.expandOnHover)
             }
+            compactAppearance
+            #if canImport(Sparkle)
+            card { WebKitUpdateRow(model:model,updates:model.updates) }
+            #endif
             card {
-                Text("Tasks").font(.system(size: 13, weight: .medium))
-                HStack {
-                    Text("Start tasks")
-                    Spacer()
-                    Picker("Start tasks", selection: $draft.taskStartPolicy) {
-                        ForEach(TaskStartPolicy.allCases, id: \.self) { Text($0.title).tag($0) }
-                    }.labelsHidden().frame(width: 150)
-                }.help("Task first starts work immediately. Interface first prepares controls before playback.")
-                reminderSoundRow("Alarm sound", .persistent, $draft.alarmSound)
-                reminderSoundRow("Message sound", .brief, $draft.messageSound)
-                HStack {
-                    Text("Generated interface language")
-                    Spacer()
-                    TextField("English", text: $draft.interfaceLanguage)
-                        .accessibilityLabel("Generated interface language").frame(width: 150)
+                VStack(spacing: 4) {
+                    disclosure(.sounds, "speaker.wave.2") {
+                        reminderSoundRow("Alarm sound", .persistent, $draft.alarmSound)
+                        reminderSoundRow("Message sound", .brief, $draft.messageSound)
+                    }
+                    disclosure(.browser, "globe") {
+                        SystemBrowserSettings(model: model, engine: $draft.browserEngine)
+                        if draft.browserEngine == .builtIn, !NativeChromium.available, #available(macOS 15.4, *) {
+                            BrowserExtensionSettings(host: model.extensions, web: model.handoffSource?.webView ?? model.browser.webView)
+                        }
+                        if let error = model.adBlockingError { Text(error).foregroundStyle(.secondary) }
+                    }
+                    disclosure(.advanced, "slider.horizontal.3") { advanced }
                 }
-                preferenceToggle("Adapt controls automatically", value: $draft.autoAdapt)
-                if NativeChromium.available && draft.browserEngine == .builtIn {
-                    preferenceToggle("Skip available YouTube ads", value: $draft.blockAds)
-                } else if !NativeChromium.available {
-                    preferenceToggle("Block ads in built-in browser", value: $draft.blockAds)
-                        .help("Reload a page after changing this setting. Some video ads may remain.")
-                }
-                if let error = model.adBlockingError { Text(error).font(.system(size: 11)).foregroundStyle(.secondary) }
             }
-            card { SystemBrowserSettings(model: model, engine: $draft.browserEngine) }
-            if draft.browserEngine == .builtIn, !NativeChromium.available, #available(macOS 15.4, *) {
-                card { BrowserExtensionSettings(host: model.extensions, web: model.handoffSource?.webView ?? model.browser.webView) }
-            }
-            card {
-                Text("On launch").font(.system(size: 13, weight: .medium))
-                preferenceToggle("Restore last session", value: $draft.restoreLastSession)
-                preferenceToggle("Resume playback", value: $draft.resumePlaybackOnLaunch).disabled(
-                    !draft.restoreLastSession)
-            }
-            Text("Changes are saved automatically.").font(.system(size: 11)).foregroundStyle(.secondary)
-        }.toggleStyle(.switch).controlSize(.small)
+        }.controlSize(.small)
     }
+
+    private var advanced: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack {
+                Text("Suggestion rows")
+                Spacer()
+                Picker("Suggestion rows", selection: $draft.commandSuggestionRowCount) {
+                    ForEach(AppSettings.commandSuggestionRowCounts, id: \.self) { count in
+                        Text(count == 0 ? "Inline only" : String(count)).tag(count)
+                    }
+                }.labelsHidden().frame(width: 150).accessibilityIdentifier("command-suggestion-rows")
+            }
+            Divider()
+            Button("Search & MCP…") { showServices.toggle() }
+                .accessibilityIdentifier("settings-services")
+                .popover(isPresented:$showServices) { ScrollView { ServiceSettings(model:model) }.frame(width:398,height:258) }
+            preferenceToggle("Restore last session", value: $draft.restoreLastSession)
+            if draft.restoreLastSession {
+                preferenceToggle("Resume playback", value: $draft.resumePlaybackOnLaunch)
+            }
+            Divider()
+            HStack {
+                Button("Copy diagnostics") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(Diagnostics.supportSummary(), forType: .string)
+                    notice = "Copied"
+                }
+                .accessibilityIdentifier("settings-copy-diagnostics")
+                Text(notice).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+        }.controlSize(.small)
+    }
+
     private func reminderSoundRow(_ label: String, _ persistence: ReminderPersistence, _ selection: Binding<ReminderSound>) -> some View {
         let previewing = model.activeReminderSounds[.preview]?.persistence == persistence
         let previewLabel = (previewing ? "Stop preview of " : "Preview ") + label.lowercased()
@@ -249,12 +352,40 @@ struct SettingsView: View {
 
     var compactAppearance: some View {
         card {
-            Text("Task cards").font(.system(size: 13, weight: .medium))
-            Picker("Layout", selection: $draft.compactLayout) {
-                ForEach(CompactLayout.allCases, id: \.self) { Text($0.title).tag($0) }
-            }.pickerStyle(.segmented)
             HStack {
-                Text("Visible tasks").font(.system(size: 12))
+                Text("Appearance")
+                Spacer()
+                Picker("Appearance", selection: $draft.appearance) {
+                    ForEach(AppAppearance.allCases, id: \.self) { Text($0.title).tag($0) }
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 226)
+            }
+            HStack {
+                Text("Accent color")
+                Spacer()
+                HStack(spacing: 14) {
+                    ForEach(ThemeTone.allCases, id: \.self) { tone in
+                        Button { draft.theme = tone } label: {
+                            Circle().fill(tone.color).frame(width: 22, height: 22)
+                                .overlay {
+                                    if draft.theme == tone {
+                                        Circle().strokeBorder(.primary.opacity(0.65), lineWidth: 1.5).padding(-4)
+                                    }
+                                }
+                        }.buttonStyle(.plain).accessibilityLabel(tone.title).help(tone.title)
+                            .accessibilityAddTraits(draft.theme == tone ? [.isSelected] : [])
+                    }
+                }.frame(width: 226)
+            }
+            Divider()
+            HStack {
+                Text("Layout")
+                Spacer()
+                Picker("Layout", selection: $draft.compactLayout) {
+                    ForEach(CompactLayout.allCases, id: \.self) { Text($0.title).tag($0) }
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 226)
+            }
+            HStack {
+                Text("Visible tasks").frame(width: 116, alignment: .leading)
                 Slider(
                     value: Binding(
                         get: { Double(draft.compactTaskLimit) },
@@ -268,7 +399,7 @@ struct SettingsView: View {
                     .frame(width: 36, alignment: .trailing)
             }
             HStack {
-                Text("When idle").font(.system(size: 12))
+                Text("Idle opacity").frame(width: 116, alignment: .leading)
                 Slider(value: $draft.inactiveStackOpacity, in: 0.1...1, step: 0.05).accessibilityLabel(
                     "Inactive stack opacity")
                 Text("\(Int((draft.inactiveStackOpacity * 100).rounded()))%").font(.system(size: 11)).monospacedDigit()
@@ -281,27 +412,30 @@ struct SettingsView: View {
     }
     var intelligence: some View {
         VStack(spacing: 18) {
-            Picker("Provider", selection: Binding(get: { draft.modelProvider }, set: switchProvider)) {
-                ForEach(ModelProvider.allCases, id: \.self) { Text($0.title).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden().disabled(!testing.isEmpty)
+            if optionHeld {
+                Picker("Provider", selection: Binding(get: { draft.modelProvider }, set: switchProvider)) {
+                    ForEach(ModelProvider.allCases, id: \.self) { Text($0.title).tag($0) }
+                }.pickerStyle(.segmented).labelsHidden().accessibilityIdentifier("settings-provider")
+            }
+            if draft.activeProfileID == model.settings.activeProfileID,
+               draft.main == model.settings.main,
+               model.mainServiceState == "unavailable" || model.fastServiceState == "unavailable" {
+                Text(model.mainServiceState == "unavailable" ? "Model connection failed. Check your key and connection." :
+                    "\(draft.decisionAPI.title) is unavailable. Test the connection again.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+            }
             if draft.modelProvider == .gpt {
                 card {
+                    GPTModePicker(mode: $draft.main.gptMode, accent: draft.theme.color, reducedMotion: model.motionReduced)
+                }
+                card {
                     keyEntry("OpenAI API Key", value: $mainKey, account: draft.mainConnection.keyAccount)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Model").font(.system(size: 11)).foregroundStyle(.secondary)
-                        Picker("Model", selection: $draft.main.model) {
-                            ForEach(gptModels, id: \.self) { Text($0).tag($0) }
-                        }.labelsHidden().controlSize(.large).frame(maxWidth: .infinity, alignment: .leading)
-                    }
                     connectionTest("main")
                     if providerProfiles.count > 1 {
                         DisclosureGroup("Saved connections") { profilePicker }
                             .font(.system(size: 12))
                     }
                 }
-                Text("One key for your model and Decisions.")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 5)
             } else {
                 card {
                     HStack {
@@ -325,6 +459,7 @@ struct SettingsView: View {
                             draft.storeActiveProfile()
                         }))
                     entry("Model", placeholder: "Model ID", text: $draft.main.model)
+                        .accessibilityIdentifier("custom-model-id")
                     if draft.main.options.authentication != .none {
                         keyEntry("API Key", value: $mainKey, account: draft.mainConnection.keyAccount)
                     }
@@ -364,6 +499,44 @@ struct SettingsView: View {
                     }.font(.system(size: 12))
                 }
             }
+            VStack(alignment: .leading, spacing: 14) {
+                Button { detail = .usage } label: {
+                    TokenUsageRow()
+                }.buttonStyle(.plain).accessibilityIdentifier("settings-usage")
+                Divider().opacity(0.55)
+                Button {
+                    let store = PromptStore.current
+                    do {
+                        try store.prepare()
+                        promptNotice = store.warning
+                        if !MemoryDatabase.runsChecks && !NSWorkspace.shared.open(store.directory) {
+                            promptNotice = "Couldn’t open " + store.directory.path
+                        }
+                    } catch {
+                        promptNotice = "Couldn’t prepare the prompts folder. Check its permissions and contents."
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "folder")
+                        Text("Prompt folder")
+                        Spacer()
+                        Image(systemName: "arrow.up.forward").font(.system(size: 10, weight: .medium))
+                    }.contentShape(Rectangle())
+                }
+                .font(.system(size: 13, weight: .medium)).buttonStyle(.plain)
+                .accessibilityIdentifier("settings-custom-prompts")
+                .help("Open the prompts folder and create missing templates")
+                if !promptNotice.isEmpty {
+                    Text(promptNotice).font(.system(size: 11)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("settings-prompt-warning")
+                }
+            }
+            .padding(.horizontal, 5)
+            .onAppear { promptNotice = PromptStore.current.warning }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                promptNotice = PromptStore.current.warning
+            }
             if optionHeld && !SystemBrowserApplication.sandboxed {
                 Button("Restore previous profiles…") { restorePreviousProfiles() }
                     .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.secondary)
@@ -373,9 +546,6 @@ struct SettingsView: View {
     }
     private var providerProfiles: [ModelProfile] {
         draft.profiles.filter { ModelProvider.provider(for: $0.endpoint) == draft.modelProvider }
-    }
-    private var gptModels: [String] {
-        ModelProvider.gptModels + (ModelProvider.gptModels.contains(draft.main.model) ? [] : [draft.main.model])
     }
     private var profilePicker: some View {
         Picker("Connection", selection: Binding(get: { draft.activeProfileID }, set: switchProfile)) {
@@ -411,94 +581,18 @@ struct SettingsView: View {
         mainKey = keyEdits[draft.mainConnection.keyAccount] ?? ""
         mainResult = ""
     }
-    var appearance: some View {
-        VStack(spacing: 15) {
-            card {
-                HStack {
-                    Spacer()
-                    HStack(spacing: 12) {
-                        Image(systemName: "play.fill").foregroundStyle(draft.theme.color)
-                        Text("Orvlet").font(.system(size: 12, weight: .medium))
-                        Spacer()
-                        Image(systemName: "bubble.left").foregroundStyle(.secondary)
-                    }.padding(.horizontal, 12).frame(width: 220, height: 36)
-                        .background(draft.theme.color.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 9).strokeBorder(
-                                draft.theme.color.opacity(0.3), lineWidth: 0.5))
-                    Spacer()
-                }.padding(.vertical, 10)
-                HStack(spacing: 18) {
-                    ForEach(ThemeTone.allCases, id: \.self) { tone in
-                        Button {
-                            draft.theme = tone
-                        } label: {
-                            VStack(spacing: 8) {
-                                Circle().fill(tone.color.gradient).frame(width: 31, height: 31)
-                                    .overlay(
-                                        Circle().strokeBorder(
-                                            .primary.opacity(draft.theme == tone ? 0.8 : 0), lineWidth: 2
-                                        ).padding(-4))
-                                Text(tone.title).font(.system(size: 10)).foregroundStyle(.secondary)
-                            }
-                        }.buttonStyle(.plain).help(tone.title)
-                    }
-                }.frame(maxWidth: .infinity).padding(.vertical, 7)
-            }
-            card {
-                Text("Appearance").font(.system(size: 13, weight: .medium))
-                Picker("Appearance", selection: $draft.appearance) {
-                    ForEach(AppAppearance.allCases, id: \.self) { Text($0.title).tag($0) }
-                }.pickerStyle(.segmented).labelsHidden()
-                Divider().padding(.vertical, 4)
-                preferenceToggle("Reduce motion", value: $draft.reduceMotion)
-
-            }
-            compactAppearance
-            Text("Changes are saved automatically.").font(.system(size: 11)).foregroundStyle(.secondary)
-        }
-    }
-    var access: some View {
-        VStack(spacing: 18) {
-            SetupReadinessView(model: model, embedded: true)
-            if model.settings.allowAgents && LocalBridge.browserPairingEnabled {
-                card {
-                    Text("Browser pairing").font(.system(size: 13, weight: .medium))
-                    Text(
-                        model.browserConnected
-                            ? "Browser connected" : "Pair your browser or agent to use local connections."
-                    ).font(.system(size: 11)).foregroundStyle(.secondary)
-                    HStack {
-                        Button("Copy pairing code") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(model.bridge.token, forType: .string)
-                            notice = "Pairing code copied"
-                        }
-                        .disabled(model.bridge.token.isEmpty)
-                        if notice == "Pairing code copied" {
-                            Text("Copied").font(.system(size: 11)).foregroundStyle(.secondary)
-                        }
-                    }
-                    Toggle("Use connected browser", isOn: $model.externalBrowser).disabled(!model.browserConnected)
-                        .toggleStyle(.switch).controlSize(.small)
-                }
-            }
-        }
+    private var permissions: some View {
+        FeatureCenter(model: model) { showDailySetup = true }
     }
     var dataSettings: some View {
-        VStack(spacing: 15) {
+        VStack(spacing: 12) {
             LocalDataSettingsView(model: model)
             card {
-                Text("Troubleshooting").font(.system(size: 13, weight: .medium))
-                Text("Diagnostics exclude conversation and page content.").font(.system(size: 11)).foregroundStyle(
-                    .secondary)
-                Button("Copy diagnostics") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(Diagnostics.supportSummary(), forType: .string)
-                    notice = "Diagnostics copied"
+                VStack(spacing: 6) {
+                    destination(.permissions, "hand.raised")
+                    destination(.privacy, "doc.text")
                 }
             }
-            if !notice.isEmpty { Text(notice).font(.system(size: 11)).foregroundStyle(.secondary) }
         }
     }
     func preferenceToggle(_ title: String, value: Binding<Bool>) -> some View {
@@ -509,16 +603,11 @@ struct SettingsView: View {
         }
     }
     func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 14, content: content).padding(19).frame(
+        VStack(alignment: .leading, spacing: 14, content: content).padding(16).frame(
             maxWidth: .infinity, alignment: .leading
         )
         .background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 19)).overlay(
             RoundedRectangle(cornerRadius: 19).strokeBorder(.primary.opacity(0.06), lineWidth: 0.5))
-    }
-    func badge(_ title: String, color: Color) -> some View {
-        Text(title).font(.system(size: 9, weight: .semibold)).foregroundStyle(color).padding(.horizontal, 7).padding(
-            .vertical, 4
-        ).background(color.opacity(0.12), in: Capsule())
     }
     func entry(_ title: String, placeholder: String, text: Binding<String>) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -558,8 +647,8 @@ struct SettingsView: View {
     }
     func restorePreviousProfiles() {
         let panel = NSOpenPanel()
-        panel.title = "Restore Orvlet profiles"
-        panel.message = "Choose the previous Orvlet Library folder to restore model profiles and saved API keys. Existing saved keys are kept."
+        panel.title = "Restore Ferrila profiles"
+        panel.message = "Choose the previous installation’s Library folder to restore model profiles and saved API keys. Existing saved keys are kept."
         panel.prompt = "Restore"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -570,7 +659,6 @@ struct SettingsView: View {
             let accessed = library.startAccessingSecurityScopedResource()
             defer { if accessed { library.stopAccessingSecurityScopedResource() } }
             do {
-                // Validate the selected source before saving any pending model edits.
                 let snapshot = try ModelProfileRecovery.read(library: library)
                 try persistKeyEdits()
                 if !fastKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -586,7 +674,6 @@ struct SettingsView: View {
                 mainResult = ""
                 fastResult = ""
                 modelNotice = "Restored \(result.profiles) profiles and available saved keys."
-                // Do not test providers or send recovered keys anywhere automatically.
             } catch { modelNotice = error.localizedDescription }
         }
     }
@@ -729,4 +816,30 @@ private struct ReminderTonePicker: NSViewRepresentable {
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSPopUpButton, context: Context) -> CGSize? {
         proposal.replacingUnspecifiedDimensions(by: nsView.intrinsicContentSize)
     }
+}
+
+private struct RevealExpandedControls: NSViewRepresentable {
+    final class Anchor: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        private var reveal: Task<Void,Never>?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            reveal?.cancel()
+            guard window != nil else { return }
+            reveal = Task { @MainActor [weak self] in
+                for _ in 0..<30 {
+                    try? await Task.sleep(for:.milliseconds(16))
+                    guard !Task.isCancelled, let self, self.window != nil else { return }
+                    guard let scroll = self.enclosingScrollView, let document = scroll.documentView,
+                          !self.bounds.isEmpty else { continue }
+                    let target = self.convert(self.bounds,to:document)
+                    guard document.bounds.contains(target) else { continue }
+                    if scroll.documentVisibleRect.contains(target) { return }
+                    document.scrollToVisible(target.insetBy(dx:0,dy:-8))
+                }
+            }
+        }
+    }
+    func makeNSView(context: Context) -> Anchor { Anchor() }
+    func updateNSView(_ view: Anchor, context: Context) {}
 }

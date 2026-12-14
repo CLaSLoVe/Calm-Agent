@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fail closed on credential artifacts; diagnostics never print matched values."""
 import argparse
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -13,6 +14,10 @@ def inspect(name, data, bundle=False):
     leaf = Path(name).name.lower()
     private = (leaf.startswith(('credentials', '.credentials', 'secrets')) or
                leaf == 'bridge.json' or (leaf.startswith('.env') and leaf != '.env.example'))
+    # CPython's public random-token module. Only its verified distribution
+    # bytes qualify. All content checks below still apply.
+    if bundle and name in {f'Contents/Resources/Python/{arch}/lib/python3.13/secrets.py' for arch in ('arm64', 'x86_64')}:
+        private = hashlib.sha256(data).hexdigest() != '277000574358a6ecda4bb40e73332ae81a3bc1c8e1fa36f50e5c6a7d4d3f0f17'
     if private or (not bundle and forbidden_path(name)):
         findings.append(f'{name}: private/local artifact; contents omitted')
     text = data.decode('utf-8', errors='ignore')

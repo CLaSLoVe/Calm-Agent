@@ -1,11 +1,9 @@
 import Foundation
 
-/// Protocol translation lives at the boundary; the agent keeps one tool/conversation representation.
 enum ModelWire {
     static let historyKey = "_orvletWire"
     static let contextPriorityKey = "_orvletContextPriority"
 
-    /// Only allowlisted scalar policy fields; never log arbitrary provider overrides.
     static func reasoningPolicy(_ body: [String: Any]) -> [String: Any] {
         var result: [String: Any] = [:]
         if let value = body["enable_thinking"] as? Bool { result["enable_thinking"] = value }
@@ -28,11 +26,11 @@ enum ModelWire {
 
     static func body(
         endpoint: Endpoint, messages: [[String: Any]], tools: [[String: Any]],
-        reasoning: Bool, requiredTool: String?, budget: ThinkingBudget
+        reasoning: Bool, requiredTool: String?, budget: ThinkingBudget, requireOneTool: Bool = false
     ) throws -> [String: Any] {
         func encode(_ turns: [[String: Any]]) throws -> [String: Any] {
             try wireBody(endpoint: endpoint, messages: turns, tools: tools, reasoning: reasoning,
-                         requiredTool: requiredTool, budget: budget)
+                         requiredTool: requiredTool, budget: budget, requireOneTool: requireOneTool)
         }
         let full = try encode(messages)
         let limit = try ModelContextBudget.limit(full, options: endpoint.options)
@@ -57,13 +55,7 @@ enum ModelWire {
         var candidate = try encode(turns)
         if ModelContextBudget.estimate(candidate) <= limit { return candidate }
 
-        // Preserve function-call IDs and the most recent tool evidence. Older
-        // payloads can be observed again if the current step needs them.
-        let results = turns.indices.filter { turns[$0]["role"] as? String == "tool" }
-        for index in results.dropLast() {
-            guard let content = turns[index]["content"] as? String, content.utf8.count > 256 else { continue }
-            turns[index]["content"] = "Earlier tool output omitted to fit context. Recheck the source if needed."
-        }
+        turns = AgentHistory.compact(turns, budget: 0)
         candidate = try encode(turns)
         guard ModelContextBudget.estimate(candidate) <= limit else {
             throw AppError.message("This request and its required data exceed the model context budget. Split the request or select a model with a larger context window in Settings.")
@@ -73,7 +65,7 @@ enum ModelWire {
 
     private static func wireBody(
         endpoint: Endpoint, messages: [[String: Any]], tools: [[String: Any]],
-        reasoning: Bool, requiredTool: String?, budget: ThinkingBudget
+        reasoning: Bool, requiredTool: String?, budget: ThinkingBudget, requireOneTool: Bool
     ) throws -> [String: Any] {
         let options = endpoint.options
         try options.validate()
@@ -83,13 +75,15 @@ enum ModelWire {
             throw AppError.message("The required model tool is unavailable.")
         }
         let forced = options.forceTools ? requiredTool : nil
+        let chooseOne = options.forceTools && requireOneTool && !tools.isEmpty
         var body: [String: Any] = ["model": endpoint.model, "stream": false]
         switch options.api {
         case .chatCompletions:
             body["messages"] = messages.map { $0.filter { $0.key != historyKey && $0.key != contextPriorityKey } }
             if !tools.isEmpty {
                 body["tools"] = tools
-                body["tool_choice"] = "auto"
+                body["tool_choice"] = chooseOne ? "required" : "auto"
+                if chooseOne { body["parallel_tool_calls"] = false }
             }
             if let forced {
                 body["tool_choice"] = ["type": "function", "function": ["name": forced]]
@@ -113,11 +107,11 @@ enum ModelWire {
                 body["tools"] = tools.compactMap { tool -> [String: Any]? in
                     guard var function = tool["function"] as? [String: Any] else { return nil }
                     function["type"] = "function"
-                    // Responses otherwise normalizes optional tool fields into required fields.
                     if function["strict"] == nil { function["strict"] = false }
                     return function
                 }
-                body["tool_choice"] = "auto"
+                body["tool_choice"] = chooseOne ? "required" : "auto"
+                if chooseOne { body["parallel_tool_calls"] = false }
             }
             if let forced {
                 body["tool_choice"] = ["type": "function", "name": forced]
@@ -142,7 +136,7 @@ enum ModelWire {
                         "input_schema": function["parameters"] ?? [:],
                     ]
                 }
-                body["tool_choice"] = ["type": "auto"]
+                body["tool_choice"] = chooseOne ? ["type":"any","disable_parallel_tool_use":true] as [String:Any] : ["type":"auto"]
             }
             if let forced { body["tool_choice"] = ["type": "tool", "name": forced, "disable_parallel_tool_use": true] }
         }
@@ -153,10 +147,9 @@ enum ModelWire {
             body[field] = limit
         }
         if let temperature = Double(options.temperature) { body["temperature"] = temperature }
-        return merge(body, overrides: try options.object(options.parameters, label: "Request parameters"))
+        return merge(body, overrides: try options.requestParameters)
     }
 
-    /// Recursive overrides; null explicitly omits a default, for compatibility with lean gateways.
     static func merge(_ base: [String: Any], overrides: [String: Any]) -> [String: Any] {
         var result = base
         for (key, value) in overrides {
@@ -308,23 +301,47 @@ enum ModelWire {
         return (system, result)
     }
 
+    static func stop(_ reason: String?) -> Error {
+        switch reason {
+        case "length", "max_tokens", "max_output_tokens", "max_completion_tokens":
+            return IncompleteInference(reason: .outputLimit)
+        case "server_error", "temporarily_unavailable", "overloaded_error", "timeout":
+            return IncompleteInference(reason: .temporaryFailure)
+        default:
+            let stop: ProviderStop = ["content_filter", "content_policy_violation", "refusal"].contains(reason ?? "") ? .filtered : .other
+            Diagnostics.record("inference_stopped", ["reasonCode":stop.rawValue])
+            return stop
+        }
+    }
+
+    static func providerFailure(_ error: Any?) -> Error {
+        let fields = error as? [String: Any]
+        return stop(fields?["code"] as? String ?? fields?["type"] as? String)
+    }
+
     static func message(_ json: [String: Any], endpoint: Endpoint) throws -> [String: Any] {
+        if let error = json["error"], !(error is NSNull) { throw providerFailure(error) }
         if endpoint.options.api == .chatCompletions {
-            guard let choice = (json["choices"] as? [[String: Any]])?.first,
-                let message = choice["message"] as? [String: Any]
-            else {
-                throw AppError.message(
-                    "Expected a Chat Completions response. Check the API format in Connection details.")
+            let choice = (json["choices"] as? [[String: Any]])?.first
+            if let reason = choice?["finish_reason"] as? String, !["stop", "tool_calls", "function_call"].contains(reason) {
+                throw stop(reason)
             }
-            if choice["finish_reason"] as? String == "length" { throw truncated() }
+            guard let message = choice?["message"] as? [String: Any] else {
+                throw AppError.message("Expected a Chat Completions response. Check the API format in Connection details.")
+            }
             return message
         }
         let api = endpoint.options.api
-        if json["status"] as? String == "incomplete" || json["stop_reason"] as? String == "max_tokens" {
-            throw truncated()
+        if let reason = json["stop_reason"] as? String, !["end_turn", "tool_use", "stop_sequence"].contains(reason) {
+            throw stop(reason)
         }
-        guard json["error"] == nil || json["error"] is NSNull,
-            let items = json[api == .responses ? "output" : "content"] as? [[String: Any]]
+        if let status = json["status"] as? String, status != "completed" {
+            guard status == "incomplete" else { throw stop(nil) }
+            let details = json["incomplete_details"] as? [String: Any]
+            if let reason = details?["reason"], !(reason is NSNull) { throw stop(reason as? String) }
+            throw IncompleteInference(reason: .incompleteResponse)
+        }
+        guard let items = json[api == .responses ? "output" : "content"] as? [[String: Any]]
         else { throw AppError.message("Expected a \(api.title) response. Check the API format and provider error.") }
         var content: [String] = []
         var calls: [[String: Any]] = []
@@ -354,10 +371,5 @@ enum ModelWire {
         ]
         if !calls.isEmpty { message["tool_calls"] = calls }
         return message
-    }
-    static func truncated() -> AppError {
-        .message(
-            "The model reached its output limit before finishing. Increase the output token limit in Advanced settings."
-        )
     }
 }

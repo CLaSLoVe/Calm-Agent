@@ -5,17 +5,68 @@ import WebKit
 
 @MainActor
 enum PlaybackHandoffCheck {
+    static func groupedRecovery(_ model: AppModel) async throws {
+        let groupID = UUID()
+        let players = ["First recording", "Second recording"].map { title in
+            var task = SideTask(kind: .web, title: title)
+            task.hidden = true
+            task.hasMedia = true
+            task.listening = true
+            task.plan = BuiltinCards.music(observation: ["hasMedia": true])
+            task.status = "Resume page"
+            return task
+        }
+        let ids = players.map { model.work.syncNative($0, goalID: nil) }
+        model.sideTasks.append(contentsOf: players)
+        let owned = Set(players.map(\.id) + [groupID])
+        defer {
+            for id in owned {
+                model.musicJobs[id] = nil
+                model.musicErrors[id] = nil
+            }
+            model.sideTasks.removeAll { owned.contains($0.id) }
+            model.messages.removeAll { $0.taskID.map(owned.contains) == true }
+            try? model.work.deleteHistory(owned, removing: Set(ids), recycling: [])
+        }
+        try model.work.putView(WorkView(id: groupID, artifacts: ids, selected: ids[0], layout: .select, title: "Recordings"))
+        try model.projectWorkView(groupID)
+        let before = Set(model.sideTasks.map(\.id))
+        let selection = JSONText.encode(["workSelection": ids[1].uuidString])
+        model.cardAction(groupID, action: "selectWorkResult", value: selection)
+        let second = players[1].id
+        guard model.playbackTarget(groupID)?.id == second else {
+            throw AppError.message("Selecting another recording did not change the player.")
+        }
+        model.cardAction(groupID, action: "playback", value: JSONText.encode(["workSelection": ids[0].uuidString]))
+        await model.musicJobs[second]?.value
+        guard model.musicErrors[second] == nil else { throw AppError.message("A stale button operated the new selection.") }
+        for (action, operation) in [("playback", "play"), ("sound", "toggleMute")] {
+            model.cardAction(groupID, action: action, value: selection)
+            await model.musicJobs[second]?.value
+            guard let error = model.musicErrors[second], model.musicErrors[players[0].id] == nil,
+                  model.messages.contains(where: { $0.issueResource == second && $0.issueOperation == operation }),
+                  model.sideTasks.first(where: { $0.id == groupID })?.state["status"] == error else {
+                throw AppError.message("An unavailable recording lost its control error or changed another player.")
+            }
+        }
+        guard model.recoverPlayback(groupID) else { throw AppError.message("Grouped playback recovery had no target.") }
+        await model.musicJobs[second]?.value
+        guard Set(model.sideTasks.map(\.id)) == before, model.playbackTarget(groupID)?.id == second,
+              model.musicErrors[second] != nil, model.musicErrors[players[0].id] == nil else {
+            throw AppError.message("Recovery created another card or lost the selected recording.")
+        }
+    }
+
     static func run(_ model: AppModel) async throws {
         model.settings.autoAdapt = false
         model.settings.allowAgents = false
         model.isLiveTest = true
         model.persistHistory = false
-        let other = BrowserController(model:model)
+        let other = try model.browserSessions.openBackground()
         let player = model.browser
         let otherWindow = NSWindow(contentRect:NSRect(x:-17000,y:-17000,width:500,height:300),styleMask:.borderless,backing:.buffered,defer:false)
         otherWindow.contentView = other.webView
         otherWindow.orderBack(nil)
-        model.parkedBrowsers[other.id] = other
         defer { otherWindow.orderOut(nil); other.dispose(); player.dispose() }
         func check(_ value: Bool, _ text: String) throws {
             guard value else { throw AppError.message(text) }
@@ -102,7 +153,29 @@ enum PlaybackHandoffCheck {
             "A non-YouTube source receives a player card without model-generated markup")
         try await model.performMusicControl(card.id,operation:"pause")
         try check((try await player.observe())["playing"] as? Bool == false, "The player card pauses the same source")
-        try await model.performMusicControl(card.id,operation:"play")
+        let saved = SideTask(kind: .web, title: "Saved recording", plan: BuiltinCards.music(observation: ["hasMedia": true]),
+                             hidden: true, hasMedia: true, listening: true)
+        model.sideTasks.append(saved)
+        model.upsertWebTask(BuiltinCards.music(observation: playing))
+        guard let current = model.work.view(card.id)?.selected, let archived = model.work.view(saved.id)?.selected else {
+            throw AppError.message("Missing playback results.")
+        }
+        let group = WorkView(id: UUID(), artifacts: [current, archived], selected: current, layout: .select, title: "Recordings")
+        try model.work.putView(group)
+        try model.projectWorkView(group.id)
+        model.cardAction(group.id, action: "playback", value: nil)
+        await model.musicJobs[card.id]?.value
+        _ = try await PlaybackRestartCheck.advancing(player)
+        for muted in [true, false] {
+            model.cardAction(group.id, action: "sound", value: nil)
+            await model.musicJobs[card.id]?.value
+            try check((try await player.observe())["muted"] as? Bool == muted && model.musicErrors[card.id] == nil,
+                      "The grouped sound button changes the selected recording’s mute state")
+        }
+        try check(model.recoverPlayback(saved.id), "A saved player can receive a recovery request")
+        await model.musicJobs[saved.id]?.value
+        try check(model.playbackCoordinator.owner == card.id && model.musicErrors[saved.id] != nil,
+                  "Recovery does not interrupt a different playing source")
         _ = try await PlaybackRestartCheck.advancing(player)
         let render = ImageRenderer(content:MusicCard(model:model,task:model.sideTasks.first { $0.id == card.id }!)
             .frame(width:328,height:184).background(CalmVisualStyle.windowFill(.light)).environment(\.colorScheme,.light))

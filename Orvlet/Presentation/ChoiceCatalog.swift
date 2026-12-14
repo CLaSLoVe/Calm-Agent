@@ -1,7 +1,5 @@
 import Foundation
 
-/// Only a declared standard (or an unambiguous IANA identifier) supplies a catalogue.
-/// Explicit service-specific options always take precedence.
 enum ChoiceCatalog: String, Codable, CaseIterable {
     case timeZone, region, currency
 
@@ -47,7 +45,6 @@ extension APIDataControl {
 }
 
 extension CardMarkup {
-    /// A declared catalogue constrains the control even when a custom layout spells it as an input.
     mutating func resolveCatalogInputs(state: [String: String]) throws {
         guard html.contains("data-catalog") else { return }
         let inputs = try NSRegularExpression(pattern: #"<input\b[^>]*\bdata-field\s*=\s*["']([^"']+)["'][^>]*>"#, options: .caseInsensitive)
@@ -64,72 +61,9 @@ extension CardMarkup {
             html.replaceSubrange(range, with: "<select" + attrs + "><option value='" + value + "'>" + value + "</option></select>")
         }
     }
-
-    /// Preserve host-owned choice values and action wiring across generated visual edits.
-    mutating func preserveChoices(from original: CardMarkup) throws {
-        let select = try NSRegularExpression(pattern: #"<select\b[^>]*\bdata-field\s*=\s*["']([^"']+)["'][^>]*>[\s\S]*?</select\s*>"#, options: .caseInsensitive)
-        for match in select.matches(in: original.html, range: NSRange(original.html.startIndex..., in: original.html)) {
-            guard let keyRange = Range(match.range(at: 1), in: original.html), let range = Range(match.range, in: original.html) else { continue }
-            let key = NSRegularExpression.escapedPattern(for: String(original.html[keyRange]))
-            let attr = #"\bdata-field\s*=\s*["']"# + key + #"["']"#
-            let field = try NSRegularExpression(pattern: #"<(?:select\b[^>]*"# + attr + #"[^>]*>[\s\S]*?</select\s*>|input\b[^>]*"# + attr + #"[^>]*>|textarea\b[^>]*"# + attr + #"[^>]*>[\s\S]*?</textarea\s*>)"#, options: .caseInsensitive)
-            let matches = field.matches(in: html, range: NSRange(html.startIndex..., in: html))
-            guard matches.count == 1, let replacement = Range(matches[0].range, in: html) else {
-                throw ToolArgumentError(path: "$.markup.html", issue: "Keep exactly one bound choice control for " + String(original.html[keyRange]))
-            }
-            html.replaceSubrange(replacement, with: original.html[range])
-        }
-    }
 }
 
 extension APIDataSpec {
-    /// Turn a fixed query value into a bound choice only when the response itself
-    /// confirms that parameter's identity. Preserve the host, path and other filters.
-    func exposingVerifiedChoices(state: [String: String]) -> Self {
-        guard !url.contains("{"), var parts = URLComponents(string: url),
-            var query = parts.queryItems, !query.isEmpty else { return self }
-        var result = self
-        var tokens: [(String,String)] = []
-        for index in query.indices {
-            let item = query[index]
-            guard let value = item.value,
-                let proof = expectations?.first(where: { $0.value == value && state[$0.key] == value }),
-                query.filter({ $0.name == item.name }).count == 1,
-                (result.inputs ?? [:]).count < Self.maximumInputs else { continue }
-            let role = item.name.lowercased().filter(\.isLetter)
-            let catalog: ChoiceCatalog
-            if value.contains("/"), ChoiceCatalog.timeZone.accepts(value) { catalog = .timeZone }
-            else if ["currency","currencycode"].contains(role), ChoiceCatalog.currency.accepts(value) { catalog = .currency }
-            else if ["region","regioncode","country","countrycode"].contains(role), ChoiceCatalog.region.accepts(value) { catalog = .region }
-            else { continue }
-            var key = "choice" + String(index)
-            while keys.contains(key) || result.inputs?[key] != nil { key += "_" }
-            let token = "orvlet" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
-            query[index].value = token
-            tokens.append((token, key))
-            var values = result.inputs ?? [:]
-            values[key] = value
-            result.inputs = values
-            var controls = result.controls ?? []
-            let label = item.name.replacingOccurrences(of: "([a-z])([A-Z])", with: "$1 $2", options: .regularExpression).capitalized
-            controls.append(.init(key: key, label: label, kind: "select", catalog: catalog))
-            result.controls = controls
-            result.expectations?[proof.key] = "{" + key + "}"
-            if result.card?.kind == .reading, result.card?.displayNameKey == nil {
-                result.card?.displayNameKey = proof.key
-            }
-        }
-        guard !tokens.isEmpty else { return self }
-        parts.queryItems = query
-        guard var template = parts.string else { return self }
-        for (token, key) in tokens { template = template.replacingOccurrences(of: token, with: "{" + key + "}") }
-        result.url = template
-        return (try? result.validated()) ?? self
-    }
-}
-
-extension APIDataSpec {
-    /// Keep the source identifier intact for verification and give its visible label a separate binding.
     func choiceSubject(_ state: [String: String]) -> String? {
         guard card?.kind == .reading, let identity = card?.displayNameKey, !keys.contains("orvletChoiceSubject"),
             let value = state[identity], let control = inputControls.first(where: {

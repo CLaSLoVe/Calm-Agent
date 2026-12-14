@@ -1,7 +1,6 @@
 import Foundation
 import SwiftUI
 
-// Legacy native components remain readable for migration; new surfaces use generated HTML/CSS.
 enum ComponentKind: String, Codable { case media, transport, slider, buttons, list, input, web, text }
 struct PageBinding: Codable {
     static let mediaOperations = [
@@ -74,7 +73,6 @@ struct SurfacePlan: Codable {
             var properties = parameters["properties"] as? [String: Any]
         else { return tool }
         let selectors = (observation["readables"] as? [[String: Any]] ?? []).compactMap { $0["selector"] as? String }
-        // Long page selectors already occur in the observation. Do not duplicate them in every tool schema.
         let selectorSchema: [String: Any] =
             !selectors.isEmpty && JSONText.encode(selectors).utf8.count <= 2048
             ? ["type": "string", "enum": selectors]
@@ -123,8 +121,6 @@ struct SurfacePlan: Codable {
         (actions ?? []).contains { $0.binding.action == "media" }
             || components.contains { $0.kind == .media || $0.kind == .transport }
     }
-    /// Only content-independent transport layouts may cross a track URL change.
-    /// Information cards retain exact source identity, including query parameters.
     var reusableTransport: Bool {
         guard hasMediaControls, (readings ?? []).isEmpty,
             bindings.allSatisfy({ $0.action == "media" }),
@@ -140,7 +136,6 @@ struct SurfacePlan: Codable {
             "playing",
         ])
         for fragment in [markup.html, markup.compactHTML] {
-            // Bound nodes are replaced by fresh host state, including their text.
             let unbound = fragment.replacingOccurrences(
                 of: #"(?is)<([a-z][a-z0-9]*)\b[^>]*\bdata-bind\s*=\s*["'][^"']+["'][^>]*>.*?</\1\s*>"#, with: "",
                 options: .regularExpression
@@ -161,7 +156,6 @@ struct SurfacePlan: Codable {
             copy.height = markup.height + 38
             return copy
         }
-        // Dimensions are a desktop footprint, not a web app canvas size.
         copy.width = min(max(width, 250), needsVisual ? 400 : 320)
         let controls = components.reduce(0.0) { total, c in
             total
@@ -190,12 +184,6 @@ struct SurfacePlan: Codable {
     }
     func validatedAction(_ action: BoundCardAction, observation: [String: Any]) throws -> BoundCardAction {
         var checked = action
-        // Semantic bindings survive changing webpage button names.
-        if markup?.actionsBound(to: "toggleLabel").contains(action.id) == true {
-            checked.binding = PageBinding(action: "media", operation: "toggle")
-        } else if markup?.actionsBound(to: "muteLabel").contains(action.id) == true {
-            checked.binding = PageBinding(action: "media", operation: "toggleMute")
-        }
         checked.binding = try checked.binding.validated(observation: observation)
         if checked.compactLabel != nil {
             let elements = observation["elements"] as? [[String: Any]] ?? []
@@ -264,31 +252,12 @@ struct SurfacePlan: Codable {
                 ["title", "status", "toggleLabel", "mediaPlaying", "mediaMuted", "muteLabel"]
                     + (readings ?? []).map(\.key))
             try markup.validateBindings(available: available, requiredLive: Set((readings ?? []).map(\.key)))
-            if !hasMediaControls, !(readings ?? []).isEmpty,
-                markup.compactHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            {
-                throw AppError.message(
-                    "Include compactHTML for this live information card. Bind its main live reading; the compact view must not fall back to a page title or frozen text."
-                )
-            }
             if !hasMediaControls, (actions ?? []).isEmpty, (readings ?? []).isEmpty,
                 !(observation["readables"] as? [[String: Any]] ?? []).isEmpty
             {
                 throw AppError.message(
-                    "A read-only webpage card needs live readings. Choose selectors from observation.readables, declare readings:[{key,selector}], and bind those keys in both html and compactHTML. title is only the page title and status is only the site name; detail is unavailable. Do not paste captured values into HTML."
+                    "A read-only webpage card needs live readings. Choose selectors from observation.readables, declare readings:[{key,selector}], and bind the displayed facts to those keys. title is only the page title and status is only the site name; detail is unavailable. Do not paste captured values into HTML."
                 )
-            }
-            if hasMediaControls {
-                let keys = CardMarkup.bindingKeys(in: markup.html)
-                guard keys.contains("title") else {
-                    throw AppError.message(
-                        "Bind the live track title with data-bind='title'; do not bake a song name into HTML.")
-                }
-                guard !keys.isDisjoint(with: ["status", "toggleLabel"]) else {
-                    throw AppError.message(
-                        "Bind playback with data-bind='toggleLabel' on the transport button, or data-bind='status' on a label. One live indicator is sufficient."
-                    )
-                }
             }
         }
         if let actions {
@@ -369,7 +338,6 @@ extension SurfacePlan {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         markup = try c.decodeIfPresent(CardMarkup.self, forKey: .markup)
-        // Legacy native templates remain readable; HTML generation needs no empty template array.
         components = try c.decodeIfPresent([SurfaceComponent].self, forKey: .components) ?? []
         width = try c.decodeIfPresent(Double.self, forKey: .width) ?? 320
         height = try c.decodeIfPresent(Double.self, forKey: .height) ?? ((markup?.height ?? 170) + 38)
@@ -420,7 +388,6 @@ extension PageBinding {
                 throw AppError.message("Selection needs an observed select control.")
             }
         }
-        // Coordinate actions are useful live, but unsafe to retain across layout changes.
         guard b.x == nil && b.y == nil else {
             throw AppError.message("Coordinate actions cannot be saved as reusable controls.")
         }

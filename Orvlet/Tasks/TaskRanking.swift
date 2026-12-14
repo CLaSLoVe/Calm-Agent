@@ -1,6 +1,5 @@
 import Foundation
 
-/// Local, decaying preferences. No task content is retained in the habit store.
 struct TaskHabits: Codable {
     struct Entry: Codable {
         var value = 0.0
@@ -93,6 +92,15 @@ final class TaskRanking {
                 try? JSONDecoder().decode(TaskHabits.self, from: $0)
             } ?? TaskHabits()
     }
+    func reset() {
+        revision += 1
+        job?.cancel()
+        job = nil
+        lastSignals.removeAll()
+        habits = TaskHabits()
+        model?.preferences.removeObject(forKey: "taskHabits.v1")
+        model?.learnedTaskOrder = []
+    }
     func record(_ id: UUID, _ signal: Signal, at date: Date = Date()) {
         guard let model, let task = model.sideTasks.first(where: { $0.id == id }) else { return }
         let key = id.uuidString + signal.rawValue
@@ -134,7 +142,6 @@ final class TaskRanking {
         var judgments: [String: Double] = [:]
         let decision = model.settings
         let endpoint = decision.fast
-        // Only the approved destination receives the anonymous, allowlisted summary.
         if decision.useFast, !model.isLiveTest, now.timeIntervalSince(lastJev) >= 300,
             decision.decisionAPI.allowsBackground(endpoint)
         {

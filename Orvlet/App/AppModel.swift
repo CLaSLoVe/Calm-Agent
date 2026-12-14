@@ -2,7 +2,6 @@ import Combine
 import SwiftUI
 import WebKit
 
-/// Observable composition root. Feature behavior lives in the owning folder extensions.
 @MainActor
 final class AppModel: ObservableObject {
     lazy var reminderSoundCompletion = ReminderSoundCompletion(model: self)
@@ -17,10 +16,25 @@ final class AppModel: ObservableObject {
         frame: NSRect(x: 0, y: 0, width: 110, height: 32), compact: NSRect(x: 0, y: 0, width: 110, height: 32),
         content: .zero, edge: nil)
     var compactSourceFrames: [UUID?: CGRect] = [:]
-    @Published var taskListEditing = false
+    weak var activityStrip: UserActivityStrip?
+    @Published var showsRequestProgress = false { didSet { refreshStackAttention() } }
+    @Published var pendingCapsuleTrash: [UUID: CapsuleTrashCountdown] = [:] { didSet { refreshStackAttention() } }
+    var libraryUndoPanel: NSPanel?
+    var cardLibraryWindow: NSWindow?
+    @Published var libraryDeletion: [UUID] = []
+    lazy var libraryMetadata = LibraryRecord.load(preferences)
+    lazy var libraryPreviewRoot = (isLiveTest || preferences !== UserDefaults.standard
+        ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        : AgentMemoryReset.desktop.root).appendingPathComponent("Card Previews", isDirectory: true)
     @Published var draggingTaskID: UUID?
     @Published var requestProgress: [UUID: [String]] = [:]
-    var pendingRoutingRequests: [TaskUserRequest] = []
+    var applicationCache: (date: Date, apps: [LaunchableApp])?
+    #if DEBUG
+        var openApplicationCheck: ((URL) async throws -> Void)?
+        var codexCommandCheck: ((String) async throws -> CodexCommand.Result)?
+    #endif
+    @Published var pendingRoutingRequests: [TaskUserRequest] = []
+    @Published var routingRequest: TaskUserRequest?
     var taskAliases: [UUID: UUID] = [:]
     var globalRoutingTask: Task<Void, Never>?
     @Published var routingMessage = ""
@@ -29,21 +43,28 @@ final class AppModel: ObservableObject {
     var fastTriageRetryAfter = Date.distantPast
     var connectionCheckTask: Task<Void, Never>?
     @Published var setupChecking = false
+    @Published var configuringPermissions = false
+    @Published var selectionReadiness = AccessReadiness.unchecked
     @Published var calendarReadiness = AccessReadiness.unchecked
     @Published var storageReadiness = AccessReadiness.unchecked
     @Published var connectionReadiness = AccessReadiness.unchecked
     var readinessTask: Task<Void, Never>?
     var readinessRecheckPending = false
-    var readinessPromptPending = false
     var onSetup: (() -> Void)?
-    var onSetupModels: (() -> Void)?
+    var showPermissionsOnOpen = false
+    @Published var notificationAccess: AccessReadiness = .unchecked
     @Published var settingsTabRequested: Int?
     #if DEBUG
+        var testPointerDisplay: PresentationDisplay?
+        var testMicrophoneReadiness: AccessReadiness = .permissionNeeded
         var pressedMouseButtonsOverride: Int?
         var readinessConnectionsOverride: (() async -> Void)?
         var readinessStorageOverride: (() throws -> Void)?
     #endif
     @Published var unreadReplyIDs: Set<UUID> = []
+    @Published var answerPreview = AnswerPreview()
+    var onAnswerPreviewChanged: (() -> Void)?
+    var commandSubmissionDisplay: (() -> PresentationDisplay?)?
     var latestUnreadReply: ChatMessage? {
         guard !unreadReplyIDs.isEmpty else { return nil }
         return messages.last {
@@ -52,13 +73,14 @@ final class AppModel: ObservableObject {
         }
     }
     var hasUnreadReply: Bool { latestUnreadReply != nil }
+    var focusedFeedbackID: UUID?
     @Published var feedback: RequestFeedback?
     var feedbackTask: Task<Void, Never>?
     var feedbackWakesStack = false
     var backgroundRequest = false
     @Published var taskShelfVisible = false {
         didSet {
-            if taskShelfVisible && commandPanelVisible { selectChat(false, restoreFocus: false) }
+            if taskShelfVisible && commandPanelVisible { hideCommandPanel(restoreFocus: false) }
             onResize?(windowSize)
             if taskShelfVisible { onShow?() }
             refreshStackAttention()
@@ -68,20 +90,48 @@ final class AppModel: ObservableObject {
     var shellExpanded: Bool { taskShelfVisible || !collapsed }
     var shellContentSize: NSSize? {
         if taskShelfVisible {
-            return NSSize(width: 320, height: min(360, 60 + Double(max(1, listedToolCount)) * 46))
+            let chrome: CGFloat = 52 + (compactRailTucked ? 32 : 0) + (lastActionError == nil ? 0 : 34)
+            let rows = quickTasks.count
+            return NSSize(width: 320, height: chrome + (rows == 0 ? 0 : min(302, CGFloat(rows) * 46 + 2)))
         }
         if collapsed { return feedback == nil ? nil : feedbackSize }
         let detail = windowSize
         return NSSize(width: detail.width, height: detail.height + (feedback == nil ? 0 : feedbackSize.height))
     }
+    lazy var barContext = BarContext(model: self)
+    lazy var predictionEngine = PredictionEngine(model: self)
+    lazy var presentationMemory = PresentationMemory(model: self)
+    #if canImport(Sparkle)
+    let updates = WebKitUpdates()
+    #endif
+    lazy var floatingWindows = FloatingTaskWindows(model: self)
+    lazy var readingRequests = ReadingRequests(model: self)
+    @Published var detachedIDs: Set<UUID> = []
+    @Published var timerWindowOwners: [UUID: UUID] = [:]
+    var timerDrafts: [UUID: TimerCard.Draft] = [:]
+    var capsuleFrame: NSRect { shellLayout.presentedCompact }
+    var reservedWindowFrames: () -> [NSRect] = { [] }
     var cardReminderValues: [UUID: CardReminderObservation] = [:]
+    @Published var clipboardSession: ClipboardSession?
+    @Published var projectActivities: [UUID:ProjectActivity] = [:]
     @Published var sideTasks: [SideTask] = [] {
         didSet {
+            if let session = clipboardSession, !sideTasks.contains(where: {
+                $0.id == session.owner && !$0.hidden && $0.terminalLabel == nil && $0.clipboardOrder != nil
+            }) { clipboardSession = nil }
+            if !projectActivities.isEmpty { floatingWindows.reconcileActivities(sideTasks) }
             observeCardReminders()
             let signature: (SideTask) -> String = {
                 "\($0.id):\($0.kind):\($0.hidden):\($0.playing):\($0.finished):\($0.isMediaTask):\($0.deadline != nil)"
             }
-            if oldValue.map(signature) != sideTasks.map(signature) { taskRanking.schedule() }
+            if oldValue.map(signature) != sideTasks.map(signature) {
+                taskRanking.schedule()
+                if sessionStarted { predictionEngine.contextChanged() }
+                if !detachedIDs.isEmpty || !timerDrafts.isEmpty || oldValue.contains(where: { $0.reading != nil }) {
+                    let missing = Set(oldValue.map(\.id)).subtracting(sideTasks.map(\.id))
+                    for id in missing { removePresentation(id) }
+                }
+            }
         }
     }
     @Published var learnedTaskOrder: [UUID] = []
@@ -90,7 +140,6 @@ final class AppModel: ObservableObject {
     lazy var taskRanking = TaskRanking(model: self)
     @Published var taskOrder: [UUID] = []
     @Published var selectedTaskID: UUID?
-    @Published var editingInterfaceID: UUID?
     @Published var interfaceJobs: [UUID: Task<Void, Never>] = [:]
     @Published var taskActivityReceipts: [UUID: TaskActivityReceipt] = [:] { didSet { refreshStackAttention() } }
     @Published var capsuleAttention: [UUID: CapsuleAttention] = [:]
@@ -100,7 +149,6 @@ final class AppModel: ObservableObject {
     var taskRevisions = TaskRevisionLedger()
     @Published var commandPanelVisible = false { didSet { refreshStackAttention() } }
     @Published var browserRevision = 0
-    var parkedBrowsers: [UUID: BrowserController] = [:]
     @Published var musicPlayback: [UUID: MusicPlayback] = [:]
     @Published var musicLoading: Set<UUID> = []
     @Published var musicQueueExpanded: Set<UUID> = []
@@ -108,10 +156,10 @@ final class AppModel: ObservableObject {
     @Published var musicErrors: [UUID: String] = [:]
     var musicJobs: [UUID: Task<Void, Never>] = [:]
     var musicRevisions: [UUID: UUID] = [:]
-    var taskSourceRestorations: [UUID: Task<Void, Error>] = [:]
     var dataRefreshTimer: Timer?
     var dataRefreshAttempts: [UUID: Date] = [:]
     var taskClock: Timer?
+    var lastTaskClockTick: Date?
     var requestReceivedAt: Date {
         get { currentRun.receivedAt }
         set { currentRun.receivedAt = newValue }
@@ -124,7 +172,7 @@ final class AppModel: ObservableObject {
     @Published var collapsed = true { didSet { refreshStackAttention() } }
     var clickExpanded = false
     @Published var menuTracking = false { didSet { refreshStackAttention() } }
-    @Published var chatVisible = false  // Composer focus; the webpage remains visible.
+    @Published var chatVisible = false
     @Published var commandFocusRequest = 0
     @Published var canGoBack = false
     @Published var canGoForward = false
@@ -154,8 +202,12 @@ final class AppModel: ObservableObject {
         if usesNativeBrowser { return nativeBrowserHost }
         return settings.browserEngine == .systemBrowser ? systemBrowserHost : nil
     }
-    var workJobTokens: [UUID: UUID] = [:]
-    var workJobs: [UUID: Task<Void, Never>] = [:]
+    @Published var workJobTokens: [UUID: WorkJobToken] = [:] {
+        willSet {
+            for (id, token) in workJobTokens where newValue[id] != token { token.send(.cancelled) }
+        }
+    }
+    @Published var workJobs: [UUID: Task<Void, Never>] = [:]
     var journalQueue: [UUID: (generation: UUID, tail: UUID, job: Task<Void, Never>)] = [:]
     lazy var sessions = SessionStore(defaults: preferences)
     @Published var recentSessions: [SavedSession] = []
@@ -166,9 +218,16 @@ final class AppModel: ObservableObject {
     var lastSessionSave = Date.distantPast
     var queuedRestoreAction: (() -> Void)?
     init(defaults: UserDefaults = .standard, memoryURL: URL? = nil) {
+        #if DEBUG
+        let defaults = defaults === UserDefaults.standard && DebugHarness.selected() == .composerInputCheck
+            ? UserDefaults(suiteName:FreshExperiment.newSuite())! : defaults
+        #endif
         preferences = defaults
         let desktopProfile = defaults === UserDefaults.standard && !MemoryDatabase.runsChecks
+        attachmentStore = AttachmentStore(defaults: defaults, desktop: desktopProfile)
         self.memoryURL = memoryURL ?? (desktopProfile ? MemoryDatabase.localURL : nil)
+        do { attachmentDrafts = try attachmentStore.load() }
+        catch { lastActionError = error.localizedDescription }
         if NativeChromium.enabled, !CommandLine.arguments.contains("--background-checks"),
             !CommandLine.arguments.contains("--native-browser-check"), defaults === UserDefaults.standard,
             !defaults.bool(forKey: "nativeChromiumDefaultApplied") {
@@ -180,10 +239,9 @@ final class AppModel: ObservableObject {
         if let data = defaults.data(forKey: "conversation.v1"),
             let saved = try? JSONDecoder().decode([ChatMessage].self, from: data)
         {
-            messages = saved
+            messages = saved.filter { $0.taskID != nil }
         }
         if let data = defaults.data(forKey: "taskHistory.v1") { archivedTaskHistory = historyArchive.read(data) }
-        migrateConversationOwnership()
         resumePendingConversationClear()
         if let saved = defaults.dictionary(forKey: "webWindowSize"),
             let w = saved["width"] as? Double, let h = saved["height"] as? Double, w.isFinite, h.isFinite
@@ -221,31 +279,205 @@ final class AppModel: ObservableObject {
         guard showingWeb, handoffSource?.taskID == selectedTaskID else { return nil }
         return handoffSource
     }
-    var attachedWorkFiles: [String: String] = [:]
-    @Published var command = ""
+    let attachmentStore: AttachmentStore
+    @Published var attachmentDrafts: AttachmentStore.Index = [:]
+    var commandApplication: String?
+    @Published var updatingSuggestions = false
+    @Published var commandSuggestions: [String] = [] {
+        didSet {
+            if commandPanelVisible && oldValue != commandSuggestions { onCommandResize?(commandWindowHeight) }
+        }
+    }
+    @Published var selectedCommandSuggestion: Int?
+    var composerMarked = false { didSet { if oldValue != composerMarked { refreshCommandSuggestions() } } }
+    lazy var voiceInput = CommandDictation(model: self)
+    weak var composerField: CommandTextField?
+    @Published var composerTextWidth = CommandBarLayout.width
+    struct SelectionConsent: Equatable {
+        static let height: CGFloat = 96
+        let id = UUID()
+        let origin: String?
+        var recipient: String { origin ?? "—" }
+        let count: Int
+        let preview: String
+    }
+    var taskEvents: [TaskEvent] = []
+    var requestedLocations: [UUID: TaskLocation] = [:]
+    var dialogueJob: Task<Void, Never>?
+    @Published var commandActivity: UserActivity?
+    var commandDismissal: Task<Void, Never>?
+    struct SuspendedBar {
+        let selection: NSRange?
+    }
+    enum ChatDestination: Equatable {
+        case history
+        case conversation(UUID, showing: UUID?)
+        case reminder(UUID)
+    }
+    var pendingNavigation: ChatDestination?
+    @Published var requestedReplyID: UUID?
+    var suspendedBar: SuspendedBar?
+    var restoredEditorSelection: NSRange?
+    var commandParked = false
+    var commandSessionActive: Bool { commandPanelVisible || commandParked }
+    var goalConversations=GoalConversationMemory()
+    var dialogueTurns: [DialogueTurn] = []
+    var failedTurn: DialogueTurn?
+    @Published var dialogueIndex: Int?
+    var acceptedDialogueIndex: Int?
+    private var commandRevision: UInt64 = 0
+    private var pendingRevision: UInt64?
+    var pendingCommandUnedited: Bool { pendingRevision == commandRevision && !composerMarked }
+
+    func ownsCommandDelivery(_ id: UUID) -> Bool {
+        guard case .delivering(let pending) = dialogue else { return false }
+        return pending == id && pendingCommandUnedited
+    }
+
+    @Published var dialogue: CommandDialogue? {
+        didSet {
+            pendingRevision = commandThinking ? commandRevision : nil
+            dialogueIndex = nil
+            acceptedDialogueIndex = nil
+            if dialogue == nil { failedTurn = nil }
+            if conversationTaskID == nil, case .exchange = dialogue, let id = dialogueSource,
+               let turn = dialogueTurns.last, turn.clarificationID != nil {
+                goalConversations.barQuestions[id] = turn.messageID
+            }
+            if barMode == .newTask, let id = dialogueSource {
+                // The first accepted turn consumes the explicit new-task choice.
+                barMode = .reply(id)
+                conversationHistoryVisible = true
+                do { try transferAttachments(attachments(for:Self.newTaskDraft), from:Self.newTaskDraft, to:id) }
+                catch { attachmentIssue = (id,error.localizedDescription) }
+            }
+            if dialogue?.deciding == true {
+                if case .approval(let operation) = oldValue {
+                    commandActivity = UserActivity(id: operation.id, title: operation.launchRequest ?? operation.appName,
+                        detail: settings.commandBarLanguage.text("正在操作应用", "Performing action"))
+                } else if commandActivity == nil {
+                    commandActivity = UserActivity(id: UUID(), title: command,
+                        detail: settings.commandBarLanguage.text("正在理解请求", "Understanding request"))
+                }
+            } else { commandActivity = nil }
+            updateCommandPresentation()
+            if pendingNavigation != nil, dialogue?.deciding != true {
+                if case .exchange = dialogue, let message = dialogueTurns.last?.messageID {
+                    unreadReplyIDs.insert(message)
+                }
+                Task { @MainActor [weak self] in self?.resumeChatNavigation() }
+            }
+            if dialogue != nil { commandSuggestions = []; selectedCommandSuggestion = nil }
+            if commandPanelVisible { onCommandResize?(commandWindowHeight) }
+        }
+    }
+    #if DEBUG
+    var simulatedPrivacy: [MacPrivacy:AccessReadiness] = [:]
+    @Published var simulatedCameraStatus: CameraStatus?
+    var commandUnderstandingCheck: (([[String: Any]]) async throws -> String)?
+    #endif
+    struct PendingSource {
+        let selection: String?
+        let selectionID: UUID?
+        let resume: () -> Void
+    }
+    var pendingSource: PendingSource?
+    @Published var selectionConsent: SelectionConsent? {
+        didSet {
+            if selectionConsent == nil {
+                pendingSource = nil
+                if pendingNavigation != nil { Task { @MainActor [weak self] in self?.resumeChatNavigation() } }
+            }
+            else { resumeParkedCommand() }
+        }
+    }
+    private(set) var commandEditedAt = Date()
+    var retrySources: [UUID: UUID] = [:]
+    @Published var retryHints: [UUID: String] = [:]
+    @Published var command = "" {
+        didSet {
+            if command != oldValue {
+                commandRevision &+= 1
+                acceptedDialogueIndex = nil
+                if !command.isEmpty {
+                    retryHints[commandAttachmentTarget ?? Self.globalAttachmentDraft] = nil
+                    retrySources[commandAttachmentTarget ?? Self.globalAttachmentDraft] = nil
+                    commandEditedAt = Date()
+                }
+                if case .approval = dialogue { cancelDialogue() }
+                selectionConsent = nil
+                refreshCommandSuggestions()
+            }
+        }
+    }
     @Published var messages: [ChatMessage] = [] {
         didSet {
             if !unreadReplyIDs.isEmpty { unreadReplyIDs.formIntersection(messages.lazy.map(\.id)) }
+            pruneAnswerPreview()
             persistConversation()
         }
     }
+    @Published var showingTrash = false
     @Published var conversationHistoryVisible = false
-    @Published var conversationTaskID: UUID?
+    enum BarMode: Equatable {
+        case automatic, newTask, reply(UUID)
+    }
+    @Published var barMode: BarMode = .automatic
+    var conversationTaskID: UUID? {
+        get { if case .reply(let id) = barMode { return id }; return nil }
+        set { barMode = newValue.map(BarMode.reply) ?? .automatic }
+    }
+    var commandAttachmentTarget: UUID? {
+        barMode == .newTask ? Self.newTaskDraft : conversationTaskID
+    }
+    var commandOwner: UUID? {
+        switch dialogue {
+        case .delivering(let message): return messages.first { $0.id == message }?.taskID
+        case .approval(let operation): return messages.last { $0.requestID == operation.id }?.taskID
+        default: return dialogueSource ?? conversationTaskID
+        }
+    }
+    private var dialogueSource: UUID? {
+        guard let dialogue else { return nil }
+        let anchor: UUID?
+        switch dialogue {
+        case .exchange: anchor = dialogueTurns.last?.messageID
+        case .notice(_, let submitted): anchor = submitted
+        default: anchor = nil
+        }
+        return anchor.flatMap { id in messages.first { $0.id == id }?.taskID }
+    }
+    var compactConversation: (id: UUID, title: String, bound: Bool)? {
+        guard dialogue != nil, !commandThinking, let id = conversationTaskID ?? dialogueSource else { return nil }
+        return (id, titleForConversation(id), conversationTaskID != nil)
+    }
     @Published var archivedTaskHistory: [SideTask] = []
     var taskMemoryJobs: [UUID: (id: UUID, job: Task<Void, Never>)] = [:]
+    var memoryDayObserver: AnyCancellable?
+    var dailyMemorySweep: Task<Void, Never>?
     #if DEBUG
         var taskMemoryCompressor: (([ChatMessage], [TaskMemoryFact]) async throws -> [TaskMemoryChange])?
     #endif
     var conversationDrafts: [UUID: String] = [:]
-    var newTaskDraft = ""
+    struct AlternateDraft: Identifiable {
+        let id = UUID()
+        let text: String
+        let origin: UUID
+        let files: [LocalAttachment]
+    }
+    @Published var alternateDrafts: [UUID: [AlternateDraft]] = [:]
     @Published var commandRuns: [RequestRun] = []
     lazy var idleRun = RequestRun(model: self)
     weak var browserRun: RequestRun?
-    @Published private var legacyBusy = false
+    #if DEBUG
+    @Published private var simulatedBusy = false
     var busy: Bool {
-        get { legacyBusy || !commandRuns.isEmpty }
-        set { legacyBusy = newValue; refreshHover(); if !busy { taskRanking.schedule() } }
+        get { simulatedBusy || !commandRuns.isEmpty }
+        set { simulatedBusy = newValue; refreshHover(); if !busy { taskRanking.schedule() } }
     }
+    #else
+    var busy: Bool { !commandRuns.isEmpty }
+    #endif
     var activity: String {
         get { currentRun.activity }
         set { currentRun.activity = newValue; recordProgress(newValue) }
@@ -263,6 +495,7 @@ final class AppModel: ObservableObject {
         self?.reportTaskIssue(id, source: .runtime, detail: error.localizedDescription)
     }
     @Published var taskActionJobs: [UUID: Task<Void, Never>] = [:]
+    @Published var directActions: [UUID: (activity: UserActivity, job: Task<Void, Never>)] = [:]
     @Published var queuedTaskRequests: [TaskUserRequest] = []
     var ambientRequestID: UUID? {
         get { currentRun.ambientID }
@@ -293,12 +526,22 @@ final class AppModel: ObservableObject {
     var floatingSourceControls: Bool { hasWebAddressBar && compactRailTucked }
     var detailControlsVisible: Bool {
         guard !sourceIsFullscreen else { return false }
-        return !compactRailTucked || menuTracking || editingWebAddress
+        return !compactRailTucked || menuTracking || editingWebAddress || showsRequestProgress
             || (floatingSourceControls ? pointerNearSourceControls : pointerInside)
+            || selectedSideTask.map { cardEditStatus($0.id) != nil } == true
     }
     @Published var history: [HistoryEntry] = []
     @Published var settings = AppSettings.load() {
         didSet {
+            if oldValue.activeProfileID != settings.activeProfileID || oldValue.modelProvider != settings.modelProvider {
+                predictionEngine.revokeMaterials()
+            }
+            if commandPanelVisible && (oldValue.commandBarLanguage != settings.commandBarLanguage ||
+                oldValue.activeProfileID != settings.activeProfileID || oldValue.modelProvider != settings.modelProvider) {
+                prepareCommandPredictions(application: commandApplication)
+            } else if commandPanelVisible && oldValue.commandSuggestionRowCount != settings.commandSuggestionRowCount {
+                refreshCommandSuggestions()
+            }
             if oldValue.useFast != settings.useFast || oldValue.fast != settings.fast {
                 fastTriageRetryAfter = .distantPast
                 taskRanking.schedule()
@@ -319,8 +562,8 @@ final class AppModel: ObservableObject {
     var stackOpacity: Double { stackDimmed ? min(1, max(0.1, settings.inactiveStackOpacity)) : 1 }
     var stackNeedsAttention: Bool {
         taskActivityReceipts.values.contains { Date().timeIntervalSince($0.created) < 8 } || feedbackWakesStack
-            || pointerInside || shellExpanded || commandPanelVisible || menuTracking || activeInteractions > 0
-            || stackHasKeyboardFocus || !capsuleAttention.isEmpty
+            || pointerInside || shellExpanded || commandPanelVisible || showsRequestProgress || menuTracking || activeInteractions > 0
+            || stackHasKeyboardFocus || !capsuleAttention.isEmpty || !pendingCapsuleTrash.isEmpty
     }
     func refreshStackAttention() {
         stackAttentionTask?.cancel()
@@ -348,6 +591,8 @@ final class AppModel: ObservableObject {
     var hoverTask: Task<Void, Never>?
     var activeInteractions = 0
     @Published var lastActionError: String?
+    @Published var attachmentIssue: (target: UUID?, message: String)?
+    @Published var inspectedDraftAttachment: LocalAttachment?
     var persistHistory = true
     var isLiveTest = false { didSet { if isLiveTest && !oldValue { messages = [] } } }
     var taskFailed: Bool {
@@ -362,7 +607,7 @@ final class AppModel: ObservableObject {
     var hasCustomSurface = false
     var accent: Color { settings.theme.color }
     var lastObservation: [String: Any] = [:]
-    var trackTitle: String { webTitle.isEmpty ? "Orvlet" : webTitle }
+    var trackTitle: String { webTitle.isEmpty ? "Ferrila" : webTitle }
     var fullCompactSize: NSSize {
         settings.compactLayout == .vertical
             ? NSSize(width: 136, height: 40 + 38 * ambientTasks.count) : NSSize(width: microWidth, height: 44)
@@ -381,31 +626,62 @@ final class AppModel: ObservableObject {
         if showingWeb { return preferredWebSize }
         return cardWindowSize(selectedSideTask)
     }
-    func cardWindowSize(_ card: SideTask?) -> NSSize {
+    func cardWindowSize(_ card: SideTask?, surfaceHeight: CGFloat? = nil) -> NSSize {
+        if card?.scratchpad != nil || card?.attachmentCollection == true { return NSSize(width: 350, height: 286) }
+        if let reading = card?.reading {
+            let short = reading.intent == .translation && reading.prompt.count < 320 && !reading.requiresPage
+            return NSSize(width: 426, height: short ? 216 : 366)
+        }
         if card?.kind == .timer {
-            return NSSize(width: 328, height: TimerCard.contentHeight(timerEntries, historyExpanded: timerHistoryExpanded) + 30)
+            return NSSize(width: 328, height: TimerCard.contentHeight(attachedTimerEntries, historyExpanded: timerHistoryExpanded) + 30)
         }
         if let card, usesMusicCard(card) {
             return NSSize(width: 328, height: musicCardHeight(card) + 30)
         }
-        return NSSize(width: 328, height: (card?.presentation.height ?? 140) + 30)
+        let tray = card.map { $0.offersAttachmentTray || !attachments(for: $0.id).isEmpty } ?? false
+        let output = card.flatMap { work.artifact(work.view($0.id)?.selected ?? $0.id)?.workflowOutput }
+        let inlineImages = output != nil && card?.presentation.hasOutput == true && card?.presentation.showsImages == true
+            && card.map { !attachments(for: $0.id).isEmpty } == true
+        let preview: CGFloat = output != nil && card?.rendersWorkflowText != true ? WorkflowOutput.panelHeight : 0
+        let disclosure: CGFloat = card?.modelWorkflow == nil ? 0 : WorkflowDisclosure.height
+        let trayHeight = card?.taskSurface?.fileView?.embeddedHeight ?? 60
+        let contentHeight = surfaceHeight ?? card?.presentation.height ?? 140
+        var height = contentHeight + 30 + (tray && !inlineImages ? trayHeight : 0)
+            + preview + disclosure + (card.flatMap { workflowIssue(for:$0.id) } == nil ? 0 : 56)
+        if let screen = NSScreen.main {
+            height = min(height, screen.visibleFrame.height - 48)
+        }
+        return NSSize(width: 328, height: height)
+    }
+    var commandThinking: Bool {
+        switch dialogue {
+        case .choosingDelivery, .thinking, .delivering: return true
+        default: return false
+        }
     }
     var commandWindowHeight: Double {
-        let resultHeight: Double
+        let continuing = conversationHistoryVisible && conversationTaskID != nil && (dialogue == nil || commandThinking)
+        let extra = CommandBarLayout.draftHeight(command, continuing: continuing, lineWidth: composerTextWidth) - CommandBarLayout.editorHeight
+            + commandAttachmentHeight
+        if commandThinking && continuing { return historyContentHeight + 100 + extra }
+        var height = CommandBarLayout.inputHeight + extra
+        if let dialogue { return height + dialogue.height + (compactConversation == nil ? 0 : 30) }
         if conversationHistoryVisible {
-            resultHeight = historyContentHeight
-        } else if editingInterfaceID != nil {
-            resultHeight = 42
-        } else if busy {
-            resultHeight = 42
-        } else if let message = visibleConversation.last(where: { !$0.isUser }) {
-            resultHeight = min(110, max(52, Double(message.text.count / 65 + 1) * 20 + 28))
-        } else {
-            resultHeight = 52
+            height = historyContentHeight + 100 + (continuing ? extra : 0)
+        } else if selectionConsent != nil {
+            height += SelectionConsent.height
+        } else if showsCommandList {
+            height += 1 + CommandBarLayout.listInset * 2 + Double(commandSuggestionRows.count) * CommandBarLayout.rowHeight
         }
-        return 66 + resultHeight + 34
+        if conversationTaskID != nil && mainServiceState == "checking" { height += 32 }
+        if lastActionError != nil { height += 42 }
+        return height
     }
     var onResize: ((NSSize) -> Void)?
+    let presentedCapsules = NSHashTable<ProjectSurface.Marker>.weakObjects()
+    let presentedProjects = NSHashTable<ProjectSurface.Marker>.weakObjects()
+    let projectMounts = NSHashTable<ProjectSurface.Mount>.weakObjects()
+    var onPresentTask: ((PresentationDisplay) -> Void)?
     var onParkCapsule: (() -> Void)?
     var onHide: (() -> Void)?
     var onShow: (() -> Void)?
@@ -416,12 +692,13 @@ final class AppModel: ObservableObject {
     }
     var agentStopping: Bool {
         get { currentRun.stopping }
-        set { currentRun.stopping = newValue }
+        set { objectWillChange.send(); currentRun.stopping = newValue }
     }
-    var requestIsStopping: Bool { agentStopping }
     var messagesAfterStop: [String] = []
     let playbackCoordinator = PlaybackCoordinator()
-    lazy var browser = BrowserController(model: self)
+    lazy var browserSessions = BrowserSessions { [unowned self] id in BrowserController(model: self, id: id) }
+    var browser: BrowserController { browserSessions.active }
+    var liveBrowsers: [BrowserController] { browserSessions.all }
     var agent: AgentController { currentRun.agent }
     lazy var calendarService = CalendarService()
     lazy var bridge = LocalBridge(model: self)
@@ -429,21 +706,11 @@ final class AppModel: ObservableObject {
     func start() {
         sessionStarted = true
         loadSideTasks()
+        startDailyTaskMemory()
         if let data = preferences.data(forKey: "history"),
             let saved = try? JSONDecoder().decode([HistoryEntry].self, from: data)
         {
             history = saved
-        }
-        if sessions.entries.isEmpty {
-            var seen = Set<String>()
-            let recent = history.filter { seen.insert($0.url).inserted }.prefix(24)
-            for entry in recent.reversed() {
-                let plan = SurfaceCache.pageKey(entry.url).flatMap { adaptive.cache.get($0) }
-                sessions.put(
-                    SavedSession(
-                        url: entry.url, title: entry.title, plan: plan,
-                        mediaType: entry.kind == "web" ? "" : entry.kind, updated: entry.date))
-            }
         }
         recentSessions = sessions.entries
         if settings.allowAgents { bridge.start() }
@@ -465,7 +732,6 @@ final class AppModel: ObservableObject {
         let owner = browser
         Task { try? await owner.bindReadings(next.readings ?? []) }
     }
-    // Click expands; pointer exit collapses locally, independent of model/Jev latency.
     func beginBackgroundListening() {
         preferredMediaTaskID = browser.id
         backgroundListening = true
@@ -504,7 +770,6 @@ final class AppModel: ObservableObject {
             let task = sideTasks.first(where: { $0.id == browser.id }), task.isMediaTask,
             MusicTrack.videoID(task.sourceURL ?? "") != nil
         {
-            // Model tools and card controls must traverse the same queue, not YouTube recommendations.
             try await performMusicControl(task.id, operation: operation,
                 requestedAt: agent.nativeRequestActive ? agent.requestStartedAt : Date())
             return try await browser.observe()

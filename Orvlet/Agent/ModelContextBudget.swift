@@ -1,7 +1,5 @@
 import Foundation
 
-/// Local estimate for compatible providers with different tokenizers. Images
-/// are charged as vision inputs rather than as their base64 transport text.
 enum ModelContextBudget {
     static let defaultWindow = 128_000
 

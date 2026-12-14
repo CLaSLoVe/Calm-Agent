@@ -15,12 +15,12 @@ struct MusicRequest: Codable {
     let query: String
     let selection: Selection
     let placement: Placement
-    var newPlayerQuote: String? = nil
+    var independentPlayer: Bool? = nil
     @MainActor static let tool = ToolSchema.function(
         "find_music",
-        "Play or queue a new music selection on YouTube. Use the shared player by default. Preserve the requested artist, title and version in query. Song selects one version; style selects up to four tracks. For a different requested service or an item already found on a website, use that page's observed links and player. A request to search or list versions alone does not start playback.",
+        "Play or queue a new music selection on YouTube. Respect the already selected player or new task. Never redirect between players. Preserve the requested artist, title and version in query. Song selects one version; style selects up to four tracks. For a different requested service or an item already found on a website, use that page's observed links and player. A request to search or list versions alone does not start playback.",
         [
-            "newPlayerQuote": ["type": "string", "description": "Only when explicitly requesting a separate player: quote that instruction verbatim. Otherwise reuse the music session."],
+            "independentPlayer": ["type":"boolean", "description":"True only when the person requests or confirms a separate player. Keep a selected destination otherwise."],
             "query": ["type": "string"],
             "selection": ["type": "string", "enum": ["song", "style"]],
             "placement": [
@@ -33,14 +33,15 @@ struct MusicRequest: Codable {
 
 @MainActor
 enum YouTubeDiscovery {
+    #if DEBUG
     static func normalized(_ value: String) -> String {
         (value.applyingTransform(.toLatin, reverse: false) ?? value)
             .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
     }
+    #endif
     static func search(_ query: String, model: AppModel) async throws -> [MusicTrack] {
         let search = BrowserController(model: model)
-        // Discovery has its own page, so looking for the next song never interrupts this one.
         search.setUserPlaybackPaused(true, origin: "music_search")
         defer { search.dispose() }
         var url = URLComponents(string: "https://www.youtube.com/results")!
@@ -83,7 +84,7 @@ enum YouTubeDiscovery {
                         + "\nCandidates: "
                         + String(decoding: try JSONEncoder().encode(candidates), as: UTF8.self),
                 ],
-            ], tools: [schema], reasoning: false, requiredTool: "choose_music", budget: .low)
+            ], tools: [schema], reasoning: false, requiredTool: "choose_music", maximumWait: 12, budget: .low)
         do {
             let arguments = try StructuredResponse.arguments(response, named: "choose_music", allowJSON: true)
             let object = try JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any]
@@ -109,20 +110,18 @@ enum YouTubeDiscovery {
     static func replacement(for track: MusicTrack, model: AppModel) async throws -> MusicTrack {
         let query = track.searchQuery ?? track.title
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw MusicSelectionUnavailable() }
-        let candidates = try await search(query, model: model).filter { $0.id != track.id }
-        try Task.checkCancellation()
-        if let exact = candidates.first(where: { normalized($0.title) == normalized(track.title) && !$0.title.isEmpty && $0.subtitle == track.subtitle }) {
-            var replacement = exact
-            replacement.searchQuery = track.searchQuery
-            replacement.styleSelection = track.styleSelection
+        try DecisionLimit.claimRetry(or: MusicSelectionUnavailable())
+        return try await DecisionLimit.run(seconds: 20) {
+            let candidates = try await search(query, model: model).filter { $0.id != track.id }
+            try Task.checkCancellation()
+            let request = MusicRequest(query: query, selection: track.styleSelection == true ? .style : .song, placement: .replace)
+            let connection = model.settings.mainConnection
+            let key = try await model.loadModelKey(for: connection)
+            let original = String(decoding: try JSONEncoder().encode(track), as: UTF8.self)
+            let selected = try await select(candidates, request: request, instruction: "Replace the failed source for this selection: " + original, endpoint: connection.endpoint, key: key)
+            guard let replacement = selected.first else { throw MusicSelectionUnavailable() }
             return replacement
         }
-        let request = MusicRequest(query: query, selection: track.styleSelection == true ? .style : .song, placement: .replace)
-        let connection = model.settings.mainConnection
-        let key = try await model.loadModelKey(for: connection)
-        let selected = try await select(candidates, request: request, endpoint: connection.endpoint, key: key)
-        guard let replacement = selected.first else { throw MusicSelectionUnavailable() }
-        return replacement
     }
 
     static func validateSelection(_ ids: [String], candidates: [MusicTrack], request: MusicRequest) throws
@@ -139,39 +138,20 @@ enum YouTubeDiscovery {
 
 @MainActor
 extension AgentController {
-    /// The typed operation is authoritative even if the earlier routing pass chose a fresh card.
-    /// The dispatcher already serializes browser commands before this point.
-    func bindMusicRequest(newPlayerQuote: String? = nil) throws {
+    func bindMusicRequest(independentPlayer: Bool = false) throws {
         guard let context = model.activeRequest else { return }
-        if let quote = newPlayerQuote,
-            quote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !context.input.contains(quote) {
-            throw ToolArgumentError(path: "$.newPlayerQuote", issue: "quote the user's instruction for an independent player")
-        }
-        let owner = context.owner.flatMap { owner in model.sideTasks.first { $0.id == owner.id } }
-        if let owner, owner.kind != .result, !owner.isMusicSession, context.submittedTaskID == owner.id {
-            throw AppError.message("This task is not a music player. Start the music request from the capsule.")
-        }
-        let separate = RequestRun.current?.forceNewTask == true || newPlayerQuote != nil
-        model.activeRequest?.musicSessionRole = separate ? .independent : .shared
-        let player: SideTask?
-        let preferred = context.submittedTaskID ?? RequestRun.current?.conversationReference
-            ?? (owner?.musicSessionRole == .independent ? owner?.id : nil)
-        player = separate ? nil : model.reusableMusicSession(preferred: preferred)
-        if let player {
-            if context.owner?.id != player.id {
-                if let ticket = interfaceTicket { model.taskRevisions.finish(ticket) }
-                model.adoptRequestTask(.web(player.id))
-                interfaceTicket = model.beginTaskRevision(player.id, .interface)
-                preparedBrowser = false
-            }
+        let owner = context.owner.flatMap { $0.kind == .result ? nil : $0.id }
+        let selected = context.submittedTaskID ?? owner
+        if let selected {
+            guard RequestRun.current?.forceNewTask != true, !independentPlayer,
+                  owner == nil || selected == owner, let player = model.musicSession(id: selected)
+            else { throw PipelineFailure.targetUnavailable }
+            model.activeRequest?.musicSessionRole = player.musicSessionRole ?? .shared
             model.activeRequest?.browserResourceID = player.id
             activeTaskID = player.id
             if player.hidden { model.showTask(player.id) }
-        } else if let owner, owner.kind != .result {
-            // A tentative placement on an unrelated card cannot turn that card into a player.
-            model.activeRequest?.owner = nil
-            model.activeRequest?.browserResourceID = nil
-            preparedBrowser = false
+        } else {
+            model.activeRequest?.musicSessionRole = RequestRun.current?.forceNewTask == true || independentPlayer ? .independent : .shared
         }
     }
 
@@ -179,34 +159,36 @@ extension AgentController {
         let start = Date()
         model.activity = "Finding music…"
         model.transitionRequest(to: .executing)
-        let tracks: [MusicTrack]
-        if request.selection == .song, let saved = model.playbackSources.preferredSong(request.query) {
-            tracks = [saved]
-        } else {
-            let candidates = try await YouTubeDiscovery.search(request.query, model: model)
-            #if DEBUG
-                if model.isLiveTest {
-                    Diagnostics.record(
-                        "music_candidates",
-                        [
-                            "query": request.query, "selection": request.selection.rawValue,
-                            "tracks": candidates.map {
-                                ["id": $0.id, "title": $0.title, "live": $0.isLive ?? false] as [String: Any]
-                            },
-                        ])
-                }
-            #endif
-            guard revision == steeringRevision else { throw CancellationError() }
-            #if DEBUG
-                if model.isLiveTest, CommandLine.arguments.contains("--force-empty-music-selection") {
-                    // Exercise recovery against the real webpage executor.
-                    throw MusicSelectionUnavailable()
-                }
-            #endif
-            tracks = try await YouTubeDiscovery.select(candidates, request: request, instruction: currentRequest, endpoint: requestEndpoint ?? model.settings.main, key: key)
-        }
+        let destination = model.requestPageID
+        let candidates = try await YouTubeDiscovery.search(request.query, model: model)
+        #if DEBUG
+            if model.isLiveTest {
+                Diagnostics.record(
+                    "music_candidates",
+                    [
+                        "query": request.query, "selection": request.selection.rawValue,
+                        "tracks": candidates.map {
+                            ["id": $0.id, "title": $0.title, "live": $0.isLive ?? false] as [String: Any]
+                        },
+                    ])
+            }
+        #endif
+        guard revision == steeringRevision else { throw CancellationError() }
+        #if DEBUG
+            if model.isLiveTest, CommandLine.arguments.contains("--force-empty-music-selection") {
+                throw MusicSelectionUnavailable()
+            }
+        #endif
+        let tracks = try await YouTubeDiscovery.select(candidates, request: request, instruction: currentRequest, endpoint: requestEndpoint ?? model.settings.main, key: key)
         try Task.checkCancellation()
         guard revision == steeringRevision else { throw CancellationError() }
+        guard model.requestPageID == destination else { throw PipelineFailure.targetUnavailable }
+        return try await applyMusicSelection(tracks, request: request, revision: revision, start: start)
+    }
+
+    func applyMusicSelection(_ tracks: [MusicTrack], request: MusicRequest, revision: Int, start: Date) async throws -> String {
+        guard !tracks.isEmpty else { throw MusicSelectionUnavailable() }
+        if let id = model.requestPageID, model.musicSession(id: id) == nil { throw PipelineFailure.targetUnavailable }
         if request.placement != .replace {
             guard let id = model.requestPageID,
                 model.sideTasks.first(where: { $0.id == id })?.isMediaTask == true
@@ -214,10 +196,9 @@ extension AgentController {
                 throw AppError.message("Choose the music task to add these tracks to.")
             }
             try model.enqueueMusic(tracks, id: id, next: request.placement == .next)
-            verifyEffect(model.userText("已加入待播队列，当前音乐继续播放。", "Added to Up next. Current playback continues."))
+            verifyOperation(model.userText("已加入待播队列，当前音乐继续播放。", "Added to Up next. Current playback continues."))
             return effectReply
         }
-        // Selection may change while discovery runs; the request still owns its original player.
         if let owner = model.requestPageID {
             try await model.prepareTaskSource(owner, replacingMedia: true)
             preparedBrowser = true
@@ -251,6 +232,8 @@ extension AgentController {
         model.activity = "Starting music…"
         do { try await model.playMusicTrack(tracks[0], id: id, requestedAt: requestStartedAt) } catch is CancellationError {
             throw CancellationError()
+        } catch is EffectUnconfirmed {
+            throw EffectUnconfirmed()
         } catch {
             model.musicErrors[id] = error.localizedDescription
             throw error
@@ -258,8 +241,6 @@ extension AgentController {
         guard revision == steeringRevision else { throw CancellationError() }
         try await model.prepareTaskSource(id)
         guard revision == steeringRevision else { throw CancellationError() }
-        // This receipt follows a real navigation and advancing playback observation.
-        // Preserve that source evidence even when a partial plan needs a later finish.
         freshSourceLoaded = true
         model.beginBackgroundListening()
         model.upsertWebTask(model.surface, activate: true)
@@ -267,7 +248,7 @@ extension AgentController {
         Diagnostics.record(
             "music_request_ready", ["seconds": Date().timeIntervalSince(start), "taskID": id.uuidString])
         let muted = model.musicPlayback[id]?.muted == true || model.musicPlayback[id]?.volume == 0
-        verifyEffect(
+        verifyOperation(
             model.userText(
                 muted ? "已开始播放，保留了静音设置。" : "已开始播放。", muted ? "Playback started with sound off." : "Playback started."))
         return effectReply

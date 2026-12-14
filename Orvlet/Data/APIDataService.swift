@@ -1,16 +1,15 @@
 import Foundation
 
-/// Public data acquisition and calculation. No UI, task catalogue, model service or credentials.
 @MainActor
 final class APIDataService {
     struct Sample {
         let url: String
         let checked: Date
         let response: Any
+        var isPublicDocument = false
+        var htmlSections:[String]?
+        var links:[[String:String]]?
 
-        /// inspect_api presents the response in its own `data` envelope. Accept
-        /// either coordinate system, retaining a real source `/data` member.
-        /// Never search by leaf name or silently bind a different record.
         func sourcePointer(_ pointer: String) -> String {
             if APIDataSpec.value(pointer, in: response) != nil { return pointer }
             if pointer.hasPrefix("/data/") {
@@ -20,8 +19,6 @@ final class APIDataService {
             return pointer
         }
 
-        /// Keep small responses intact. For large payloads show real paths and representative
-        /// values without copying whole time series into every subsequent decision.
         var preview: Any {
             if let data = try? JSONSerialization.data(withJSONObject: response), data.count <= 6000 { return response }
             var rows: [[String: String]] = []
@@ -60,7 +57,6 @@ final class APIDataService {
                     + ". This same response contains possible matching values at " + JSONText.encode(candidates)
                     + "; verify their meaning and bind the appropriate scalar field as evidence")
         }
-        /// Bounded repair hints from the same response; candidates are never accepted as proof automatically.
         func candidatePointers(matching accepts: (String) -> Bool) -> [String] {
             var result: [String] = []
             var visited = 0
@@ -92,7 +88,7 @@ final class APIDataService {
     private let now: () -> Date
     init(
         code: any TaskCodeExecuting,
-        fetch: @escaping (String) async throws -> Any = { try await PublicDataClient().fetch($0) },
+        fetch: @escaping (String) async throws -> Any = { try await PublicDataClient.fetch($0) },
         now: @escaping () -> Date = Date.init
     ) {
         self.code = code
@@ -105,6 +101,7 @@ final class APIDataService {
     func sample(url: String, previous: Sample?, maxAge: TimeInterval = 60) async throws -> Sample {
         let address = try PublicDataClient.url(url).absoluteString
         if let previous, previous.url == address, (0..<maxAge).contains(now().timeIntervalSince(previous.checked)) { return previous }
+        if RequestRun.current?.agent.recovery.remainingExploration == 0 { throw ExplorationLimit() }
         do {
             let response = try await fetch(address)
             return Sample(url: address, checked: now(), response: response)
@@ -117,7 +114,7 @@ final class APIDataService {
                     .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot].contains($0.code)
             } ?? false
             throw SourceReadFailure(url: address, reason: error.localizedDescription,
-                allowsCorrection: error is PublicDataRequestIssue, hostUnavailable: hostUnavailable, accessStatus: (error as? PublicAccessFailure)?.status)
+                allowsCorrection: (error as? PublicDataRequestIssue)?.invalidParameters == true, hostUnavailable: hostUnavailable, accessStatus: (error as? PublicAccessFailure)?.status)
         }
     }
     func acquire(_ proposed: APIDataSpec, previous: Sample? = nil, observed: ((Sample) -> Void)? = nil) async throws -> Reading {
@@ -125,6 +122,12 @@ final class APIDataService {
         let requestURL = try spec.requestURL().absoluteString
         let sample = try await sample(url: requestURL, previous: previous, maxAge: min(60, spec.refreshSeconds ?? 60))
         observed?(sample)
+        return try await read(spec, from: sample)
+    }
+
+    func read(_ spec: APIDataSpec, from sample: Sample) async throws -> Reading {
+        let requestURL = try spec.requestURL().absoluteString
+        guard sample.url == requestURL else { throw AppError.message("This observation belongs to another source.") }
         let json = sample.response
         var state: [String: String] = [:]
         for (index, field) in spec.fields.enumerated() {
@@ -201,7 +204,7 @@ final class APIDataService {
                     argument: false)
             }
         }
-        if spec.isWttrWeather {
+        if spec.hasLegacyForecastControls {
             let periods = Set(
                 spec.fields.compactMap { field -> String? in
                     let parts = field.pointer.split(separator: "/").map(String.init)
@@ -228,7 +231,7 @@ final class APIDataService {
         return Reading(state: state, response: json)
     }
 
-    private static func column(_ value: Any?, pointer: String, index: Int) throws -> String {
+    static func column(_ value: Any?, pointer: String, index: Int) throws -> String {
         let path = "$.source.fields[\(index)]"
         guard let array = value as? [Any], array.count <= 512 else {
             throw ToolArgumentError(path: path + ".pointer", issue: "select an array with at most 512 observations")
@@ -253,7 +256,6 @@ final class APIDataService {
         return String(decoding: data, as: UTF8.self)
     }
 
-    /// Initial acquisition and cached edits use the same handler and output contract.
     func calculate(_ proposed: APIDataSpec, state: [String: String]) async throws -> [String: String] {
         try await calculateValidated(proposed.validated(), state: state)
     }
@@ -282,7 +284,6 @@ final class APIDataService {
                 for row in spec.outputs ?? [] {
                     let key = row.key
                     if sourceKeys.contains(key) {
-                        // Source values remain authoritative, including when code echoes the full state.
                         if let echo = output[key], echo != values[key] {
                             throw AppError.message("The calculation changes fetched field '" + key
                                 + "'. Use a distinct output key for a transformed value or display the fetched field directly.")

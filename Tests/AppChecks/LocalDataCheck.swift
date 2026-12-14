@@ -63,9 +63,9 @@
                 ]
                 defaults.set(try JSONEncoder().encode(model.messages), forKey: "conversation.v1")
                 model.conversationDrafts = [first.id: "Use EUR", second.id: "Five minutes"]
-                model.newTaskDraft = "Another task"
-                model.conversationTaskID = first.id
-                model.command = "Use EUR"
+                model.selectChat(true)
+                model.command = "Another task"
+                model.selectChat(true, conversation: first.id)
                 model.busy = true
                 try check(
                     !model.clearChatMessages(taskID: first.id) && model.messages.count == 3,
@@ -74,10 +74,11 @@
                 try check(
                     model.clearChatMessages(taskID: first.id) && model.messages.count == 1
                         && model.messages[0].taskID == second.id, "Task-scoped clear preserves the other conversation")
+                model.selectChat(true)
                 try check(
                     model.command.isEmpty && model.conversationDrafts[first.id] == nil
                         && model.conversationDrafts[second.id] == "Five minutes"
-                        && model.newTaskDraft == "Another task", "Task-scoped clear only removes its own draft")
+                        && model.predictionEngine.recoveries.first?.preview == "Another task", "Task-scoped clear only removes its own draft")
                 let restoredMessages = try JSONDecoder().decode(
                     [ChatMessage].self, from: defaults.data(forKey: "conversation.v1")!)
                 try check(
@@ -85,7 +86,7 @@
                     "Scoped deletion persists without restoring removed messages")
                 try check(
                     model.clearChatMessages() && model.messages.isEmpty && model.conversationDrafts.isEmpty
-                        && model.newTaskDraft.isEmpty && model.storedBytes(for: .conversations) == 0,
+                        && model.predictionEngine.recoveries.isEmpty && model.storedBytes(for: .conversations) == 0,
                     "Global clear removes all messages and drafts with zero saved bytes")
                 try check(model.sideTasks.map(\.id) == [first.id, second.id], "Chat clearing retains task cards")
 
@@ -111,7 +112,7 @@
                 ]
                 defaults.set(try JSONEncoder().encode(model.messages), forKey: "conversation.v1")
                 let settings = window(
-                    SettingsView(model: model, initialTab: 4), size: NSSize(width: 520, height: 710),
+                    SettingsView(model: model, initialTab: 2), size: NSSize(width: 520, height: 710),
                     title: "Orvlet Settings")
                 try await Task.sleep(for: .milliseconds(700))
                 try await SideScreenCheck.snapshot(settings, path: "/tmp/orvlet-data-light.png")

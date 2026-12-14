@@ -1,7 +1,5 @@
 import Foundation
 
-/// User-authorized, local-only migration from the previous sandboxed build.
-/// Never logs values, changes the source, or uses recovered keys for provider requests.
 enum ModelProfileRecovery {
     struct Snapshot {
         let settings: AppSettings
@@ -23,10 +21,10 @@ enum ModelProfileRecovery {
                 let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
                 attributes[.type] as? FileAttributeType == .typeRegular,
                 let size = attributes[.size] as? NSNumber, size.intValue <= limit else {
-                throw AppError.message("Choose the previous Orvlet Library folder and allow access to its files.")
+                throw AppError.message("Choose the previous installation’s Library folder and allow access to its files.")
             }
             do { return try Data(contentsOf: url) }
-            catch { throw AppError.message("macOS did not allow access to the previous Orvlet data. Choose its Library folder again.") }
+            catch { throw AppError.message("macOS did not allow access to the previous installation’s data. Choose its Library folder again.") }
         }
         let preferences = try readFile("Preferences/app.orvlet.desktop.plist", limit: 16_777_216)
         let secrets = try readFile("Application Support/Orvlet/Private/credentials-v1.json", limit: 1_048_576)
@@ -50,7 +48,6 @@ enum ModelProfileRecovery {
         let keepActive = try merged.main.isConfigured && (merged.main.options.authentication == .none
             || !store.load(merged.mainConnection.keyAccount).isEmpty)
         for previous in legacy.profiles where previous.endpoint.isConfigured {
-            // Match complete endpoints, never attach a key to a changed provider URL.
             let match = merged.profiles.first {
                 $0.endpoint == previous.endpoint && ($0.id == previous.id || $0.name == previous.name
                     || $0.name == previous.name + " (restored)")

@@ -1,8 +1,7 @@
 import SwiftUI
 
-/// One moving selection surface; labels and hit regions never move with it.
 struct SettingsTabBar: View {
-    static let titles = ["General", "Appearance", "Models", "Access", "Data"]
+    static let titles = ["General", "Models", "Data"]
     @Binding var selection: Int
     let accent: Color
     let reducedMotion: Bool
@@ -27,7 +26,6 @@ struct SettingsTabBar: View {
                 HStack(spacing: 0) {
                     ForEach(Self.titles.indices, id: \.self) { index in
                         Button {
-                            guard selection != index else { return }
                             selection = index
                         } label: {
                             Text(Self.titles[index])

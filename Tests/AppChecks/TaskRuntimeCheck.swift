@@ -118,11 +118,11 @@
                     guard let text = row["content"] as? String else { return nil }
                     return try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
                 }
-                guard results.first(where: { $0["run_id"] != nil })?["run_id"] is String else {
+                guard let receipt = results.first(where: { $0["run_id"] != nil })?["run_id"] as? String else {
                     throw AppError.message("Missing code receipt")
                 }
                 var ui = surface()
-                ui.runID = nil
+                ui.runID = receipt
                 ui.state["share"] = "fabricated"
                 let args = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ui)) as! [String: Any]
                 return response([

@@ -1,6 +1,5 @@
 import Foundation
 
-/// Semantic slots chosen with the source recipe, never guessed from a title or URL.
 struct DataCardPreset: Codable {
     enum Kind: String, Codable { case weather, currency, reading }
     var kind: Kind
@@ -40,55 +39,6 @@ struct DataCardPreset: Codable {
             result.detailKeys = Array(detailKeys.compactMap { resolve($0, in: displayed) }.filter { seen.insert($0).inserted }.prefix(8))
         }
         return result
-    }
-    /// Older recipes put an acquisition key in any of the three name slots.
-    /// Use its role in the recipe and title, independent of its spelling or the data provider.
-    mutating func resolveReadingSubject(title: String, request: String, state: [String: String], source: APIDataSpec) {
-        let trim = CharacterSet.whitespacesAndNewlines
-        let fixedName = subject?.trimmingCharacters(in: trim) ?? ""
-        let key = displayNameKey ?? (fixedName.isEmpty ? contextKey : nil)
-        let candidate = key.flatMap { state[$0] }?.trimmingCharacters(in: trim) ?? fixedName
-        let heading = title.trimmingCharacters(in: trim)
-        // Preserve punctuation inside names. The title can be just the name or continue
-        // with an identifier, a reading or other detail in any format.
-        var lead = ""
-        heading.enumerateSubstrings(in: heading.startIndex..<heading.endIndex, options: .byWords) { _, word, _, stop in
-            let prefix = String(heading[..<word.upperBound])
-            if request.localizedCaseInsensitiveContains(prefix) { lead = prefix } else { stop = true }
-        }
-        let labels = source.displayRows.map(\.label)
-        let requestedName = !lead.isEmpty && !labels.contains { $0.caseInsensitiveCompare(lead) == .orderedSame }
-        let isLookup = (source.expectations ?? [:]).values.contains {
-            !$0.hasPrefix("{") && $0.caseInsensitiveCompare(candidate) == .orderedSame
-        }
-        let unit = unitKey.flatMap { state[$0] } ?? source.fields.first { $0.key == primaryKey }?.unit
-        let isMetric = key == primaryKey || (key != nil && key == unitKey)
-            || unit.map { !$0.isEmpty && $0.caseInsensitiveCompare(candidate) == .orderedSame } == true
-            || (!candidate.isEmpty && candidate == state[primaryKey])
-            || labels.contains { $0.caseInsensitiveCompare(candidate) == .orderedSame }
-
-        // A request can mention the display name, the lookup identifier, or both.
-        // Keep a human qualifier such as “West” in “Temperature (West)” when the user named it.
-        let namedByUser = !candidate.isEmpty && request.localizedCaseInsensitiveContains(candidate)
-        let inQualifier = !candidate.isEmpty && heading.dropFirst(lead.count).localizedCaseInsensitiveContains(candidate)
-        let useLead = requestedName && !lead.localizedCaseInsensitiveContains(candidate)
-            && (isLookup || isMetric || inQualifier || candidate.isEmpty) && (!namedByUser || isLookup)
-        let editable = (source.inputs ?? [:]).keys.contains { source.url.contains("{" + $0 + "}") }
-            || (source.expectations ?? [:]).values.contains { $0.hasPrefix("{") }
-        let preferHeading = isLookup && !namedByUser && !heading.isEmpty
-            && heading.caseInsensitiveCompare(candidate) != .orderedSame
-        if let key, !isMetric, editable || (!useLead && !preferHeading) {
-            displayNameKey = key
-            return
-        }
-        displayNameKey = nil
-        if useLead {
-            subject = String(lead.prefix(40))
-        } else if candidate.isEmpty || isMetric || preferHeading {
-            subject = String(heading.prefix(40))
-        } else {
-            subject = String(candidate.prefix(40))
-        }
     }
     static let schema: [String: Any] = [
         "type": "object",
@@ -163,13 +113,13 @@ enum BuiltinCards {
             let label =
                 zone.split(separator: "/").last.map(String.init)?.replacingOccurrences(of: "_", with: " ") ?? zone
             let date = runtime.sources.first {
-                $0.format == .date && ($0.timeZone ?? TimeZone.current.identifier) == zone
+                $0.format == .date && $0.timeZone == clock.timeZone
             }
             let heading =
                 interactive
                 ? "<label class='clock-zone'><select aria-label='Time zone " + String(index + 1)
                     + "' data-field='clockZone" + String(index)
-                    + "' data-change='configureClock' data-catalog='timeZone'><option value='" + escape(zone)
+                    + "' data-change='configureClock' data-catalog='timeZone'><option value='Local'>Local time</option><option value='" + escape(zone)
                     + "'>" + escape(label) + "</option></select></label>" : "<small class='clock-label'>" + escape(label) + "</small>"
             let offset = interactive ? "<small class='clock-offset' data-bind='clockUTCOffset" + String(index) + "'></small>" : ""
             return "<div class='clock-place'>" + heading + "<div class='clock-reading'><strong class='clock-time' data-bind='" + clock.key

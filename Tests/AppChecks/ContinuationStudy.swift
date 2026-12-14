@@ -270,7 +270,7 @@
                 live = ["orvlet", "chat"].contains(spec.condition)
                 if live {
                     try SimpleTaskPilot.require(
-                        model.settings.main.model == (spec.expectedModel ?? "deepseek-ai/DeepSeek-V4.1-Flash"),
+                        ModelProvider.provider(for:model.settings.main) == .gpt && AcceptanceModel.name == (spec.expectedModel ?? AcceptanceModel.name),
                         "Configured model changed; no request sent")
                     try SimpleTaskPilot.require(
                         (Double(model.settings.main.options.timeout) ?? ModelClient.defaultTimeout) == 600,
@@ -437,13 +437,13 @@
             let prepared = PreparedRequest(
                 text: routedText, triage: RequestTriage(target: spec.task.id, routeKnown: true), model: model)
             model.agent.preparedRequest = prepared
-            let route = try await model.agent.understand(routedText, clarification: nil, key: nil, globalRouting: true)
+            let route = try await model.agent.understand(routedText, key: nil, globalRouting: true)
             try check(
                 route.targetTaskID == spec.task.id.uuidString, "Accepted Jev owner does not enter main-model routing")
             let newText = "Create an independent task"
             model.agent.preparedRequest = PreparedRequest(
                 text: newText, triage: RequestTriage(routeKnown: true), model: model)
-            let newRoute = try await model.agent.understand(newText, clarification: nil, key: nil, globalRouting: true)
+            let newRoute = try await model.agent.understand(newText, key: nil, globalRouting: true)
             try check(newRoute.targetTaskID == nil, "Accepted Jev new-task route is preserved")
             model.agent.preparedRequest = prepared
             if let index = model.sideTasks.firstIndex(where: { $0.id == spec.task.id }) {
@@ -452,7 +452,7 @@
             var staleRejected = false
             do {
                 _ = try await model.agent.understand(
-                    routedText, clarification: nil, key: nil, globalRouting: true, allowFast: false)
+                    routedText, key: nil, globalRouting: true, allowFast: false)
             } catch { staleRejected = true }
             try check(staleRejected, "Stale prepared ownership is not accepted")
             install(spec.task, model: model, prompt: spec.originalPrompt)
@@ -564,7 +564,7 @@
                 if timerCalls == 1 {
                     next = call("load_tools", ["family": "timer"])
                 } else if timerCalls == 2 {
-                    next = call("timer_start", ["seconds": 60, "request_evidence": timerText, "durationEvidence": "one minute", "complete": false])
+                    next = call("timer_start", ["seconds": 60, "authorization": "requested", "complete": false])
                 } else {
                     next = call("control_task", ["operation": "pause", "complete": true])
                 }
@@ -579,10 +579,11 @@
                 "Native creation transfers ownership and continues remaining requested controls")
             model.agent.nativeRequestActive = true
             model.agent.executionLedger = RequestExecutionLedger()
-            model.agent.executionLedger.entries["uncertain-write"] = .uncertain
+            let ledger = model.agent.executionLedger
+            ledger.settle(ledger.reserve(.unrestricted), uncertain: true)
             var uncertainBlocked = false
             do {
-                _ = try await model.agent.execute("timer_start", ["seconds": 120, "request_evidence": timerText])
+                _ = try await model.agent.execute("timer_start", ["seconds": 120, "authorization": "requested"])
             } catch { uncertainBlocked = true }
             try check(
                 uncertainBlocked && model.sideTasks.filter { $0.kind == .timer }.count == 1,
@@ -627,7 +628,7 @@
                 for task in spec.tasks + spec.archived {
                     model.appendMessage(task.intent ?? task.title, isUser: true, taskID: task.id)
                 }
-                model.persistSideTasks()
+                model.commitTaskChanges()
                 let start = Date()
                 let before = events.count
                 mainThisStep = 0
@@ -638,7 +639,6 @@
                     if probe.execute {
                         model.command = probe.request
                         model.conversationTaskID = nil
-                        model.editingInterfaceID = nil
                         model.sendCommand()
                         try await waitIdle(model)
                         let changed = model.sideTasks.filter { task in
@@ -659,7 +659,7 @@
                         let prepared = await model.prepareFastRequest(probe.request, explicit: nil)
                         model.agent.preparedRequest = prepared
                         let result = try await model.agent.understand(
-                            probe.request, clarification: nil, key: nil, globalRouting: true)
+                            probe.request, key: nil, globalRouting: true)
                         row["ok"] =
                             result.targetTaskID.flatMap(UUID.init(uuidString:)) == probe.target
                             && (!probe.clarify || result.clarificationQuestion != nil)

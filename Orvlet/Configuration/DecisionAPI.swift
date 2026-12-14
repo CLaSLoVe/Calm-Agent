@@ -5,10 +5,9 @@ enum DecisionAPI: String, Codable, CaseIterable {
     var title: String { self == .jev ? "Jev" : "OpenAI Decisions" }
     var path: String { self == .jev ? "systemone" : "decisions" }
     var host: String { self == .jev ? "api.typesafe.ai" : "api.openai.com" }
-    var defaultModel: String { self == .jev ? "jev-latest" : "gpt-6-luna" }
+    var defaultModel: String { self == .jev ? "jev-latest" : ModelWorkload.realtime.model }
     var defaultEndpoint: Endpoint { Endpoint(baseURL: "https://\(host)/v1", model: defaultModel) }
     func url(for endpoint: Endpoint) -> URL? {
-        // Reuse the endpoint's transport validation and preserve query parameters.
         var checked = endpoint
         checked.options.exactURL = true
         guard let url = checked.completionURL, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
@@ -52,7 +51,6 @@ extension AppSettings {
         fastKeyReference = saved?.keyReference
         fastProtocol = api.rawValue
         if saved == nil, api == .openAI {
-            // Reference the existing key without reading, copying or exposing it.
             let matching = profiles.filter { $0.endpoint.completionURL?.host == api.host && $0.endpoint.completionURL?.scheme == "https" }
             fastKeyReference = (matching.first(where: { $0.id == activeProfileID }) ?? matching.first)?.keyAccount
         }

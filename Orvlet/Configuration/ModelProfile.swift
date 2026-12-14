@@ -8,15 +8,44 @@ enum ModelProvider: String, CaseIterable {
         return url?.host == "api.openai.com" && url?.scheme == "https" && url?.port == nil
             && !endpoint.options.exactURL ? .gpt : .custom
     }
-    // Official tool-capable models; retain saved model IDs outside this list.
-    static let gptModels = ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"]
+}
+
+enum ModelWorkload {
+    case realtime, foreground, background
+
+    var model: String { self == .realtime ? "gpt-6-luna" : "gpt-6.2-sol" }
+
+    var tier: String {
+        switch self {
+        case .realtime: "fast"
+        case .foreground: "ultrafast"
+        case .background: "default"
+        }
+    }
+
+    func endpoint(for saved: Endpoint) throws -> Endpoint {
+        guard ModelProvider.provider(for: saved) == .gpt else { return saved }
+        var endpoint = saved
+        endpoint.model = saved.gptMode == .economy ? Self.realtime.model : model
+        endpoint = endpoint.toolCompatible
+        endpoint.options.api = .responses
+        endpoint.options.reasoning = self == .realtime ? .none : .low
+        var fields = try endpoint.options.requestParameters
+        fields["service_tier"] = saved.gptMode == .performance ? tier : "default"
+        fields.removeValue(forKey: "reasoning_effort")
+        if var reasoning = fields.removeValue(forKey: "reasoning") as? [String: Any] {
+            reasoning.removeValue(forKey: "effort")
+            if !reasoning.isEmpty { fields["reasoning"] = reasoning }
+        }
+        endpoint.options.parameters = String(decoding: try JSONSerialization.data(withJSONObject: fields, options: .sortedKeys), as: UTF8.self)
+        return endpoint
+    }
 }
 
 struct ModelProfile: Codable, Identifiable {
     var id = UUID().uuidString
     var name: String
     var endpoint: Endpoint
-    // The migrated profile retains its existing credential reference without reading the key.
     var credentialID: String? = UUID().uuidString
     var keyAccount: String { credentialID.map { "main.profile." + $0 } ?? "main" }
 }
@@ -41,7 +70,7 @@ extension AppSettings {
         } else {
             var endpoint = Endpoint()
             if provider == .gpt {
-                endpoint = Endpoint(baseURL: "https://api.openai.com/v1", model: ModelProvider.gptModels[0])
+                endpoint = Endpoint(baseURL: "https://api.openai.com/v1", model: ModelWorkload.foreground.model)
                 endpoint.options.api = .responses
                 endpoint.vision = true
             }
@@ -75,9 +104,9 @@ extension AppSettings {
         if profiles.isEmpty {
             profiles = [
                 ModelProfile(
-                    id: "legacy", name: main.model.isEmpty ? "Default" : main.model, endpoint: main, credentialID: nil)
+                    id: "default", name: main.model.isEmpty ? "Default" : main.model, endpoint: main, credentialID: nil)
             ]
-            activeProfileID = "legacy"
+            activeProfileID = "default"
         }
         if !profiles.contains(where: { $0.id == activeProfileID }) {
             activeProfileID = profiles[0].id

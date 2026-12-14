@@ -4,12 +4,10 @@ import Foundation
 nonisolated enum ModelAccessError: LocalizedError {
     case authorizationRequired, authorizationPending
     var errorDescription: String? {
-        "Orvlet couldn’t access its local key storage. Check access to its app data, then retry."
+        "Ferrila couldn’t access its local key storage. Check access to its app data, then retry."
     }
 }
 
-/// App-owned data, never a resource in the application bundle or source tree.
-/// No Keychain access, provider calls, or credential values in errors/logs.
 nonisolated final class LocalCredentials: @unchecked Sendable {
     private let directory: URL
     private let lock = NSLock()
@@ -17,8 +15,6 @@ nonisolated final class LocalCredentials: @unchecked Sendable {
     init(directory: URL) { self.directory = directory }
 
     func load(_ account: String) throws -> String {
-        // Writers publish by atomic rename. An open descriptor sees one complete snapshot,
-        // so readers never need the cross-process writer lock.
         try access(exclusive: false) { dir in try read(dir)[account] ?? "" }
     }
 
@@ -26,7 +22,6 @@ nonisolated final class LocalCredentials: @unchecked Sendable {
         try update { entries in entries[account] = value.isEmpty ? nil : value }
     }
 
-    /// Recovery may fill missing accounts, but must never replace a newer saved key.
     func importMissing(_ recovered: [String: String]) throws {
         try update { entries in
             for (account, value) in recovered where !value.isEmpty && (entries[account] ?? "").isEmpty {
@@ -37,7 +32,6 @@ nonisolated final class LocalCredentials: @unchecked Sendable {
 
     private func update(_ edit: (inout [String: String]) -> Void) throws {
         try access { dir in
-            // A malformed file is never silently replaced, losing other profiles.
             var entries = try read(dir)
             edit(&entries)
             let data = try JSONEncoder().encode(entries)
@@ -69,7 +63,6 @@ nonisolated final class LocalCredentials: @unchecked Sendable {
         if exclusive { lock.lock() }
         defer { if exclusive { lock.unlock() } }
         do {
-            // Parent is the application's existing Application Support directory.
             try FileManager.default.createDirectory(
                 at: directory.deletingLastPathComponent(), withIntermediateDirectories: true)
             if mkdir(directory.path, 0o700) != 0 && errno != EEXIST { throw ModelAccessError.authorizationRequired }
@@ -80,7 +73,6 @@ nonisolated final class LocalCredentials: @unchecked Sendable {
             guard fstat(dir, &info) == 0, info.st_uid == getuid(), fchmod(dir, 0o700) == 0 else {
                 throw ModelAccessError.authorizationRequired
             }
-            // Only read-modify-write transactions serialize across processes.
             var gate: Int32 = -1
             defer { if gate >= 0 { flock(gate, LOCK_UN); close(gate) } }
             if exclusive {
@@ -103,7 +95,6 @@ nonisolated final class LocalCredentials: @unchecked Sendable {
         } catch let error as ModelAccessError {
             throw error
         } catch {
-            // Foundation errors may contain paths/data; surface only a safe message.
             throw ModelAccessError.authorizationRequired
         }
     }
@@ -124,8 +115,6 @@ nonisolated final class LocalCredentials: @unchecked Sendable {
         if fd < 0 && errno == ENOENT { return [:] }
         guard fd >= 0 else { throw ModelAccessError.authorizationRequired }
         defer { close(fd) }
-        // A writer can replace the directory entry after open(). The old descriptor
-        // remains a safe complete snapshot even though its link count becomes zero.
         try validateFile(fd, allowReplacedSnapshot: true)
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)

@@ -144,8 +144,7 @@
                 !model.commandPanelVisible && !model.collapsed && !model.showingWeb,
                 "Clicking a task card while the composer is open closes input and opens that task's details")
 
-            let spare = BrowserController(model: model)
-            model.parkedBrowsers[spare.id] = spare
+            let spare = try model.browserSessions.openBackground()
             var unavailable = SideTask(kind: .web, title: "Saved page")
             unavailable.sourceURL = "http://127.0.0.1:19244/fixture?saved"
             unavailable.hidden = true
@@ -156,8 +155,7 @@
                 !failed && model.lastActionError != nil && model.selectedTaskID == selection
                     && model.sideTasks.last!.hidden,
                 "An unavailable saved page reports why without changing selection or visibility")
-            model.parkedBrowsers.removeValue(forKey: spare.id)
-            spare.dispose()
+            model.browserSessions.close(spare.id)
             model.sideTasks.removeAll { $0.id == unavailable.id }
             model.lastActionError = nil
             if let other = model.quickMediaTasks.first(where: { $0.id != media.id }) {
@@ -172,8 +170,8 @@
             try check(
                 !model.collapsed && !model.showingWeb,
                 "After hiding and showing the app, one click opens the music card again")
-            model.dismissTask(media.id)
-            try check(model.collapsed, "Hiding the selected task closes its details without opening another task")
+            model.foldLibraryCard(media.id)
+            try check(model.collapsed, "Folding the selected task closes its details without opening another task")
             model.selectTask(media.id)
             model.collapse()
             try await pause()
@@ -258,17 +256,18 @@
                 try await pause()
                 closingTitle.mouseUp(with: pointer(.leftMouseUp, outside))
                 try check(
-                    model.sideTasks.contains(where: { $0.id == media.id }) && closingTitle.dragPreviewPanel != nil,
-                    "Outside release plays dismissal before removing the card")
+                    model.detachedIDs.contains(media.id) && closingTitle.dragPreviewPanel == nil,
+                    "Outside release opens the same task in a window")
                 try await pause()
                 try check(
-                    !model.sideTasks.contains(where: { $0.id == media.id })
-                        && model.archivedTaskHistory.contains(where: { $0.id == media.id })
+                    model.sideTasks.contains(where: { $0.id == media.id })
+                        && !model.ambientTasks.contains(where: { $0.id == media.id })
                         && closingTitle.dragPreviewPanel == nil,
-                    "Dropping outside closes the owning task after animation and retains its history")
+                    "Dropping outside preserves the task and removes only its capsule")
+                model.returnToCapsule(media.id)
                 var detachedDrops = 0
                 let detached = WindowDragArea.DragView(frame: NSRect(x: 0, y: 0, width: 78, height: 28))
-                detached.onOutsideDrop = { detachedDrops += 1 }
+                detached.onOutsideDrop = { _, _ in detachedDrops += 1 }
                 detached.taskPreview = model.dragAppearance(media.id)
                 shell.contentView!.addSubview(detached)
                 detached.mouseDown(with: pointer(.leftMouseDown, start))

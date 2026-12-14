@@ -1,8 +1,6 @@
 import Foundation
 
 extension AppModel {
-    /// Restore multiple confirmed music requests into one shelf player without
-    /// losing their queues, custom views or original results in history.
     func consolidateSavedMusicPlayers() -> [UUID] {
         let candidates = sideTasks.indices.filter { index in
             let task = sideTasks[index]
@@ -40,7 +38,6 @@ extension AppModel {
             let additions = ([track] + other.upcoming).filter { pending.insert($0.id).inserted }
             var history = Set(queue.previous.map(\.id))
             let older = other.previous.filter { history.insert($0.id).inserted }
-            // Keep a separate view if the complete queue would not fit.
             guard queue.upcoming.count + additions.count <= MusicQueue.upcomingLimit,
                   queue.previous.count + older.count <= MusicQueue.historyLimit else { continue }
             queue.upcoming += additions
@@ -48,13 +45,7 @@ extension AppModel {
             retired.append(task.id)
         }
         guard !retired.isEmpty else { return [] }
-        var updated = sideTasks
-        updated[owner].musicQueue = queue
-        guard let encoded = try? shelfArchive.encoded(updated) else { return [] }
-        // Persist the combined queue first. An interrupted migration can safely
-        // repeat the union before closing the remaining duplicate views.
-        preferences.set(encoded, forKey: "sideTasks.v1")
-        sideTasks = updated
+        sideTasks[owner].musicQueue = queue
         return retired
     }
 }

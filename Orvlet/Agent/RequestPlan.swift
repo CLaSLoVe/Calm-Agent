@@ -1,12 +1,8 @@
 import Foundation
 
-/// Discovery is small. Construction schemas are loaded only by the executor.
 #if DEBUG
-    // Frozen planning-schema fixtures; production executes tools directly.
     @MainActor
     enum RequestPlanning {
-        /// Inline only bounded schemas. Larger construction tools remain discoverable,
-        /// and use the same executor after their full schema is loaded.
         static func actions(_ capability: RequestCapability) -> [[String: Any]] {
             guard capability != .general else { return [] }
             return AgentToolRegistry.definitions.compactMap { tool in
@@ -30,61 +26,9 @@ import Foundation
                 return ["name": name, "description": String((function["description"] as? String ?? "").prefix(160))]
             }
         }
-
-        static func compactSchema(
-            _ schema: [String: Any], capability: RequestCapability, resolved: Bool, hasMethods: Bool
-        )
-            -> [String: Any]
-        {
-            var schema = schema
-            var function = schema["function"] as! [String: Any]
-            var parameters = function["parameters"] as! [String: Any]
-            var properties = parameters["properties"] as! [String: [String: Any]]
-            var remove: Set<String> = ["summary"]
-            if resolved { remove.formUnion(["targetTaskID", "restoreTaskID"]) }
-            if !hasMethods { remove.insert("reuse") }
-            if capability != .general {
-                let tools = capability.tools
-                if !tools.contains("calendar_create") { remove.formUnion(["missingFields", "continuesClarification"]) }
-                if !tools.contains("timer_start") { remove.formUnion(["timerSeconds", "timerEvidence"]) }
-                if !tools.contains("control_media") { remove.formUnion(["playbackIntent", "mediaSetting"]) }
-                if !tools.contains("present_ui") && !tools.contains("control_task") {
-                    remove.formUnion(["timeZones", "updateIntervalSeconds"])
-                }
-                if capability != .answer { remove.insert("answer") }
-            }
-            for key in remove { properties.removeValue(forKey: key) }
-            parameters["properties"] = properties
-            parameters["required"] = (parameters["required"] as? [String] ?? []).filter {
-                !remove.contains($0)
-            }
-            function["parameters"] = parameters
-            schema["function"] = function
-            return schema
-        }
-        static var reuseTool: [String: Any] {
-            ToolSchema.function(
-                "reuse_saved_ui", "Execute a saved method with fresh inputs; its receipt completes the request.",
-                [
-                    "id": ["type": "string"],
-                    "state": ["type": "object", "additionalProperties": ["type": "string"]],
-                    "outcomeEvidence": [
-                        "type": "array",
-                        "items": [
-                            "type": "object",
-                            "properties": [
-                                "requirement": ["type": "integer"], "fieldKey": ["type": "string"],
-                            ], "required": ["requirement", "fieldKey"],
-                        ],
-                    ],
-                ], required: ["id", "state"])
-        }
     }
-
 #endif
 
-/// The first model response carries executable work as well as its checked intent.
-/// Both planned and subsequent actions pass through the same dispatcher.
 struct RequestStep: Codable {
     enum CodingKeys: String, CodingKey { case tool, arguments, goal }
     let tool: String
@@ -101,13 +45,8 @@ struct RequestStep: Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         tool = try c.decode(String.self, forKey: .tool)
         goal = try c.decodeIfPresent(Int.self, forKey: .goal)
-        // Legacy persisted/internal plans can still be read. The live schema accepts objects only.
-        if let legacy = try? c.decode(String.self, forKey: .arguments) {
-            arguments = legacy
-        } else {
-            let object = try c.decode([String: PlanJSON].self, forKey: .arguments)
-            arguments = String(decoding: try JSONEncoder().encode(object), as: UTF8.self)
-        }
+        let object = try c.decode([String: PlanJSON].self, forKey: .arguments)
+        arguments = String(decoding: try JSONEncoder().encode(object), as: UTF8.self)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -156,7 +95,6 @@ struct RequestStep: Codable {
     }
 }
 
-/// Lossless JSON tree at the planning boundary; serialization is owned by the host.
 private indirect enum PlanJSON: Codable {
     case object([String: PlanJSON])
     case array([PlanJSON])
@@ -193,7 +131,6 @@ private indirect enum PlanJSON: Codable {
     }
 }
 
-/// Jev chooses a small capability catalogue, not a second execution pipeline.
 enum RequestCapability: String, CaseIterable {
     case control, music, timer, calendar, data, workspace, browser, answer, general
 
@@ -211,7 +148,7 @@ enum RequestCapability: String, CaseIterable {
         case .control: return ["control_media", "control_task", "observe"]
         case .music: return ["find_music", "control_media", "observe"]
         case .timer: return ["timer_start", "control_task"]
-        case .calendar: return ["calendar_create", "calendar_clarify"]
+        case .calendar: return ["calendar_create"]
         case .data: return ["build_data_tool", "read_value", "inspect_api", "reuse_saved_ui"]
         case .workspace: return ["present_ui", "run_code", "reuse_saved_ui", "control_task"]
         case .browser: return ["navigate", "observe", "act", "control_media"]
@@ -223,15 +160,12 @@ enum RequestCapability: String, CaseIterable {
         }
     }
 
-    /// Intent-producing actions for the first plan. Executor support tools are
-    /// available after results, or when triage explicitly selects their capability.
-    /// This is capability metadata, not a second execution path or a text classifier.
     var planningTools: Set<String> {
         switch self {
         case .control: return ["control_media", "control_task"]
         case .music: return ["find_music"]
         case .timer: return ["timer_start"]
-        case .calendar: return ["calendar_create", "calendar_clarify"]
+        case .calendar: return ["calendar_create"]
         case .data: return ["build_data_tool", "read_value", "inspect_api", "reuse_saved_ui"]
         case .workspace: return ["present_ui", "run_code", "reuse_saved_ui"]
         case .browser: return ["navigate", "observe", "act"]

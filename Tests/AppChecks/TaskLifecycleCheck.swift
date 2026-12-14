@@ -1,5 +1,7 @@
 #if DEBUG
     import AppKit
+    import SwiftUI
+    import WebKit
 
     @MainActor
     enum TaskLifecycleCheck {
@@ -146,17 +148,54 @@
                 && model.sideTasks.first { $0.id == gated }?.status == "Waiting for model",
                 "A model access request keeps the goal and its card waiting for authorization", &checks)
 
+            let reason = "当前卡片没有公式排版和复制矢量图片的能力，无法生成可复制的 SVG 图片。"
+            var calls = 0
+            model.agent.completionOverride = { _ in
+                calls += 1
+                let step = calls == 1
+                    ? RequestStep(tool: "load_tools", arguments: JSONText.encode(["family": "workspace"]))
+                    : RequestStep(tool: "finish", arguments: JSONText.encode(["outcome": "blocked", "reply": reason]))
+                return ["tool_calls": [step.call]]
+            }
+            let (blocked, failedID, blockedJob) = try start("我想搞一个输入latex，就能给svg图片复制的card")
+            await blockedJob.value
+            let replies = model.messages.filter { $0.taskID == failedID && !$0.isUser }
+            try StateMachineCheck.require(calls == 2 && blocked.completion.goal == .partial
+                && model.work.snapshot.goals[blocked.goalID]?.status == .partial
+                && model.sideTasks.first(where: { $0.id == failedID })?.detail == reason
+                && replies.map(\.text) == [reason] && blocked.agent.lastToolVerification == nil,
+                "A terminal blocker reaches the same card and history exactly once without a successful receipt or replay", &checks)
+            let explanation = "无法打开 https://example.invalid/private，请检查登录状态。"
+            let blocker = try TaskBlocker(reply: explanation)
+            try StateMachineCheck.require(blocker.reason == explanation, "Local explanations may mention URLs and account terms", &checks)
+            for invalid in ["  ", String(repeating: "z", count: 361)] {
+                do {
+                    _ = try TaskBlocker(reply: invalid)
+                    throw AppError.message("Unsafe blocker was accepted")
+                } catch let error as ToolArgumentError {
+                    try StateMachineCheck.require(error.path == "$.reply" && !model.friendlyFailure(error).contains(invalid),
+                        "Invalid explanations stay outside the conversation and request a correction", &checks)
+                }
+            }
+            let broken = ToolArgumentError(path: "$.checks[0].expected", issue: "raw fixture state")
+            let rejection = model.friendlyFailure(RecoveryLimit(tool: "present_ui", cause: broken))
+            try StateMachineCheck.require(rejection.contains("failed its checks") && !rejection.contains(broken.issue),
+                "Exhausted repair identifies the failed behavior check without disclosing private fields", &checks)
+
+            let unavailable = model.friendlyFailure(RecoveryLimit(tool: "act", cause: PageActionFailure.disabled))
+            try StateMachineCheck.require(unavailable.contains("control on the page is disabled"),
+                "A failed webpage alternative reports the specific control problem after the shared retry is used", &checks)
             var savedReading: UUID?
             model.agent.completionOverride = { _ in
                 guard let run = RequestRun.current else { throw AppError.message("Missing request") }
                 if savedReading == nil {
-                    let result = model.work.retain(title: "Saved reading", values: ["value":"4"],
+                    let result = try model.work.retain(title: "Saved reading", values: ["value":"4"],
                         definition: WorkDefinition(), design: WorkDesign(), goalID: run.goalID)
                     savedReading = result
                     run.retainResult(result, needsView: true)
                 }
                 return ["tool_calls": [RequestStep(tool: "finish", arguments: JSONText.encode([
-                    "outcome": "needs_input", "reply": "Which reading should I show?"
+                    "outcome": "needs_input", "reply": "Which reading should I show?", "options": [["title":"Saved","detail":"Show the saved reading"]]
                 ])).call]]
             }
             let (waiting, question, thirdJob) = try start("Prepare a reading for display")
@@ -165,12 +204,91 @@
             let questionCard = model.sideTasks.first { $0.id == question }
             if saved?.status != .waiting || saved?.results.count != 1 || questionCard?.status != "Waiting for reply" {
                 print("Clarification status", saved?.status.rawValue ?? "missing", saved?.results.count ?? 0,
-                    questionCard?.status ?? "missing", waiting.agent.failureReason ?? "", waiting.agent.replyKind)
+                    questionCard?.status ?? "missing", waiting.agent.replyKind)
             }
             try StateMachineCheck.require(saved?.status == .waiting && saved?.results.count == 1
                 && questionCard?.status == "Waiting for reply",
                 "A question after acquiring a result keeps the result and waits for the person's answer", &checks)
             return checks
+        }
+
+        static func liveWorkflow() async {
+            let trial = FreshExperiment()
+            let model = trial.model
+            let defaults = model.preferences
+            let request = "我想搞一个输入latex，就能给svg图片复制的card"
+            model.selectChat(true)
+            model.command = request
+            model.sendCommand(forceNewTask: true)
+            await model.dialogueJob?.value
+            let run = model.commandRuns.first
+            await run?.job?.value
+            let events = defaults.array(forKey: "diagnostics.v1") as? [[String: Any]] ?? []
+            let trace = events.compactMap { event -> String? in
+                guard let name = event["event"] as? String, ["task_blocked","tool","tool_error","delivery_review","command_choice"].contains(name) else { return nil }
+                return [name, event["name"] as? String, event["choice"] as? String, event["fieldPath"] as? String].compactMap { $0 }.joined(separator: " ")
+            }
+            var checks = [String]()
+            var failures = [String]()
+            let explanation = model.messages.last(where: { !$0.isUser })?.text ?? ""
+            do {
+                guard run?.completion.goal == .completed,
+                      let card = model.sideTasks.first(where:{ $0.taskSurface?.actions.contains { $0.workflow != nil } == true }),
+                      let view = model.work.view(card.id) else { throw AppError.message("No completed, executable workflow") }
+                let size = NSSize(width:440,height:model.cardWindowSize(card).height + 16 + WorkflowOutput.panelHeight)
+                let panel = ShellPanel(contentRect:NSRect(origin:CGPoint(x:-18000,y:-18000),size:size),
+                    styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+                let host = NSHostingView(rootView:FloatingTaskCard(model:model,id:card.id,pinned:false).frame(width:size.width,height:size.height).background(.white))
+                host.sizingOptions = []
+                panel.contentView = host
+                panel.orderBack(nil)
+                defer { panel.orderOut(nil) }
+                @MainActor func webView(_ root: NSView) -> WKWebView? {
+                    if let web = root as? WKWebView { return web }
+                    for child in root.subviews { if let web = webView(child) { return web } }
+                    return nil
+                }
+                var clicked = false
+                for _ in 0..<160 {
+                    try await Task.sleep(for:.milliseconds(50))
+                    if model.workflowOutput(for:card.id) != nil { break }
+                    guard !clicked, let web = webView(host) else { continue }
+                    clicked = (try? await web.evaluateJavaScript(#"""
+                        (()=>{const b=document.querySelector('button[data-action="process"]'),f=document.querySelector('[data-field="input"]');
+                        if(!b||!f||!b.offsetWidth||!f.offsetWidth)return false;
+                        f.value='\\frac{1}{2}';f.dispatchEvent(new Event('input',{bubbles:true}));b.click();return true})()
+                        """#)) as? Bool == true
+                }
+                try await Task.sleep(for:.milliseconds(400))
+                try await GenerativeLatencyCheck.capture(panel,to:URL(fileURLWithPath:"/tmp/orvlet-workflow.png"))
+                guard clicked, let first = model.workflowOutput(for:card.id),
+                      String(decoding:first.data,as:UTF8.self).contains("<path") else {
+                    throw AppError.message(model.work.artifact(view.selected)?.issue ?? (clicked ? "The rendered button did not produce vector paths." : "The rendered workflow did not expose an editable input and button."))
+                }
+                let board = NSPasteboard.withUniqueName()
+                defer { board.releaseGlobally() }
+                try first.copy(to:board)
+                guard board.data(forType:.init("public.svg-image")) == first.data, board.data(forType:.png) != nil else {
+                    throw AppError.message("Clipboard lacks vector source or raster fallback")
+                }
+                checks.append("Rendered formula field and button produce SVG paths, verified SVG and PNG clipboard types")
+                await model.performWorkAction(viewID:card.id,action:"process",fields:["input":"x^2"])?.value
+                guard let second = model.workflowOutput(for:card.id), first.data != second.data,
+                      let saved = WorkRepository(defaults:defaults).artifact(view.selected), saved.modelValues["input"] == nil,
+                      let item = saved.workflowOutput, try Data(contentsOf:model.attachmentURL(item)) == second.data,
+                      saved.definition.actions.contains(where: { $0.workflow != nil }) else { throw AppError.message("Output or recipe did not persist") }
+                checks.append("A different formula changes the output and the stored recipe and file reload")
+                await model.performWorkAction(viewID:card.id,action:"process",fields:["input":"\\badCommand"])?.value
+                guard model.work.artifact(view.selected)?.issue != nil, model.workflowOutput(for:card.id) == second,
+                      model.work.artifact(view.selected)?.values["input"] == "\\badCommand" else { throw AppError.message("Failure lost the input or last good output") }
+                checks.append("Invalid formula retains the input and previous output with an error")
+                model.attachmentStore.discard(item)
+            } catch { failures.append(error.localizedDescription) }
+            let safe = JevRequestTriage.eligible(explanation) ? explanation : ""
+            let report: [String: Any] = ["ok": failures.isEmpty, "checks": checks, "failures": failures, "explanation": safe, "trace": trace]
+            try? JSONSerialization.data(withJSONObject: report).write(to: URL(fileURLWithPath: "/tmp/orvlet-workflow-live.json"))
+            trial.finish()
+            exit(failures.isEmpty ? 0 : 1)
         }
 
         static func directActionWins() async throws -> [String] {

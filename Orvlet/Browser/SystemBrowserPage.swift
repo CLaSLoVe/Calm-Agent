@@ -1,7 +1,6 @@
 import AppKit
 import Combine
 
-/// One real Chromium page per task. Frames are live; input goes to that same renderer.
 @MainActor
 final class SystemBrowserPage: ObservableObject {
     let host: SystemBrowserHost
@@ -29,7 +28,7 @@ final class SystemBrowserPage: ObservableObject {
     private var navigationRevision = 0
     private var recoveryURL: URL?
     private var gateScript: String?
-    private var updatingGateHeld = true
+    private var updatingGate = (held: true, blockAds: false)
     private var gateUpdate: Task<Void, Error>?
     private var size = NSSize(width: 1000, height: 700)
     var viewportSize: NSSize { size }
@@ -91,7 +90,6 @@ final class SystemBrowserPage: ObservableObject {
                 """])
             _ = try await connection.call("Runtime.addBinding", ["name": "__orvletWindowPlayerChanged", "executionContextName": "orvlet-input"])
             if host.native {
-                // The embedded Alloy view keeps DOM fullscreen inside its existing window.
                 _ = try await connection.call("Page.addScriptToEvaluateOnNewDocument", ["worldName": "orvlet-input", "source": """
                     if (window === top) document.addEventListener('fullscreenchange', () => {
                       window.__orvletWindowPlayerChanged(String(!!document.fullscreenElement));
@@ -149,8 +147,6 @@ final class SystemBrowserPage: ObservableObject {
         } else if method == "Runtime.executionContextsCleared" {
             mediaContexts.removeAll()
         } else if method == "Page.screencastFrame" {
-            // Always release the producer, even if a frame is hidden or invalid.
-            // The acknowledgement belongs to this connection, never a replacement.
             if let id = params["sessionId"] as? Int, let client {
                 Task { _ = try? await client.call("Page.screencastFrameAck", ["sessionId": id]) }
             }
@@ -169,9 +165,8 @@ final class SystemBrowserPage: ObservableObject {
         } else if method == "Runtime.bindingCalled", params["name"] as? String == "__orvletWindowPlayerChanged" {
             owner?.windowPlayer.changed(params["payload"] as? String == "true")
         } else if method == "Runtime.bindingCalled", params["name"] as? String == "__orvletPlaybackRequested" {
-            owner?.systemBrowserPlaybackGesture()
+            owner?.sourcePlaybackGesture()
         } else if method == "Page.javascriptDialogOpening" {
-            // Never allow background dialogs to block the task or appear on the desktop.
             issue = "This page requested a dialog that needs your attention."
             Task { [weak self] in _ = try? await self?.client?.call("Page.handleJavaScriptDialog", ["accept": false]) }
         } else if method == "Inspector.targetCrashed" {
@@ -279,17 +274,18 @@ final class SystemBrowserPage: ObservableObject {
 
     func updateGate() async throws {
         guard let client, !stopped else { return }
-        let held = owner?.playbackSuspended ?? true
+        let policy = (held: owner?.playbackSuspended ?? true, blockAds: host.native && owner?.model.settings.blockAds == true)
         if let pending = gateUpdate {
-            let same = updatingGateHeld == held
+            let same = updatingGate == policy
             try await pending.value
             guard !same, self.client === client else { return }
             return try await updateGate()
         }
-        updatingGateHeld = held
+        updatingGate = policy
         let job = Task { @MainActor in
             defer { if self.client === client { gateUpdate = nil } }
-            let script = BrowserController.playbackGate(held: held)
+            var script = BrowserController.playbackGate(held: policy.held)
+            if host.native { script += "\nwindow.__orvletAds?.setEnabled(\(policy.blockAds));" }
             if let gateScript {
                 _ = try await client.call("Page.removeScriptToEvaluateOnNewDocument", ["identifier": gateScript])
             }
@@ -309,7 +305,6 @@ final class SystemBrowserPage: ObservableObject {
         return data
     }
     func setVisible(_ visible: Bool, size: NSSize) {
-        // Hidden/zero-size layout passes must not resize a live background task.
         var wanted = desiredSize
         if visible, size.width >= 1, size.height >= 1 {
             wanted = NSSize(width: size.width.rounded(), height: size.height.rounded())
@@ -326,7 +321,6 @@ final class SystemBrowserPage: ObservableObject {
             guard let self else { return }
             defer { presentationUpdate = nil }
             do {
-                // Keep only the latest layout; resizing never queues ahead of typing/clicks.
                 while !stopped, !Task.isCancelled, appliedSize != desiredSize || shown != streaming {
                     try await resizeNow()
                     try await updateStreaming()
@@ -349,8 +343,6 @@ final class SystemBrowserPage: ObservableObject {
         guard let client, shown != streaming else { return }
         let visible = shown
         if visible {
-            // Activate only the tab in Orvlet's windowless private browser. An
-            // occluded Chromium tab can otherwise stop producing live frames.
             _ = try await client.call("Page.bringToFront")
             _ = try await client.call("Page.startScreencast", ["format": "jpeg", "quality": 80,
                 "maxWidth": 1800, "maxHeight": 1800, "everyNthFrame": 1])
@@ -405,7 +397,6 @@ final class SystemBrowserPage: ObservableObject {
         if let target { self.target = nil; Task { [host] in await host.closePage(target) } }
     }
 
-    /// A failed task must not tear down another task's live native renderer.
     func disconnectNativePage() {
         guard host.native else { return }
         if let url = AppModel.externalPageURL(currentURL) ?? AppModel.externalPageURL(owner?.currentURL) {
@@ -429,8 +420,6 @@ struct BrowserHistoryItems: Equatable {
     var forward: Int?
 }
 
-/// Coalesce only adjacent motion. Press/release, typing, IME and clipboard work
-/// are barriers, so a drag or click cannot overtake the input that precedes it.
 private enum BrowserInput {
     case command(String, [String: Any])
     case action(@MainActor () async throws -> Void)
@@ -445,8 +434,6 @@ private enum BrowserInput {
         else { return nil }
         if type == "mouseMoved" { return next }
         if type == "mouseWheel" {
-            // Keep wheel input at its original target; crossing scroll containers
-            // must not move one container's accumulated delta into another.
             guard number(old["x"]) == number(new["x"]),
                 number(old["y"]) == number(new["y"]) else { return nil }
             for axis in ["deltaX", "deltaY"] {

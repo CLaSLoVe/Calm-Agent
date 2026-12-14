@@ -40,11 +40,11 @@
             model.publishTaskSurface(surface, id: id)
             try await model.taskRuntime.verify(resource(id))
             let first = model.sideTasks.first(where: { $0.id == id })?.state["value"]
-            model.dismissTask(id)
+            model.collapse()
             try await Task.sleep(for: .milliseconds(1200))
             try check(
-                model.sideTasks.first(where: { $0.id == id })?.state["value"] != first,
-                "Hidden tasks continue sampling independently of the visible card")
+                model.visibleTasks.contains { $0.id == id && $0.state["value"] != first },
+                "Folded cards keep sampling in the capsule")
             model.taskRuntime.control(resource(id), operation: "pause")
             let paused = model.sideTasks.first(where: { $0.id == id })?.state["value"]
             try await Task.sleep(for: .milliseconds(1200))
@@ -74,7 +74,16 @@
                 "Restored tasks reconstruct fresh data from saved sources")
             restored.taskRuntime.stopAll()
             model.closeTask(id)
-            try check(model.taskRuntime.receipts[resource(id)] != nil && model.sideTasks.allSatisfy { $0.id != id }, "Closing a view retains its independently running resource")
+            let closedValue = model.work.artifact(resource(id))?.values["value"]
+            try check(model.taskRuntime.receipts[resource(id)] == nil && model.sideTasks.allSatisfy { $0.id != id }
+                && closedValue != nil, "Closing the last view releases its scheduler and saves the latest sample")
+            try check(model.restoreHistoryTask(id, showCard: false), "A closed elapsed clock reopens by its original ID")
+            model.taskRuntime.tick(now: .now.addingTimeInterval(30))
+            try check(model.taskRuntime.receipts[resource(id)] == nil
+                && model.listedTasks.first(where: { $0.id == id })?.runtimeState?.phase == .paused
+                && model.work.artifact(resource(id))?.values["value"] == closedValue,
+                "Opening a closed card does not restart sampling")
+            model.closeTask(id)
             let failed = SideTask(kind: .result, title: "Failed")
             model.sideTasks = [failed]
             model.decorateTask(failed.id)
@@ -196,12 +205,12 @@
                     runtime: .init(sources: [.init(key: "value", kind: .deadline, format: format, anchor: (anchor ?? due).timeIntervalSince1970)]))
                 surface.reminder = rule
                 try model.commitTaskSurface(surface, id: id, ticket: nil)
-                model.dismissTask(id)
+                model.collapse()
                 return id
             }
             let seconds = try add(.seconds, rule: .init(key: "value", condition: .atMost, value: "0", message: "Time is up"))
             let duration = try add(.duration, rule: .init(key: "value", condition: .equals, value: "00:00:00", message: "Time is up"))
-            let brief = try add(.seconds, rule: .init(key: "value", condition: .equals, value: "0", message: "Done", persistence: .brief))
+            let brief = try add(.seconds, rule: .init(key: "value", condition: .equals, value: "0", message: "Done", delivery: .brief))
             let mislabeled = try add(.seconds, rule: .init(key: "value", condition: .atMost, value: "0", message: "Check the oven", delivery: .brief))
             let headsUp = try add(.seconds, rule: .init(key: "value", condition: .atMost, value: "10", message: "Ten seconds left", delivery: .brief))
             let display = try add(.seconds, rule: nil)
@@ -223,7 +232,7 @@
             try check(notices.count == 5 && Set(notices.filter { $0.persistence == .persistent }.map(\.owner)) == [seconds, duration, brief, mislabeled]
                       && tones.filter { $0 == .minuet }.count == 4 && tones.filter { $0 == .keys }.count == 1
                       && !notices.contains { $0.owner == display || $0.owner == alreadyZero },
-                      "Hidden generated deadlines always use the alarm sound even when authored as brief; display-only deadlines stay silent")
+                      "Folded generated deadlines always use the alarm sound even when authored as brief; display-only deadlines stay silent")
             // Re-attach samples the next positive reading. An alarm that already rang still needs its own acknowledgement.
             if let source = model.work.view(seconds)?.selected { model.taskRuntime.attach(source) }
             await Task.yield()
@@ -234,6 +243,8 @@
             try check(!model.reminders.contains { $0.owner == seconds } && model.reminders.contains { $0.owner == duration },
                       "Acknowledging one generated deadline leaves the other deadline visible")
 
+            let legacy = try add(.seconds, rule: nil)
+            let legacyTimer = try model.startTimer(seconds: 60, title: "Tea")
             let away = try add(.seconds, rule: .init(key: "value", condition: .equals, value: "0", message: "Break over"))
             model.taskRuntime.stopAll()
             guard let source = model.work.view(away)?.selected, let artifact = model.work.artifact(source),
@@ -241,15 +252,30 @@
                   model.work.update(source, expecting: artifact.revision, {
                       $0.definition.runtime?.sources[0].anchor = Date().addingTimeInterval(-60).timeIntervalSince1970
                   }) else { throw AppError.message("Could not prepare a deadline that passed while Orvlet was closed") }
+            // Write the legacy view flags last, as the previous shell did on hide.
+            model.work.hideView(legacy)
+            model.work.hideView(legacyTimer)
+            guard model.work.view(legacy)?.hidden == true, model.work.view(legacyTimer)?.hidden == true
+                else { throw AppError.message("Legacy fixture is missing a hidden view") }
             let resumed = isolatedModel()
             defer { resumed.taskRuntime.stopAll() }
             resumed.loadSideTasks()
+            guard let legacyResult = resumed.work.view(legacy)?.selected else {
+                throw AppError.message("Missing migrated deadline")
+            }
+            try check(resumed.work.view(legacy)?.closed == true && resumed.work.view(legacyTimer)?.closed == true
+                      && resumed.taskRuntime.receipts[legacyResult] == nil
+                      && !resumed.listedTasks.contains { $0.id == legacy || $0.id == legacyTimer }
+                      && resumed.restoreHistoryTask(legacyTimer, showCard: false)
+                      && resumed.timerEntries.contains { $0.id == legacyTimer && $0.deadline == nil && $0.remaining > 0 },
+                      "Previously hidden cards migrate to closed, with their countdown paused and no active scheduler")
+            resumed.closeTask(legacyTimer)
             for _ in 0..<100 where !resumed.reminders.contains(where: { $0.owner == away }) {
                 try await Task.sleep(for: .milliseconds(10))
             }
             let late = resumed.reminders.filter { $0.owner == away }
-            try check(late.count == 1 && late.first?.persistence == .persistent && resumed.work.view(away)?.hidden == true,
-                      "A hidden generated deadline that passes while Orvlet is closed raises one persistent alarm on return")
+            try check(late.count == 1 && late.first?.persistence == .persistent && resumed.visibleTasks.contains { $0.id == away },
+                      "A folded deadline that passes while Ferrila is closed raises one persistent alarm on return")
             resumed.taskRuntime.stopAll()
             let again = isolatedModel()
             defer { again.taskRuntime.stopAll() }
@@ -271,9 +297,9 @@
             func addCondition() throws -> UUID {
                 let id = UUID()
                 var surface = TaskSurface(title: "Pickup", markup: markup, fields: [], actions: [], state: ["value": "1"])
-                surface.reminder = .init(key: "value", condition: .atLeast, value: "2", message: "Ready", persistence: .persistent)
+                surface.reminder = .init(key: "value", condition: .atLeast, value: "2", message: "Ready", delivery: .whileCondition)
                 try acknowledged.commitTaskSurface(surface, id: id, ticket: nil)
-                acknowledged.dismissTask(id)
+                acknowledged.collapse()
                 return id
             }
             func update(_ model: AppModel, _ owner: UUID, to value: String, project: Bool = true) throws {
@@ -293,7 +319,7 @@
                   var edited = acknowledged.work.view(replaced) else { throw AppError.message("Missing pending condition reminders") }
             try update(acknowledged, active, to: "3", project: false)
             try update(acknowledged, cleared, to: "1", project: false)
-            edited.reminder = .init(key: "value", condition: .atLeast, value: "1", message: "Group ready", persistence: .persistent)
+            edited.reminder = .init(key: "value", condition: .atLeast, value: "1", message: "Group ready", delivery: .whileCondition)
             try acknowledged.work.putView(edited)
             let conditionRestore = isolatedModel()
             defer { conditionRestore.taskRuntime.stopAll() }
@@ -324,7 +350,7 @@
             guard var view = confirmed.work.view(decorated), let index = confirmed.sideTasks.firstIndex(where: { $0.id == decorated })
             else { throw AppError.message("Missing native countdown fixture") }
             view.reminder = .init(key: "remainingSeconds", condition: .equals, value: "0", message: "Pour the tea",
-                                  intensity: .strong, persistence: .brief)
+                                  intensity: .strong, delivery: .brief)
             try confirmed.work.putView(view)
             try confirmed.projectWorkView(decorated)
             confirmed.settings.alarmSound = .tink

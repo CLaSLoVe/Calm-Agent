@@ -3,6 +3,166 @@
 
     @MainActor
     enum RequestBoundaryCheck {
+        static func capabilityChoices() async throws -> [String] {
+            var checks: [String] = []
+            func check(_ ok: Bool, _ name: String) throws {
+                guard ok else { throw AppError.message(name) }
+                checks.append(name)
+            }
+            var chain = RequestObservations()
+            let firstRun = RequestObservations.Calculation(result:["quantity":13],sourceValues:nil,sourceNotes:"")
+            try chain.retainCalculation(firstRun)
+            let firstSample = try chain.retain(.init(url:"https://example.org/seed",checked:Date(),response:["value":5]))
+            for n in 1...25 {
+                _ = try chain.retain(.init(url:"https://example.org/step/\(n)",checked:Date(),response:["value":n]))
+                try chain.retainCalculation(.init(result:["index":n],sourceValues:nil,sourceNotes:""))
+            }
+            let retained = try chain.workerInput(["runBindings":[["name":"seed","run_id":firstRun.id,"pointer":"/quantity"]]])
+            try check(chain.sample(firstSample) != nil && retained.values["seed"] as? Int == 13,
+                      "Long interleaved observation and computation chains retain their first references")
+            let weekly = TaskRuntimeSpec(sources:[],refresh:TaskRefresh(code:"return {state:{sample:1}}",intervalSeconds:604800,outputKeys:["sample"]))
+            _ = try weekly.validated(fields:[],at:Date())
+            try check(TaskRefresh.networkInterval.contains(604800) && !TaskRefresh.networkInterval.contains(14) &&
+                !TaskRefresh.localInterval.contains(.infinity),"Weekly schedules share a timer-safe boundary and retain network quotas")
+            let tabular = WorkflowOutput(filename:"sample.tsv",data:Data("a\tb\n1\t2".utf8))
+            try tabular.verifyPreview()
+            try check(!WorkFile.supportsText("command") && !WorkFile.supportsText("../tsv") && !WorkFile.supportsText("html"),
+                      "Declared delimited text previews without admitting commands, paths or active documents")
+            let criteria = (1...12).map { "Preserve requested field \($0)" } + [String(repeating: "文", count: 300)]
+            for target in [nil, "t0"] as [String?] {
+                let schema = CommandDecision.schema(for: [.task])
+                let function = schema["function"] as! [String: Any]
+                var payload: [String: Any] = ["action": "task","deliveries":[["result": "Requested tool", "evidence": "project", "target": "new"]], "criteria": criteria]
+                payload["target"] = target
+                try ToolContract.validate(payload, schema: function["parameters"] as! [String: Any])
+                let parsed = try JSONDecoder().decode(CommandDecision.self, from: JSONSerialization.data(withJSONObject: payload))
+                try parsed.validate()
+                try check(parsed.target == target && parsed.criteria == criteria, "New and existing work preserve every clause, including long requirements")
+            }
+            for invalid in [[], ["  "], [String(repeating: "文", count: 9000)]] {
+                let parsed = CommandDecision(action: .task, criteria: invalid)
+                try check((try? parsed.validate()) == nil, "Empty or oversized criteria stop before execution without truncation")
+            }
+            let suite = FreshExperiment.newSuite()
+            let defaults = UserDefaults(suiteName: suite)!
+            let model = AppModel(defaults: defaults)
+            model.isLiveTest = true
+            model.persistHistory = false
+            defer {
+                model.taskClock?.invalidate()
+                model.taskRuntime.stopAll()
+                model.browser.dispose()
+                defaults.removePersistentDomain(forName: suite)
+            }
+            try await checkHistory(model)
+            checks.append("Archived observations resolve within this request and unavailable receipts stay intact")
+            let sourceIntent = RequestIntent(kind: .general, route: .web)
+            let discovery = AgentController(model: model)
+            let selected = try await discovery.execute("load_tools", [
+                "family": "present_ui", "additionalFamilies": ["inspect_api", "run_code", "control_media", "control_task"]
+            ])
+            try check(selected["tools"] as? [String] == ["inspect_api", "present_ui", "run_code"],
+                "Individual tools compose across domains without permission to control unrelated tasks or media")
+            let picked = discovery.offeredTools(for: sourceIntent).compactMap { $0["function"] as? [String: Any] }
+            let layout = picked.first { $0["name"] as? String == "present_ui" }
+            let parameters = layout?["parameters"] as? [String: Any]
+            let choices = parameters?["properties"] as? [String: Any]
+            try check(choices?["markup"] != nil && choices?["form"] != nil && choices?["workflow"] != nil
+                && !picked.contains(where: { $0["name"] as? String == "write_document" }),
+                "A generated interface can select its layout immediately and does not load an unrelated file writer")
+            let before = discovery.loadedToolFamilies
+            do {
+                _ = try await discovery.execute("load_tools", ["family": "web", "additionalFamilies": ["restore"]])
+                throw AppError.message("Unscoped history restoration must not be loadable")
+            } catch let error as ToolArgumentError {
+                try check(error.path == "$.additionalFamilies[0]", "A non-loadable tool is identified before dispatch")
+            }
+            try check(discovery.loadedToolFamilies == before, "A rejected selection leaves the loaded capability set unchanged")
+            model.settings.main.vision = true
+            let browser = try await discovery.execute("load_tools", ["family": "web"])
+            let web = Set(browser["tools"] as? [String] ?? [])
+            try check(web.contains("observe") && !web.contains("screenshot")
+                && (browser["unavailable"] as? [String: String])?["screenshot"] != nil,
+                "A vision-capable model gets an actionable explanation for a missing browser executor")
+            let plain = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".weave")
+            let binary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".md")
+            defer {
+                try? FileManager.default.removeItem(at:plain)
+                try? FileManager.default.removeItem(at:binary)
+                try? FileManager.default.removeItem(at:model.attachmentStore.directory)
+            }
+            let first = UUID(), second = UUID()
+            let seed = Int.random(in:10...900)
+            try Data(String(seed).utf8).write(to:plain)
+            try Data([65,0,66]).write(to:binary)
+            try model.importAttachments([plain,binary],to:first)
+            let originals = model.attachments(for:first)
+            let texts = model.textAttachments(originals)
+            try check(texts.count == 1 && texts.values.first == String(seed) && originals.last?.textHandle == nil,
+                      "Text handles use actual UTF-8 content and reject NUL even behind a permitted suffix")
+            try model.copyAttachments(originals,from:first,to:second)
+            let copies = model.attachments(for:second)
+            try check(copies.map(\.name) == originals.map(\.name) && Set(copies.map(\.id)).isDisjoint(with:originals.map(\.id)),
+                      "A cross-card attachment grant copies independently owned bytes in order")
+            for item in copies { model.removeAttachment(item,from:second) }
+            try check(model.textAttachments(originals) == texts && model.attachments(for:second).isEmpty,
+                      "Deleting a destination tray does not delete the original inputs")
+            let packet: [String:Any] = ["files":texts,"sources":["selection":"5","document":"6"]]
+            let result = try await model.taskCode.document(code:"return {content:String(+Object.values(input.files)[0]+ +input.sources.selection * +input.sources.document)}",input:packet)
+            try check(result["content"] as? String == String(seed+30), "The local worker composes two original source handles and a private text attachment")
+            let partial = try? await model.taskCode.document(code:"return {content:Object.values(input.files)[0]+input.sources.selection}",input:packet)
+            try check(partial == nil,"Ignoring a requested document cannot pass the source-read check")
+            let repeated = CommandDecision(action:.task,source:.selection,additionalSources:[.selection],criteria:["Combine"])
+            try check((try? repeated.validate()) == nil,"A duplicate source handle is rejected before disclosure")
+            return checks
+        }
+
+        private static func checkHistory(_ model: AppModel) async throws {
+            let agent = AgentController(model: model)
+            let text = String(repeating: "明月", count: 1800) + "tail"
+            let url = "https://example.org/edition"
+            let handle = try agent.observations.retain(.init(url: url, checked: Date(), response: ["url": url, "text": text], isPublicDocument: true))
+            let query: [String: Any] = ["observation": handle, "offset": 10]
+            let document = try await agent.executeDataTool("read_public", query, revision: agent.steeringRevision)
+            let value = RequestObservations.Calculation(result: ["title": text], sourceValues: nil, sourceNotes: "")
+            try agent.observations.retainCalculation(value)
+            let api = try agent.observations.retain(.init(url: url, checked: Date(), response: ["notes": text]))
+            let documents = JSONText.encode(["documents": [document, ["error": "unchanged"]]])
+            let output = JSONText.encode(["run_id": value.id, "verified": true, "result": value.result])
+            let data = JSONText.encode(["observation": api, "data": ["notes": text]])
+            let history: [AgentHistory.Message] = [
+                ["role": "assistant", "tool_calls": ["read_public", "run_code", "inspect_api"].map { ["id": $0, "function": ["name": $0]] as [String: Any] }],
+                ["role": "tool", "tool_call_id": "read_public", "content": documents],
+                ["role": "tool", "tool_call_id": "run_code", "content": output],
+                ["role": "tool", "tool_call_id": "inspect_api", "content": data],
+                ["role": "user", "content": "Use the first edition."],
+                ["role": "assistant", "tool_calls": [["id": "last", "function": ["name": "run_code"]]]],
+                ["role": "tool", "tool_call_id": "last", "content": output]
+            ]
+            let readers: Set<String> = ["read_public", "run_code"]
+            let view = AgentHistory.referencing(history, observations: agent.observations, readers: readers)
+            func packet(_ index: Int) throws -> AgentHistory.Message {
+                try JSONSerialization.jsonObject(with: Data((view[index]["content"] as? String ?? "").utf8)) as? AgentHistory.Message ?? [:]
+            }
+            let results = try packet(1)["documents"] as? [AgentHistory.Message]
+            let run = try packet(2), sample = try packet(3)
+            guard let ref = results?.first, ref["observation"] as? String == handle,
+                  results?.last?["error"] as? String == "unchanged", run["verified"] as? Bool == true,
+                  let offset = ref["offset"] as? Int, let binding = run["runBindings"], let source = sample["bindings"],
+                  view[4]["content"] as? String == "Use the first edition.", view.last?["content"] as? String == output,
+                  !JSONText.encode(Array(view.prefix(4))).contains("tail"),
+                  JSONText.encode(AgentHistory.referencing(history, observations: .init(), readers: readers)) == JSONText.encode(history),
+                  JSONText.encode(AgentHistory.referencing(history, observations: agent.observations, readers: [])) == JSONText.encode(history)
+            else { throw AppError.message("History dropped evidence, exposed stale references or lost recent work") }
+            let replay = try await agent.executeDataTool("read_public", ["observation": handle, "offset": offset], revision: agent.steeringRevision)
+            let prior = try agent.observations.workerInput(["runBindings": binding])
+            let original = try agent.observations.workerInput(["bindings": source])
+            guard JSONText.encode(replay) == JSONText.encode(document),
+                  (prior.values["saved"] as? [String: String])?["title"] == text,
+                  (original.values["saved"] as? [String: String])?["notes"] == text
+            else { throw AppError.message("Projected history could not reopen the exact original data") }
+        }
+
         static func run() async throws -> [String] {
             var checks: [String] = []
             func check(_ ok: Bool, _ name: String) throws {
@@ -54,7 +214,7 @@
                     ],
                 ], "query_api", path: "$.source.fields")
             try rejects(["url": 7], "navigate", path: "$.url")
-            try rejects(["seconds": true, "title": "Timer"], "timer_start", path: "$.seconds")
+            try rejects(["seconds": true, "title": "Timer", "authorization":"requested"], "timer_start", path: "$.seconds")
             try rejects(["id": "method", "state": ["private-key-name": 42]], "reuse_saved_ui", path: "$.state.*")
             try ToolContract.validate("reuse_saved_ui", ["id": "method", "state": ["amount": "42"]])
             checks.append("Dynamic saved-method inputs retain their typed contract")

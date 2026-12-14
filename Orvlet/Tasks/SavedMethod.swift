@@ -1,8 +1,6 @@
 import CryptoKit
 import Foundation
 
-/// Shared method identity and input contracts. Storage, planning and fast routing
-/// use the same definition without depending on a model-specific classifier.
 @MainActor
 enum SavedMethod {
     static func digest<T: Encodable>(_ value: T) -> String {
@@ -11,17 +9,29 @@ enum SavedMethod {
         guard let data = try? encoder.encode(value) else { return "" }
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
-    static func signature(_ surface: TaskSurface?) -> String {
-        guard var surface else { return "" }
-        surface.title = ""
-        // Measured content height belongs to the rendered instance, not the method.
-        surface.markup.height = 0
+    static func definition(_ original: TaskSurface) -> TaskSurface {
+        var surface = original.excludingJournalPresentation
         surface.state = [:]
         surface.runID = nil
         if var api = surface.apiData {
             api.inputs = api.inputs?.mapValues { _ in "" }
             surface.apiData = api
         }
+        if var runtime = surface.runtime {
+            for index in runtime.sources.indices where runtime.sources[index].kind == .elapsed || runtime.sources[index].duration != nil {
+                runtime.sources[index].anchor = nil
+            }
+            runtime.refresh?.initialValues = nil
+            surface.runtime = runtime
+        }
+        return surface
+    }
+
+    static func signature(_ original: TaskSurface?) -> String {
+        guard let original else { return "" }
+        var surface = definition(original)
+        surface.title = ""
+        surface.markup.height = 0
         return digest(surface)
     }
     static func matches(_ text: String, pattern: String, group: Int = 0) -> [String] {
@@ -63,7 +73,6 @@ enum SavedMethod {
     }
 }
 
-/// A selection and fresh arguments, not a second generated implementation.
 struct SavedMethodInvocation: Codable {
     var id: String
     var state: [String: String]

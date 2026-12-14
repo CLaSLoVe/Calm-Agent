@@ -1,7 +1,5 @@
 import Foundation
 
-/// Public intent -> private executable recipe. Only this compiler owns state keys,
-/// control wiring, output contracts, calculation envelopes and the two card views.
 @MainActor
 enum DataToolPlan {
     static let schema = ToolSchema.function("build_data_tool",
@@ -31,7 +29,7 @@ enum DataToolPlan {
                 "decimals":["type":"integer","minimum":0,"maximum":8],
             ],"required":["label"]]],
             "updatedAt":["type":"string","description":"Optional pointer to the source's publication/update timestamp. Standard timestamp formats are parsed by the host."],
-            "refreshSeconds":["type":"number","minimum":15,"maximum":86400],
+            "refreshSeconds":["type":"number","minimum":15,"maximum":TaskRefresh.longestInterval],
             "reminder": CardReminderRule.schema(forKeyDescription: "A named binding or computed output (result0, result1, …). Set refreshSeconds to observe changes in the background."),
             "complete":["type":"boolean"],
         ], required:["source","title","bindings","results"])
@@ -142,8 +140,6 @@ enum DataToolPlan {
         let measuredPointers = Set(results.compactMap { $0["value"] as? String }.map(canonicalPointer))
         let identityPointers = Set(parameters.values.compactMap { $0["verifyAt"] as? String }.map(canonicalPointer))
         for (pointer,expected) in (plan["verify"] as? [String:String] ?? [:]).sorted(by:{$0.key < $1.key}) {
-            // A value selected for display is not an invariant of every future
-            // record. Parameter identity checks remain enforced independently.
             let path = canonicalPointer(pointer)
             if changingRecord, measuredPointers.contains(path), !identityPointers.contains(path),
                 !inputNames.contains(where:{ expected.contains("{" + $0 + "}") }) { continue }
@@ -217,7 +213,6 @@ enum DataToolPlan {
         if let binding = results.first?["value"] as? String, let pointer = bindings[binding] {
             spec.primarySourcePointer = canonicalPointer(pointer)
         }
-        // Never treat a different endpoint as the observed response.
         let observed = URLComponents(string:sample.url)
         let requestPath = String(request.split(separator:"?",maxSplits:1,omittingEmptySubsequences:false)[0])
         spec.pathParameters = inputNames.compactMap { name in
@@ -232,7 +227,6 @@ enum DataToolPlan {
             observed?.port == expanded?.port, observed?.percentEncodedPath == expanded?.percentEncodedPath, query(observed) == query(expanded) else {
             throw issue("$.url","initial parameters must reproduce the inspected request")
         }
-        // Parameter-based units are host-owned display values, not claims of source evidence.
         spec = try spec.validated()
         return spec
     }

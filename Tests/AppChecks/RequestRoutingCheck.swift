@@ -29,19 +29,18 @@
                 && candidates.last?["operations"] == nil && !JSONText.encode(routes.state).contains("old-private-value")
                 && AgentController.placementContext(tool)["operations"] == "convert, change Amount",
                 "Both routers see the converter's editable input without sending its saved value or treating a snapshot as editable", &checks)
-            let defaultsByID = JevRequestTriage.continuationDefaults(model.sideTasks, preferred: other.id)
-            try StateMachineCheck.require(defaultsByID[tool.id] == tool.id && defaultsByID[other.id] == other.id,
+            try StateMachineCheck.require(routes.routes.isSuperset(of: ["task_0", "task_1", "task_2"]),
                 "Separately retained tools built from the same recipe keep distinct routing identities", &checks)
-            for (target, independent, expectedOwner) in [(tool.id, false, tool.id as UUID?), (other.id, true, nil), (fixed.id, false, nil)] {
+            for target in [tool.id, other.id, fixed.id] {
                 let agent = AgentController(model: model)
-                // A missing placement endpoint exercises recovery without contacting a service.
-                agent.requestEndpoint = Endpoint()
+                agent.placementCompletionOverride = { _ in throw URLError(.timedOut) }
                 agent.preparedRequest = PreparedRequest(text: input,
-                    triage: RequestTriage(capability: .workspace, target: target, routeKnown: true, additionalInstance: independent),
+                    triage: RequestTriage(capability: .workspace, target: target, routeKnown: true),
                     model: model)
-                let route = try await agent.understand(input, clarification: nil, key: "", allowFast: false)
-                try StateMachineCheck.require(route.targetTaskID == expectedOwner?.uuidString,
-                    "Placement fallback " + (expectedOwner == nil ? "preserves " : "reuses ") + model.sideTasks.first(where: { $0.id == target })!.title, &checks)
+                var unavailable = false
+                do { _ = try await agent.understand(input, key: "", allowFast: false) }
+                catch { unavailable = true }
+                try StateMachineCheck.require(unavailable, "A failed placement cannot authorize operating the suggested tool", &checks)
             }
             model.beginAmbientRequest("Play the first source")
             let redirected = model.agent
@@ -65,12 +64,95 @@
             let packet = PreparedRequest(text: another, triage: RequestTriage(capability: .workspace,
                 routeKnown: true, additionalInstance: true, referenceTaskID: tool.id), model: model)
             router.preparedRequest = packet
-            let extra = try await router.understand(another, clarification: nil, key: "", allowFast: false)
-            try StateMachineCheck.require(extra.targetTaskID == nil && extra.referenceTaskID == tool.id,
-                "When placement is unavailable, a separate instance keeps the identified source even with other cards on the shelf", &checks)
-            let independent = try await router.understand("明天会下雨吗", clarification: nil, key: "", allowFast: false)
-            try StateMachineCheck.require(independent.targetTaskID == nil && independent.referenceTaskID == nil,
-                "An unrelated request never inherits the last shelf item after a placement failure", &checks)
+            router.placementCompletionOverride = { _ in throw URLError(.notConnectedToInternet) }
+            for message in [another, "明天会下雨吗"] {
+                var unavailable = false
+                do { _ = try await router.understand(message, key: "", allowFast: false) }
+                catch { unavailable = true }
+                try StateMachineCheck.require(unavailable, "Offline placement fails without choosing a target or reference", &checks)
+            }
+            let batch = "Show the unit on every current converter."
+            func proposal(_ includesExisting: Bool, matches: [String: Bool], future: String? = nil, single: Bool = false) -> [String: Any] {
+                var edit: [String: Any] = ["includesExisting": includesExisting, "matches": matches, "singleCard": single]
+                if future != nil {
+                    edit["futureRule"] = ["subject": "converters", "instruction": "Show the unit."]
+                }
+                return ["content": JSONText.encode(["layout": "edit_scope", "editScope": edit])]
+            }
+            router.placementCompletionOverride = { _ in proposal(true, matches: ["c0": true, "c1": true, "c2": false]) }
+            let fresh = RequestRun(model: model, forceNewTask: true)
+            let grouped = try await RequestRun.$current.withValue(fresh) {
+                try await router.understand(batch, key: "", allowFast: false)
+            }
+            try StateMachineCheck.require(grouped.cardEditScope?.targetIDs == [tool.id, other.id] && grouped.targetTaskID == nil,
+                "A fresh conversation can authorize an edit to all matching existing cards without adopting a single owner", &checks)
+            let question = "Show the current rate"
+            router.placementCompletionOverride = { _ in ["content": JSONText.encode([
+                "layout": "answer", "nextUse": "discuss",
+                "context": [], "members": [], "method": "none"
+            ])] }
+            let ordinary = try await RequestRun.$current.withValue(fresh) {
+                try await router.understand(question, key: "", allowFast: false)
+            }
+            try StateMachineCheck.require(ordinary.cardEditScope == nil && ordinary.targetTaskID == nil
+                && ordinary.placement?.layout == .answer,
+                "A fresh request honors a model-selected answer without requiring a question mark or text-only wording", &checks)
+            let standing = "Use units on future converters."
+            router.placementCompletionOverride = { _ in proposal(false, matches: ["c0": false, "c1": false, "c2": false], future: standing) }
+            let future = try await router.understand(standing, key: "", allowFast: false)
+            try StateMachineCheck.require(future.cardEditScope?.includesExisting == false && future.cardEditScope?.targetIDs.isEmpty == true
+                && future.cardEditScope?.futureRule?.subject == "converters",
+                "A future-only preference authorizes no existing-card writes", &checks)
+            let one = "Show units only on the second converter."
+            router.placementCompletionOverride = { _ in proposal(true, matches: ["c0": false, "c1": true, "c2": false], single: true) }
+            let single = try await router.understand(one, key: "", allowFast: false)
+            try StateMachineCheck.require(single.cardEditScope == nil && single.targetTaskID == other.id.uuidString
+                && single.placement?.layout == .existing,
+                "A verified one-off edit uses the named card's normal editing path", &checks)
+            var playing = SideTask(kind: .web, title: "Background music")
+            playing.playing = true
+            let interrupted = SideTask(kind: .web, title: "The track that did not start")
+            model.recordTaskEvent(interrupted.id, "play failed")
+            model.recordTaskEvent(playing.id, "play verified")
+            model.recordTaskEvent(UUID(), "interacted")
+            let events = model.routingEvents()
+            try StateMachineCheck.require(events[interrupted.id]?.count == 1 && events[playing.id]?.count == 1,
+                "Recent outcomes remain attached to their individual players", &checks)
+            guard let available = DecisionCardEdit(cards: [tool, other, fixed], reference: other.id) else {
+                throw AppError.message("Missing candidate cards for the Decision edit fixture")
+            }
+            let scores = ["future": 0.01, "single": 0.01, "group": 0.99, "c0": 0.98, "c1": 0.99, "c2": 0.01]
+            let fastScope = available.intent(for: "让它们都带上单位吧", scores: scores)
+            try StateMachineCheck.require(fastScope?.cardEditScope?.targetIDs == [tool.id, other.id]
+                && fastScope?.cardEditScope?.futureRule == nil && fastScope?.referenceTaskID == other.id,
+                "A confident Decision edit covers both matching current cards and retains its conversation", &checks)
+            let oneDecision = available.intent(for: one, scores: ["future": 0.01, "single": 0.99, "group": 0.01, "c0": 0.01, "c1": 0.99, "c2": 0.01])
+            try StateMachineCheck.require(oneDecision?.targetTaskID == other.id.uuidString && oneDecision?.placement?.layout == .existing,
+                "A current-only one-card Decision edit uses ordinary card editing", &checks)
+            for incomplete in [scores.filter { $0.key != "c2" }, scores.merging(["c2": 0.5]) { $1 },
+                               scores.merging(["future": 0.99]) { $1 }, scores.merging(["group": 0.1]) { $1 }, scores.merging(["single": 0.99]) { $1 }] {
+                try StateMachineCheck.require(available.intent(for: batch, scores: incomplete) == nil,
+                    "An incomplete, uncertain or conflicting Decision cannot select an edit destination", &checks)
+            }
+            var privateCard = fixed
+            privateCard.title = "Private account statement"
+            let publicState = JSONText.encode(available.state(for: batch))
+            try StateMachineCheck.require(!publicState.contains(tool.id.uuidString) && !publicState.contains("old-private-value")
+                && DecisionCardEdit(cards: [tool, privateCard], reference: nil) == nil
+                && DecisionCardEdit(cards: Array(repeating: tool, count: 13), reference: nil) == nil,
+                "Decision receives labels and local handles only and never decides a partially eligible shelf", &checks)
+            for invalid in [proposal(true, matches: ["c0": true]), proposal(false, matches: ["c0": true, "c1": false, "c2": false], future: standing)] {
+                var attempts = 0
+                router.placementCompletionOverride = { _ in
+                    attempts += 1
+                    if attempts == 1 { return invalid }
+                    return ["content": JSONText.encode(["layout": "existing", "context": ["c0"], "nextUse": "observe"])]
+                }
+                var rejected = false
+                do { _ = try await router.understand(batch + " " + standing, key: "", allowFast: false) }
+                catch is UnresolvedCardEditScope { rejected = true }
+                try StateMachineCheck.require(rejected, "A partial or unauthorized edit scope cannot recover by rewriting just the first card", &checks)
+            }
             model.sideTasks[0].sourceURL = "https://example.org/replaced"
             try StateMachineCheck.require(!packet.usable(text: another, explicit: nil, model: model),
                 "A queued follow-up discards its route when its read-only source has changed", &checks)
@@ -98,9 +180,6 @@
                 RequestIntent(kind: .timer).allows("timer_start")
                     && !RequestIntent(kind: .timer).allows("calendar_create"),
                 "An AI countdown interpretation has its own native capability")
-            try check(
-                AppModel.timerSeconds(notice) == nil,
-                "The optional exact-command timer shortcut does not consume an event notice")
             let wire: [String: Any] = [
                 "tool_calls": [
                     [
@@ -126,7 +205,6 @@
                 [
                     "kind": ["type": "string"], "answer": ["type": "string"],
                     "playbackIntent": ["type": "string"], "timerSeconds": ["type": "number"],
-                    "timerEvidence": ["type": "string"],
                 ], required: ["kind"])
             var jsonCalls = 0
             let jsonIntent = try await RequestIntent.interpret("Explain photosynthesis", messages: [], schema: schema) {
@@ -183,7 +261,7 @@
                 attempts == 2 && recovered.playbackIntent == "play",
                 "A missing tool call recovers the music request without asking the user to repeat it")
             for content in [
-                "Sure, playing now", "{\"kind\":\"timer\",\"timerSeconds\":60,\"timerEvidence\":\"one minute\"}",
+                "Sure, playing now", "{\"kind\":\"timer\",\"timerSeconds\":60}",
             ] {
                 var rejected = false
                 var count = 0
@@ -257,7 +335,7 @@
                         tool("navigate", ["url": "https://example.com/room"]),
                     ])
                 }
-                return response([tool("calendar_clarify", ["fields": ["timeZone"]])])
+                return response([tool("finish", ["outcome":"needs_input","reply":"Which time zone?", "options": [["title":"Local","detail":"Use my current time zone"]]])])
             }
             guard let clarificationID = model.sideTasks.last?.id else {
                 throw AppError.message("Missing saved clarification task")
@@ -300,8 +378,8 @@
                 } catch { bridgeRejected = true }
                 try check(bridgeRejected, "The bridge cannot borrow an active human request to start native tasks")
                 return response([
-                    tool("timer_start", ["seconds": 600, "title": "Example timer"]),
-                    tool("timer_start", ["seconds": 600, "title": "Duplicate timer"]),
+                    tool("timer_start", ["seconds": 600, "title": "Example timer", "authorization":"requested"]),
+                    tool("timer_start", ["seconds": 600, "title": "Duplicate timer", "authorization":"requested"]),
                     tool("finish", ["outcome": "answer", "reply": "Overwritten"]),
                 ])
             }
@@ -386,7 +464,7 @@
                         let prepared = await model.prepareFastRequest(item.0, explicit: nil)
                         model.agent.preparedRequest = prepared
                         let intent = try await model.agent.understand(
-                            item.0, clarification: nil, key: key, globalRouting: true)
+                            item.0, key: key, globalRouting: true)
                         let correct = intent.targetTaskID.flatMap(UUID.init(uuidString:)) == item.1
                         Diagnostics.record(
                             "ownership_probe",
@@ -402,7 +480,7 @@
                         text: "明天香港天气", triage: RequestTriage(capability: .data, target: currency.id, routeKnown: true),
                         model: model)
                     let corrected = try await model.agent.understand(
-                        "明天香港天气", clarification: nil, key: key, globalRouting: true)
+                        "明天香港天气", key: key, globalRouting: true)
                     guard corrected.targetTaskID == weather.id.uuidString else {
                         throw AppError.message("Main model could not correct a wrong Jev target")
                     }
@@ -422,7 +500,7 @@
                     ]
                     for item in unseen {
                         let intent = try await model.agent.understand(
-                            item.0, clarification: nil, key: key, globalRouting: true)
+                            item.0, key: key, globalRouting: true)
                         let correct = intent.targetTaskID.flatMap(UUID.init(uuidString:)) == item.1
                         report(["request": item.0, "correct": correct, "unseenFunction": true])
                         guard correct else { throw AppError.message("Wrong owner for unseen function: " + item.0) }
@@ -466,12 +544,12 @@
                 ]
                 for (prompt, action, target) in cases {
                     let intent = try await model.agent.understand(
-                        prompt, clarification: nil, key: key, globalRouting: true)
+                        prompt, key: key, globalRouting: true)
                     guard intent.taskAction == action, intent.targetTaskID.flatMap(UUID.init(uuidString:)) == target
                     else { throw AppError.message("Incorrect lifecycle or conversation routing") }
                 }
                 let looping = try await model.agent.understand(
-                    "DREAM FUNK 能不能单曲循环", clarification: nil, key: key, globalRouting: true)
+                    "DREAM FUNK 能不能单曲循环", key: key, globalRouting: true)
                 guard looping.mediaSetting == "loop", looping.playbackIntent != "play",
                     looping.targetTaskID == music.id.uuidString
                 else { throw AppError.message("Repeat must be interpreted as a setting, not restarting playback") }
@@ -482,7 +560,7 @@
                 model.appendMessage("香港天气已打开。", isUser: false, taskID: weather.id)
                 for (prompt, target) in [("我现在想看北京天气", Optional(weather.id)), ("再开一个北京天气，和香港并排看", nil)] {
                     let intent = try await model.agent.understand(
-                        prompt, clarification: nil, key: key, globalRouting: true)
+                        prompt, key: key, globalRouting: true)
                     guard intent.targetTaskID.flatMap(UUID.init(uuidString:)) == target, !intent.presentationOnly,
                         intent.requiresFreshData
                     else {
@@ -494,7 +572,7 @@
                 secondMusic.listening = true
                 model.sideTasks.append(secondMusic)
                 let recentMusic = try await model.agent.understand(
-                    "我想听古典音乐了", clarification: nil, key: key, globalRouting: true)
+                    "我想听古典音乐了", key: key, globalRouting: true)
                 guard recentMusic.targetTaskID == music.id.uuidString else {
                     throw AppError.message("Currently playing task must disambiguate a content replacement")
                 }

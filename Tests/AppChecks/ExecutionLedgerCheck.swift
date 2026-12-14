@@ -19,7 +19,7 @@
             defer { model.browser.dispose() }
             var decisions = 0
             model.agent.interpretationOverride = { _ in RequestIntent(kind: .general) }
-            let timerInput: [String: Any] = ["seconds": 60, "title": "Timer", "request_evidence": "one minute"]
+            let timerInput: [String: Any] = ["seconds": 60, "title": "Timer", "authorization": "requested", "complete": true]
             model.agent.completionOverride = { _ in
                 decisions += 1
                 if decisions == 1 {
@@ -29,7 +29,7 @@
             }
             _ = try await model.agent.run("Start a one minute timer")
             try check(decisions == 2 && model.sideTasks.filter { $0.kind == .timer }.count == 1,
-                "A verified timer completes without a further model round")
+                "An explicitly final verified timer completes without a further model round")
             let ledger = model.agent.executionLedger
             model.agent.nativeRequestActive = true
             _ = try await model.agent.execute("timer_start", timerInput)
@@ -45,10 +45,13 @@
             model.agent.nativeRequestActive = true
             model.agent.activeTaskID = timer.id
             model.agent.executionLedger = RequestExecutionLedger()
-            model.agent.executionLedger.configure(goals: ["Pause", "Resume"])
+            try model.agent.executionLedger.declare([.init(result:"Pause",evidence:.effect),.init(result:"Resume",evidence:.effect)])
             _ = try await model.agent.execute("control_task", ["operation": "pause"], goal: 0)
             _ = try await model.agent.execute("control_task", ["operation": "resume"], goal: 1)
-            _ = try await model.agent.execute("control_task", ["operation": "pause"], goal: 1)
+            do {
+                _ = try await model.agent.execute("control_task", ["operation": "pause"], goal: 1)
+                throw PipelineFailure.execution
+            } catch let error as ToolArgumentError where error.path == "$.goal" {}
             try check(model.agent.executionLedger.complete && model.sideTasks.first(where: { $0.id == timer.id })?.deadline != nil,
                 "Each goal retains its own receipt and rejects replay even under changed arguments")
             model.finishAmbientRequest()
@@ -72,7 +75,7 @@
                 "Separate integration commands do not inherit another request's deduplication ledger")
 
             let pending = RequestExecutionLedger()
-            pending.configure(goals: ["Change a setting"])
+            try pending.declare([.init(result:"Change a setting",evidence:.effect)])
             model.agent.executionLedger = pending
             pending.uncertainGoals.insert(0)
             var blocked = false

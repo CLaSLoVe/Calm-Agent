@@ -56,30 +56,15 @@ extension AppModel {
             guard task.isMusicSession, let track = MusicTrack.videoID(entry.url) else { return false }
             return track == MusicTrack.videoID(task.sourceURL ?? "")
         }
-        let matches: [SideTask]
-        if let id = entry.taskID {
-            matches = sideTasks.filter { $0.id == id && $0.kind == .web }
-            guard !matches.isEmpty else { return }
-        } else {
-            // Older session records only identified a page by its address.
-            matches = sideTasks.filter { $0.kind == .web && matchesPage($0) }
-            if matches.isEmpty && work.snapshot.artifacts.values.contains(where: {
-                $0.native.map(matchesPage) == true && !work.hasOpenView(for: $0.id)
-            }) { return }
-        }
-        let open = matches.filter { task in
-            guard let view = work.view(task.id) else { return true }
-            return work.artifact(view.selected)?.native?.id == task.id && work.hasOpenView(for: view.selected)
-        }
-        if let owner = open.first {
-            guard open.count == 1, matchesPage(owner) else { return }
-        } else if !matches.isEmpty {
-            return
+        guard let id = entry.taskID,
+              let owner = sideTasks.first(where: { $0.id == id && $0.kind == .web }),
+              matchesPage(owner) else { return }
+        if let view = work.view(id) {
+            guard work.artifact(view.selected)?.native?.id == id, work.hasOpenView(for: view.selected) else { return }
         }
         let play = settings.resumePlaybackOnLaunch && entry.wasPlaying && entry.isMedia
         if !play && (usesNativeBrowser || (entry.isMedia && playbackSources.avoids(entry.url))) {
-            // The saved card is enough until the user opens or operates its source.
-            var task = open.first ?? SideTask(id: entry.taskID ?? UUID(), kind: .web, title: entry.title)
+            var task = owner
             task.sourceURL = entry.url
             task.hidden = false
             task.playing = false
@@ -91,17 +76,14 @@ extension AppModel {
             task.status = task.isMediaTask ? "Paused" : "Resume page"
             if let index = sideTasks.firstIndex(where: { $0.id == task.id }) { sideTasks[index] = task }
             else { sideTasks.append(task) }
-            var saved = entry
-            saved.taskID = task.id
-            dormantLaunchSession = saved
+            dormantLaunchSession = entry
             selectedTaskID = task.id
-            persistSideTasks()
+            commitNativeChanges()
             reconcileTasks()
             return
         }
-        if let id = open.first?.id, browser.id != id {
-            browser.dispose()
-            browser = BrowserController(model: self, id: id)
+        if browser.id != id {
+            browserSessions.replaceActive(id: id)
             browserRevision += 1
         }
         restoreSession(entry, play: play)
@@ -151,7 +133,7 @@ extension AppModel {
         webURL = entry.url
         webTitle = entry.title
         surface = .webpage
-        hasCustomSurface = false  // Saved HTML is installed only after live validation.
+        hasCustomSurface = false
         backgroundListening = entry.listening
         progress = entry.position
         volume = entry.volume
@@ -162,7 +144,7 @@ extension AppModel {
         pinned = false
         webExpanded = false
         onResize?(windowSize)
-        let browser = browser  // Restoration never follows a later active-browser switch.
+        let browser = browser
         browser.setRestorationHeld(true)
         restoreTask = Task {
             do {

@@ -31,19 +31,19 @@
             let b = SideTask(kind: .workspace, title: "Other task")
             model.sideTasks = [a, b]
             model.selectedTaskID = b.id
-            model.editInterface(a.id)
+            model.openTaskConversation(a.id)
             try check(
-                model.editingInterfaceID == a.id && model.commandPanelVisible && model.selectedTaskID == b.id,
-                "Interface editing targets the chosen task without switching the active browser or other task")
+                model.conversationTaskID == a.id && model.commandPanelVisible && model.selectedTaskID == b.id,
+                "The conversation targets the chosen task without switching the active browser or other task")
             model.selectedTaskID = b.id
             try check(
-                model.editingInterfaceTask?.id == a.id, "Opening another task cannot retarget the editing conversation")
+                model.conversationTaskID == a.id, "Opening another task cannot retarget the conversation")
             model.selectChat(false)
             try check(
-                model.editingInterfaceID == nil, "Dismissed editing context cannot leak into a later general request")
-            model.editInterface(a.id)
+                model.conversationTaskID == nil, "Dismissed conversation cannot leak into a later general request")
+            model.openTaskConversation(a.id)
             model.selectChat(true)
-            try check(model.editingInterfaceID == nil, "A normal Add entry always starts a general request")
+            try check(model.conversationTaskID == nil, "A normal Add entry always starts a general request")
             model.selectChat(false)
             let markup = CardMarkup(
                 html:

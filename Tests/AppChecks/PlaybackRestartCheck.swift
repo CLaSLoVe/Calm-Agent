@@ -118,7 +118,7 @@
                 for query in ["放 dream funk", "放 Daft Punk 的 Get Lucky"] {
                     _ = try await DeliveryCheck.submit(model, query)
                     guard let task = model.sideTasks.first(where: \.isMediaTask),
-                        let player = model.musicBrowser(task.id)
+                        let player = model.browserSessions.page(task.id)
                     else {
                         throw AppError.message("No music player")
                     }

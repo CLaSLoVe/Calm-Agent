@@ -47,6 +47,15 @@ final class SessionStore {
         entries = Array(entries.prefix(24))
         if let data = try? JSONEncoder().encode(entries) { defaults.set(data, forKey: "sessions.v1") }
     }
+    func removeTasks(_ owners: Set<UUID>) {
+        let remaining = entries.filter { entry in
+            guard let owner = entry.taskID else { return false }
+            return !owners.contains(owner)
+        }
+        guard remaining.count != entries.count, let data = try? JSONEncoder().encode(remaining) else { return }
+        defaults.set(data, forKey: "sessions.v1")
+        entries = remaining
+    }
     func clear() {
         entries = []
         defaults.removeObject(forKey: "sessions.v1")

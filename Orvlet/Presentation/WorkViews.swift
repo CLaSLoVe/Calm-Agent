@@ -5,41 +5,58 @@ extension AppModel {
     func workSurface(_ artifact: WorkArtifact) throws -> TaskSurface {
         let design = work.design(artifact.id)
         if let native = artifact.native {
-            return TaskSurface(title:artifact.title,markup:design?.markup ?? native.presentation,fields:[],actions:artifact.definition.actions,state:native.state)
+            var state = native.state
+            if native.isMediaTask, let issue = musicPlaybackIssue(native.id) {
+                state["status"] = String(issue.prefix(180))
+            }
+            return TaskSurface(title: artifact.title, markup: design?.markup ?? native.presentation,
+                               fields: [], actions: artifact.definition.actions, state: state)
         }
         if var spec = artifact.definition.apiData {
             spec.card = design?.card
-            return try spec.surface(title: artifact.title, state: artifact.values, proposed: design?.markup)
+            return try spec.surface(title: artifact.title, state: artifact.values, proposed: design?.preset == nil ? design?.markup : nil)
         }
         let markup: CardMarkup
         if let saved = design?.markup { markup = saved }
         else {
-            let rows = artifact.values.keys.sorted().prefix(6).map { TaskForm.Output(key: $0, label: $0) }
+            let rows = artifact.values.keys.sorted().map { TaskForm.Output(key: $0, label: $0) }
             guard let first = rows.first else { throw AppError.message("This result has no displayable values yet.") }
             markup = try TaskForm(inputs: [], outputs: rows, buttons: [], compactSubject: artifact.title, compactKey: first.key).markup()
         }
-        return TaskSurface(title: artifact.title, markup: markup, fields: artifact.definition.fields,
+        var surface = TaskSurface(title: artifact.title, markup: markup, fields: artifact.definition.fields,
                            actions: artifact.definition.actions, state: artifact.values,
-                           runtime: artifact.definition.runtime, preset: design?.preset, journal: artifact.definition.journal)
+                           runtime: artifact.definition.runtime, checks: artifact.definition.checks, onCreate: artifact.definition.onCreate, preset: design?.preset, journal: artifact.definition.journal,
+                           attachmentTray: artifact.definition.attachmentTray, fileView: artifact.definition.fileView)
+        surface.boundInputKey = artifact.definition.boundInputKey
+        surface.privateState = artifact.definition.privateState
+        return surface
     }
 
     func surfaceForView(_ view: WorkView) throws -> TaskSurface {
         var surface = try composeWorkView(view)
+        if let app = surface.markup.program, app.sources != nil {
+            surface.state.merge(try app.readings(in:work,excluding:view.selected)) { _,latest in latest }
+        }
         if let rule = view.reminder { surface.reminder = rule }
         return surface
     }
 
     private func composeWorkView(_ view: WorkView) throws -> TaskSurface {
         guard let selected = work.artifact(view.selected) else { throw AppError.message("This result is unavailable.") }
+        if let composition = view.composition { return try composition.surface(view,in:work) }
         if view.layout == .together {
             var state: [String: String] = [:]
             var rows: [TaskForm.Output] = []
             for (index, id) in view.artifacts.enumerated() {
                 guard let artifact = work.artifact(id) else { continue }
                 let surface = try workSurface(artifact)
-                let key = work.design(id)?.card?.primaryKey
-                    ?? CardMarkup.bindingKeys(in: surface.markup.compactHTML).sorted().first(where: { artifact.values[$0] != nil })
-                guard let key, let value = artifact.values[key] else { throw AppError.message("Choose a result with a primary reading.") }
+                let publicValues = artifact.exposedValues
+                let keys = CardMarkup.bindingKeys(in: surface.markup.compactHTML).intersection(publicValues.keys)
+                let key = work.design(id)?.card?.primaryKey ?? surface.markup.program?.valueKey
+                    ?? (keys.count == 1 ? keys.first : nil)
+                guard let key, let value = publicValues[key] else {
+                    throw ToolArgumentError(path:"$.composition",issue:"Select the public readings to combine with explicit result bindings.")
+                }
                 let spec = surface.apiData
                 let unit = spec?.displayRows.first(where: { $0.key == key }).flatMap { row in
                     row.unitKey.flatMap { artifact.values[$0] } ?? row.unit
@@ -50,7 +67,7 @@ extension AppModel {
             }
             guard let first = rows.first else { throw AppError.message("No results to display.") }
             let form = TaskForm(inputs: [], outputs: rows, buttons: [], compactSubject: first.label, compactKey: first.key)
-            var markup = try form.markup()
+            var markup = try view.markup ?? form.markup()
             if let height = view.height { markup.height = height }
             return TaskSurface(title: view.title, markup: markup, fields: [], actions: [], state: state)
         }
@@ -80,7 +97,7 @@ extension AppModel {
             surface.state.merge(draft) { _, new in new }
             surface.state["resultStatus"] = view.inputIssue ?? userText("正在更新…", "Updating…")
         }
-        if (view.draftInputs != nil || selected.issue != nil), surface.apiData?.resolvedCard?.kind == .currency {
+        if (view.draftInputs != nil || selected.issue != nil), surface.apiData?.card?.kind == .currency {
             surface.state["currencyRateEquation"] = ""
         }
         surface.presentJournal(selected, language: settings.preferredInterfaceLanguage)
@@ -88,14 +105,11 @@ extension AppModel {
         return surface
     }
 
-    /// Projection only: no cancelling jobs, adopting a browser, or restarting runtime.
     func projectWorkView(_ id: UUID) throws {
         guard let view = work.view(id) else { return }
         for artifactID in view.artifacts { rollDailyJournal(artifactID) }
         guard let artifact = work.artifact(view.selected) else { return }
         if view.closed == true {
-            // The compatibility executor may still need its native resource;
-            // it is not a Tasks entry and must never become visible on refresh.
             if artifact.native?.id == id, let index = sideTasks.firstIndex(where: { $0.id == id }) {
                 sideTasks[index].hidden = true
             } else { sideTasks.removeAll { $0.id == id } }
@@ -104,6 +118,7 @@ extension AppModel {
         if var native = artifact.native, view.layout == .single {
             if native.id != id { native.pendingTimerReminderID = nil }
             native.id = id
+            if let name = libraryMetadata[id]?.name { native.title = name }
             native.hidden = view.hidden
             native.artifactIDs = view.artifacts
             native.markup = view.markup ?? work.design(artifact.id)?.markup
@@ -121,20 +136,25 @@ extension AppModel {
             return
         }
         let surface = try surfaceForView(view).validated()
-        var task = sideTasks.first { $0.id == id } ?? SideTask(id: id, kind: .workspace, title: view.title)
+        var task = sideTasks.first { $0.id == id } ?? view.context?.materialize(view)
+            ?? SideTask(id: id, kind: .workspace, title: view.title)
         task.kind = .workspace
-        task.title = view.layout == .single ? artifact.title : view.title
+        if task.attachmentCollection == true {
+            task.attachmentCollection = nil
+            task.showsAttachmentTray = true
+        }
+        task.title = libraryMetadata[id]?.name ?? (view.layout == .single ? artifact.title : view.title)
         task.taskSurface = surface
         task.artifactIDs = view.artifacts
         if task.intent == nil { task.intent = artifact.goalID.flatMap { work.snapshot.goals[$0]?.request } }
         task.markup = surface.markup
         task.liveValues = surface.state
         task.status = artifact.status
-        task.dataIssue = artifact.issue
+        task.dataIssue = view.artifacts.compactMap { work.artifact($0) }.compactMap { $0.issue ?? $0.runtimeIssue }.first
         if view.inputIssue != nil { task.status = "Input needed"; task.dataIssue = nil }
         task.dataUpdatedAt = artifact.checked
-        task.workFile = artifact.file
-        task.sourceURL = artifact.source
+        task.workFile = view.layout == .together ? nil : artifact.file
+        task.sourceURL = view.layout == .together ? nil : artifact.source
         task.runtimeState = artifact.runtimeState
         task.hidden = view.hidden
         task.generated = true
@@ -143,7 +163,9 @@ extension AppModel {
         else { sideTasks.append(task) }
     }
     func projectWorkResult(_ id: UUID) {
-        for view in work.snapshot.views.values where view.artifacts.contains(id) {
+        for view in work.snapshot.views.values {
+            let sources = (view.markup ?? work.design(view.selected)?.markup)?.program?.sources
+            guard view.artifacts.contains(id) || sources?.contains(where:{ $0.result == id }) == true else { continue }
             do {
                 try projectWorkView(view.id)
                 resolveTaskIssue(view.id, source: .interface)
@@ -159,30 +181,65 @@ extension AppModel {
 
     @discardableResult
     func presentWork(_ ids: [UUID], layout: WorkView.Layout, title: String, destination: UUID? = nil, reminder: CardReminderRule? = nil) throws -> [UUID] {
-        guard !ids.isEmpty, ids.count <= 6, Set(ids).count == ids.count,
-            ids.allSatisfy({ work.artifact($0) != nil }) else { throw AppError.message("Select one to six retained results.") }
-        // Grouping one result must preserve its controls, not turn a working
-        // tool into a passive summary of itself.
-        let layout: WorkView.Layout = ids.count == 1 ? .single : layout
+        let views = try prepareWorkViews(ids, layout: layout, title: title, destination: destination, reminder: reminder)
+        return try publishWorkViews(views)
+    }
+
+    func prepareWorkViews(_ ids: [UUID], layout: WorkView.Layout, title: String, destination: UUID?, reminder: CardReminderRule?,
+                          composition: WorkComposition? = nil, markup: CardMarkup? = nil) throws -> [WorkView] {
+        guard !ids.isEmpty, ids.count <= TaskSurface.stateLimit, Set(ids).count == ids.count,
+            ids.allSatisfy({ work.artifact($0) != nil }) else { throw AppError.message("Select distinct retained results within the \(TaskSurface.stateLimit)-value view budget.") }
+        if let destination, work.view(destination)?.resourceOnly == true { throw PipelineFailure.targetUnavailable }
+        let layout: WorkView.Layout = ids.count == 1 && composition == nil && markup == nil ? .single : layout
         let groups = layout == .single ? ids.map { [$0] } : [ids]
         var views: [WorkView] = []
         for (index, group) in groups.enumerated() {
             let target = index == 0 ? destination : nil
             let existing = target.flatMap { work.view($0) }.flatMap { $0.layout == layout && $0.artifacts == group ? $0 : nil }
-                ?? work.snapshot.views.values.first { $0.layout == layout && $0.artifacts == group }
-            let id = target ?? existing?.id ?? UUID()
+                ?? work.snapshot.views.values.first { $0.resourceOnly != true && $0.layout == layout && $0.artifacts == group }
+            let custom = composition != nil || markup != nil
+            let id = target ?? (custom ? nil : existing?.id) ?? UUID()
             let artifact = work.artifact(group[0])!
-            let view = WorkView(id: id, artifacts: group, selected: existing?.selected ?? group[0], layout: layout,
+            var view = WorkView(id: id, artifacts: group, selected: existing?.selected ?? group[0], layout: layout,
                 title: layout == .single ? artifact.title : title, markup: existing?.markup, height:existing?.height,
                 reminder: reminder ?? (existing?.id == id ? existing?.reminder : nil))
+            if RequestRun.current?.agent.focusedEditID == id, let previous = work.view(id) {
+                view.hidden = previous.hidden
+                view.markup = nil
+            }
+            if layout == .together {
+                let prior = existing?.id == id ? existing : nil
+                view.composition = composition ?? prior?.composition
+                view.markup = markup ?? prior?.markup
+                if markup != nil {
+                    view.height = nil
+                    if markup?.compactHTML.isEmpty == true {
+                        var surface = try surfaceForView(view)
+                        surface.completeGlance(previous:prior?.markup,preferred:nil)
+                        view.markup = surface.markup
+                    }
+                }
+            }
             if layout == .single, let native = artifact.native {
                 try view.reminder?.validate(available: Set(native.state.keys))
             } else {
-                _ = try surfaceForView(view).validated() // Validate all views before publishing any.
+                _ = try surfaceForView(view).validated()
             }
             views.append(view)
         }
-        for view in views { try work.putView(view); try projectWorkView(view.id) }
+        return views
+    }
+
+    func publishWorkViews(_ views: [WorkView]) throws -> [UUID] {
+        try ToolExecutionScope.current?.bindNewViews?(views.map(\.id))
+        try work.putViews(views)
+        return try projectPublishedWorkViews(views)
+    }
+
+    func projectPublishedWorkViews(_ views: [WorkView]) throws -> [UUID] {
+        ToolExecutionScope.current?.effectStarted = true
+        for view in views { try projectWorkView(view.id) }
+        try RequestRun.current?.confirmPresentation(views)
         if let placeholder = requestCardID, !views.contains(where: { $0.id == placeholder }) {
             sideTasks.removeAll { $0.id == placeholder && $0.kind == .result }
         }
@@ -190,29 +247,46 @@ extension AppModel {
             adoptRequestTask(.workspace(id))
             selectedTaskID = selectedTaskID ?? id
         }
-        RequestRun.current?.markPresented(ids)
-        RequestRun.current?.publishedViewIDs.formUnion(views.map(\.id))
-        persistSideTasks()
+        commitTaskChanges()
         reconcileTasks()
-        onShow?()
+        if RequestRun.current?.agent.focusedEditID == nil { onShow?() }
         return views.map(\.id)
     }
 
-    /// Both a rendered control and an agent request invoke this exact operation.
+    func cancelWorkflow(in view: WorkView) {
+        guard let token = workJobTokens[view.selected], token.workflowOwner == view.id else { return }
+        workJobTokens[view.selected] = nil
+        workJobs.removeValue(forKey:view.selected)?.cancel()
+        if let item = work.artifact(view.selected), work.update(view.selected,expecting:item.revision,{ $0.status = "Stopped" }) {
+            projectWorkResult(view.selected)
+        }
+    }
+
     @discardableResult
-    func performWorkAction(viewID: UUID, action: String, fields: [String: String]) -> Task<Void, Never>? {
+    func performWorkAction(viewID: UUID, action: String, fields: [String: String], userInitiated: Bool = true) -> Task<Void, Never>? {
         guard var view = work.view(viewID), let artifact = work.artifact(view.selected) else { return nil }
+        guard view.closed != true else { return nil }
+        if view.layout == .together {
+            return performComposedAction(view, action:action, fields:fields, userInitiated:userInitiated)
+        }
         if action == "selectWorkResult" {
+            guard view.layout == .select else { return nil }
             guard let selected = fields["workSelection"].flatMap(UUID.init(uuidString:)), view.artifacts.contains(selected) else { return nil }
+            if selected != view.selected { cancelWorkflow(in:view) }
             view.selected = selected
             view.draftInputs = nil
             view.inputIssue = nil
             try? work.putView(view)
             try? projectWorkView(viewID)
-            persistSideTasks()
+            commitTaskChanges()
             return nil
         }
-        let input = (view.draftInputs ?? [:]).merging(fields) { _, new in new }.filter { $0.key != "workSelection" }
+        if let selected = fields["workSelection"], UUID(uuidString: selected) != view.selected { return nil }
+        var input = fields
+        input.removeValue(forKey: "workSelection")
+        if artifact.definition.apiData != nil, let draft = view.draftInputs {
+            input = draft.merging(input) { _, new in new }
+        }
         if let spec = artifact.definition.apiData, !input.isEmpty {
             let proposed = (spec.inputs ?? [:]).merging(input) { _, new in new }
             let invalid = spec.inputControls.first { control in
@@ -225,6 +299,7 @@ extension AppModel {
             try? work.putView(view)
             try? projectWorkView(viewID)
             if invalid != nil {
+                if userInitiated { recordToolInteraction(viewID, success: false) }
                 workJobTokens[artifact.id] = nil
                 workJobs.removeValue(forKey:artifact.id)?.cancel()
                 return nil
@@ -234,15 +309,48 @@ extension AppModel {
             configureClock(viewID, fields: input)
             return nil
         }
-        return performWorkOperation(artifact.id, action: action, fields: input, owner: viewID)
+        return performWorkOperation(artifact.id, action: action, fields: input, owner: viewID,
+                                    userTitle: userInitiated ? artifact.title : nil)
+    }
+
+    enum OperationResult {
+        case committed(Int)
+        case handedOff
+    }
+
+    func checkedWorkOperation(_ id: UUID, action: String, fields: [String:String], owner: UUID?) async throws -> WorkArtifact? {
+        let edit = ToolExecutionScope.current?.edit
+        var receipt: OperationResult?
+        var observed: ProjectEdit.Version?
+        let job = performWorkOperation(id, action: action, fields: fields, owner: owner) { result in
+            receipt = result
+            if let owner { observed = ProjectEdit.version(owner, in: self.work.snapshot) }
+        }
+        guard let job else { throw ToolArgumentError(path: "$.action", issue: "Operation could not be started.") }
+        ToolExecutionScope.current?.effectStarted = true
+        await withTaskCancellationHandler(operation: { await job.value }, onCancel: { job.cancel() })
+        try Task.checkCancellation()
+        guard !job.isCancelled else { throw CancellationError() }
+        guard let receipt else { throw EffectUnconfirmed() }
+        switch receipt {
+        case .handedOff: return nil
+        case .committed(let revision):
+            guard let current = work.artifact(id), current.revision == revision else { throw EffectUnconfirmed() }
+            if let owner {
+                guard let observed, observed.selected == id, observed == ProjectEdit.version(owner, in: work.snapshot)
+                else { throw EffectUnconfirmed() }
+                if owner == edit?.id { edit?.performed(observed) }
+            }
+            return current
+        }
     }
 
     @discardableResult
-    func performWorkOperation(_ id: UUID, action: String, fields: [String: String], owner: UUID? = nil) -> Task<Void, Never>? {
+    func performWorkOperation(_ id: UUID, action: String, fields: [String: String], owner: UUID? = nil,
+                              userTitle: String? = nil, onResult: ((OperationResult) -> Void)? = nil) -> Task<Void, Never>? {
         guard work.artifact(id)?.definition.journal != nil else {
-            return performImmediateOperation(id, action: action, fields: fields, owner: owner)
+            return performImmediateOperation(id, action: action, fields: fields, owner: owner, userTitle: userTitle, onResult: onResult)
         }
-        // A second press belongs after the first committed quantity, even when the JS worker is still running.
         let prior = journalQueue[id]
         let generation = prior?.generation ?? UUID()
         let tail = UUID()
@@ -252,64 +360,132 @@ extension AppModel {
             defer { if journalQueue[id]?.tail == tail { journalQueue[id] = nil } }
             rollDailyJournal(id)
             if action == "undoJournal", let item = work.artifact(id) {
-                if work.update(id, expecting: item.revision, { _ = $0.undoJournal(at: Date()) }) {
+                var changed = item
+                if changed.undoJournal(at: Date()), work.update(id, expecting: item.revision, { $0 = changed }) {
+                    onResult?(.committed(item.revision + 1))
                     projectWorkResult(id)
-                    persistSideTasks()
+                    commitTaskChanges()
                 }
                 return
             }
-            await performImmediateOperation(id, action: action, fields: fields, owner: owner)?.value
+            guard let operation = performImmediateOperation(id, action: action, fields: fields, owner: owner, userTitle: userTitle, onResult: onResult) else { return }
+            await withTaskCancellationHandler(operation: { await operation.value }, onCancel: { operation.cancel() })
         }
         journalQueue[id] = (generation, tail, job)
         return job
     }
 
-    private func performImmediateOperation(_ id: UUID, action: String, fields: [String: String], owner: UUID?) -> Task<Void, Never>? {
+    private func performImmediateOperation(_ id: UUID, action: String, fields: [String: String], owner: UUID?,
+                                           userTitle: String?, onResult: ((OperationResult) -> Void)?) -> Task<Void, Never>? {
         guard let original = work.artifact(id),
             let operation = original.definition.actions.first(where: { $0.id == action }),
-            Set(fields.keys).isSubset(of: Set(original.definition.fields)),
-            fields.values.allSatisfy({ $0.utf8.count <= 8000 }) else { return nil }
+            TaskValues.accepts(fields, declared: original.definition.fields) else {
+            if let owner, work.artifact(id)?.definition.actions.contains(where: { $0.id == action && $0.workflow != nil }) == true {
+                attachmentIssue = (owner,settings.commandBarLanguage.text("请检查字段和输入总大小。","Check the input fields and total size."))
+            }
+            return nil
+        }
         if let native = original.native {
             if !sideTasks.contains(where: { $0.id == native.id }) {
                 var resource = native; resource.hidden = true; sideTasks.append(resource)
             }
             if native.kind == .timer {
-                timerAction(native.id,action:operation.operation ?? action)
+                guard timerAction(native.id, action: operation.operation ?? action) else { return nil }
+                guard let current = work.artifact(id) else { return nil }
+                onResult?(.committed(current.revision))
                 return Task { }
             }
-            if native.isMediaTask {
-                controlMedia(native.id,operation:operation.operation ?? action)
+            if let media = native.mediaActions[action] {
+                musicControl(native.id, operation: media, origin: owner, userInitiated: userTitle != nil)
             }
-            return nil // Media verification still uses the owned player's receipt.
+            return nil
         }
         if operation.kind == .resource, operation.operation == "stop" {
-            workJobTokens[id] = nil
-            workJobs.removeValue(forKey:id)?.cancel()
             if original.definition.runtime != nil {
-                taskRuntime.control(id, operation: "stop")
-            } else if work.update(id,expecting:original.revision,{ $0.status = "Stopped" }) {
+                guard taskRuntime.control(id, operation: "stop") else { return nil }
+            } else {
+                guard work.update(id, expecting: original.revision, { $0.status = "Stopped" }) else { return nil }
                 projectWorkResult(id)
-                persistSideTasks()
+                commitTaskChanges()
             }
+            workJobTokens[id] = nil
+            workJobs.removeValue(forKey: id)?.cancel()
+            onResult?(.committed(original.revision + 1))
             return Task { }
         }
         if operation.kind == .openRecord, let raw = operation.operation, let url = try? PublicDataClient.url(raw) {
-            openHandoff(url, taskID: work.snapshot.views.values.first { $0.artifacts.contains(id) }?.id ?? id)
-            return nil
-        }
-        if operation.kind == .agent {
-            startCommand((operation.prompt ?? "Continue") + "\nResult context: " + JSONText.encode(original.values.merging(fields) { _, new in new }))
-            return nil
-        }
-        if operation.kind == .runtime {
-            if operation.operation == "configureClock" { configureClock(id, fields: fields) }
-            else { taskRuntime.control(id, operation: operation.operation ?? "toggle") }
+            openHandoff(url, taskID: owner ?? id)
+            onResult?(.handedOff)
             return Task { }
         }
+        if operation.kind == .agent {
+            let context = AgentContext.modelValues(original.values.merging(fields) { _, new in new }, definition: original.definition)
+            startCommand((operation.prompt ?? "Continue") + "\nResult context: " + JSONText.encode(context),
+                         activityTitle: original.title)
+            onResult?(.handedOff)
+            return Task { }
+        }
+        if operation.kind == .runtime {
+            let command = operation.operation ?? "toggle"
+            if original.definition.runtime?.refresh?.events?.file != nil,
+               original.runtimeState?.access?.selection == nil,
+               ["resume","refresh","restart","toggle"].contains(command) {
+                guard userTitle != nil, let owner, work.view(owner)?.selected == id else { return nil }
+                return Task { [weak self] in
+                    guard let self, self.work.artifact(id)?.revision == original.revision else { return }
+                    do {
+                        try await self.reauthorizeRuntimeIfNeeded(id,operation:command == "toggle" ? "resume" : command)
+                        guard !Task.isCancelled, self.work.view(owner)?.closed != true else { return }
+                        self.taskRuntime.control(id,operation:command)
+                    } catch {
+                        self.reportTaskIssue(id,source:.runtime,detail:error.localizedDescription)
+                    }
+                }
+            }
+            let applied = command == "configureClock" ? configureClock(id, fields: fields) : taskRuntime.control(id, operation: command)
+            guard applied, let current = work.artifact(id) else { return nil }
+            return Task { [weak self] in
+                guard let self, let onResult, self.work.artifact(id)?.revision == current.revision else { return }
+                if (current.runtimeState?.phase ?? .running) == .running {
+                    do { try await self.taskRuntime.verify(id) } catch { return }
+                }
+                guard !Task.isCancelled, self.work.artifact(id)?.revision == current.revision else { return }
+                onResult(.committed(current.revision))
+            }
+        }
+        let protected = operation.folder != nil || operation.workflow?.usesModel == true
+        if protected {
+            guard userTitle != nil, let owner, work.view(owner)?.selected == id, work.view(owner)?.closed != true else { return nil }
+        }
+        if workJobs[id] != nil, protected || workJobTokens[id]?.protected == true {
+            if let owner, userTitle != nil {
+                let message = userText("上一个操作仍在运行。这次没有提交，输入已保留。","Still running. This input was not submitted.")
+                attachmentIssue = (owner, message)
+                recordToolInteraction(owner, success: false)
+                reportTaskIssue(owner, source: .data, detail: message)
+            }
+            return nil
+        }
+        if operation.workflow != nil || operation.folder != nil {
+            guard CardProgram.fits(original.values.merging(fields) { _, new in new }) else {
+                reportTaskIssue(owner ?? id, source: .data, detail: userText("项目数据超出容量，未执行。", "Project storage is full. Nothing ran."))
+                return nil
+            }
+        }
+        let files = operation.workflow == nil ? [] : owner.map { attachments(for: $0) } ?? []
+        if let owner, attachmentIssue?.target == owner, protected { attachmentIssue = nil }
         workJobs.removeValue(forKey: id)?.cancel()
-        guard work.update(id, expecting: original.revision, { $0.status = "Updating…"; $0.issue = nil }), let pending = work.artifact(id) else { return nil }
+        guard work.update(id, expecting: original.revision, { item in
+            if operation.kind == .remote { item.automaticRefreshPaused = nil }
+            item.status = "Updating…"
+            item.issue = nil
+            if operation.workflow != nil || operation.folder != nil { item.values.merge(fields) { _,new in new } }
+        }), let pending = work.artifact(id) else {
+            reportTaskIssue(owner ?? id, source: .data, detail: userText("无法保存操作，未执行。","Could not save this operation. Nothing ran."))
+            return nil
+        }
         projectWorkResult(id)
-        let token = UUID()
+        let token = WorkJobToken(userTitle: userTitle, workflowOwner: operation.workflow == nil ? nil : owner, action:action, protected:protected)
         workJobTokens[id] = token
         let job = Task { [weak self] in
             guard let self else { return }
@@ -326,7 +502,67 @@ extension AppModel {
                 var reminder: GeneratedReminder?
                 var evidence = pending.evidence
                 var checked = Date()
-                if var spec = definition.apiData {
+                var staged: LocalAttachment?
+                var responseText = ""
+                if let recipe = operation.workflow {
+                    guard recipe.source == .field || owner != nil else { throw AppError.message("Select the card with your files.") }
+                    try Task.checkCancellation()
+                    guard workJobTokens[id] == token, work.completionRevision(for: pending) != nil else { throw CancellationError() }
+                    guard owner.map({ self.work.view($0)?.selected == id && self.work.view($0)?.closed != true }) ?? true,
+                          recipe.source == .field || files == attachments(for: owner) else {
+                        throw AppError.message(userText("卡片或附件已变更，请重新提交。", "The card or attachments changed. Submit again."))
+                    }
+                    let source = try workflowInput(recipe.source,fields:fields,files:files)
+                    let live = owner.flatMap { self.work.view($0) }.flatMap { $0.markup ?? self.work.design(id)?.markup }?.program?.live == true
+                    let preview: ((String) -> Void)? = live ? { [weak self] text in
+                        guard let self, !Task.isCancelled, self.workJobTokens[id] == token,
+                              self.work.completionRevision(for:pending) != nil else { return }
+                        token.send(.progress(text))
+                    } : nil
+                    let output = try await recipe.run(source, model:self, history:pending.workflowContext, onStream:preview)
+                    if let owner, work.view(owner)?.selected != id || work.view(owner)?.closed == true {
+                        throw AppError.message(userText("卡片已切换，请在原卡片中重试。","Card changed. Retry on the original card."))
+                    }
+                    guard recipe.source == .field || files == attachments(for:owner) else {
+                        throw AppError.message(userText("附件已更改，请重新运行。","Attachments changed. Run again."))
+                    }
+                    try Task.checkCancellation()
+                    staged = try attachmentStore.stage(output)
+                    let ext = (output.filename as NSString).pathExtension.uppercased()
+                    if recipe.producesText, output.data.count <= CardProgram.storageBudget {
+                        responseText = String(decoding:output.data,as:UTF8.self)
+                    }
+                    var result = ext
+                    if recipe.usesModel, ["TXT","JSON","MD","CSV"].contains(result), output.data.count <= 16000 {
+                        result = String(decoding:output.data,as:UTF8.self)
+                    }
+                    var patch = ["result":result]
+                    if recipe.usesModel { patch["workflowStatus"] = ext }
+                    values = patch
+                } else if let access = operation.folder, let code = operation.code, let owner {
+                    let input = fields
+                    let paths = try access.paths(input)
+                    let folder = try await selectWorkspaceFolder(forAgent:false,read:paths)
+                    let snapshot = try await Task.detached { try folder.snapshot(read:paths) }.value
+                    var arguments: [String:Any] = input
+                    arguments["workspace"] = snapshot.input
+                    let response = try await taskCode.run(code:code,input:arguments,state:pending.values,declaredInputs:Array(arguments.keys))
+                    guard response["state"] is [String:Any] else { throw FolderWorkspace.Problem.invalid }
+                    let updates = try TaskValues.decode(response)
+                    let changes = try FolderOperation.changes(response)
+                    values = pending.values.merging(updates) { _, new in new }
+                    guard CardProgram.fits(values) else { throw FolderWorkspace.Problem.invalid }
+                    let plan = try await Task.detached { try folder.prepare(changes,snapshot:snapshot) }.value
+                    @MainActor func current() -> Bool {
+                        self.workJobTokens[id] == token && self.work.artifact(id)?.revision == pending.revision &&
+                            self.work.view(owner)?.selected == id && self.work.view(owner)?.closed != true
+                    }
+                    guard current() else { throw FolderWorkspace.Problem.changed }
+                    try await confirmFolderChanges(plan,folder:folder)
+                    try Task.checkCancellation()
+                    guard current() else { throw FolderWorkspace.Problem.changed }
+                    try await folder.commit(plan)
+                } else if var spec = definition.apiData {
                     spec.card = work.design(id)?.card
                     spec = spec.updatingInputs(fields)
                     if operation.operation == "swap", let roles = spec.currencyFields {
@@ -354,17 +590,28 @@ extension AppModel {
                     spec.card = nil
                     definition.apiData = spec
                 } else if let code = operation.code, operation.kind == .code {
-                    let input = pending.values.filter { definition.fields.contains($0.key) }.merging(fields) { _, new in new }
-                    let result = try await taskCode.run(code: code, input: input, state: pending.values, declaredInputs: definition.fields)
-                    let updates = try TaskValues.decode(result)
-                    reminder = try GeneratedReminder.fromAction(result)
-                    let base = pending.values.merging(input) { _, new in new }
-                    try definition.journal?.validatePatch(updates, base: base)
-                    values = base.merging(updates) { _, new in new }
+                    let result = try await LocalActionResult.run(code, fields: definition.fields, submitted: fields,
+                                                                 state: pending.values, journal: definition.journal, runtime: taskCode)
+                    values = result.values
+                    reminder = result.reminder
                 } else { throw AppError.message("This operation is unavailable.") }
+                defer { if let staged { attachmentStore.discard(staged) } }
                 try Task.checkCancellation()
-                if work.update(id, expecting: pending.revision, { item in
-                    item.values = values
+                guard workJobTokens[id] == token, let revision = work.completionRevision(for: pending) else { return }
+                if work.update(id, expecting: revision, { item in
+                    if let staged {
+                        item.workflowOutput = staged
+                        item.outputPredatesWorkflow = nil
+                    }
+                    if let recipe = operation.workflow {
+                        item.recordTurn(recipe, input:fields["input"] ?? "", output:responseText)
+                        item.values.merge(values) { _, output in output }
+                    } else if revision != pending.revision {
+                        let edits = item.values.filter { pending.values[$0.key] != $0.value }
+                        item.values = values.merging(edits) { _, latest in latest }
+                    } else {
+                        item.values = values
+                    }
                     if let key = definition.journal?.valueKey, let before = pending.values[key] {
                         item.recordJournal(from: before, at: checked)
                     }
@@ -375,8 +622,15 @@ extension AppModel {
                     item.checked = checked
                     item.issue = nil
                 }) {
+                    onResult?(.committed(revision + 1))
+                    if staged != nil {
+                        staged = nil
+                        if let old = pending.workflowOutput { attachmentStore.discard(old) }
+                    }
                     if let url = values["sourceRequest"], definition.apiData != nil { siteMemory.successfulAPI(url, checked: checked) }
                     projectWorkResult(id)
+                    token.send(.completed(responseText))
+                    if let owner, userTitle != nil { recordToolInteraction(owner, success: true) }
                     resolveTaskIssue(id, source: .data)
                     if let reminder {
                         let views = work.snapshot.views.values.filter { $0.closed != true && $0.artifacts.contains(id) }
@@ -384,17 +638,37 @@ extension AppModel {
                             ?? views.sorted { $0.id.uuidString < $1.id.uuidString }.first
                         if let destination { deliverCardReminder(reminder, to: destination.id) }
                     }
+                } else {
+                    throw AppError.message(userText("结果未保存。请检查存储后重试。","The result could not be saved. Check storage and retry."))
                 }
-            } catch is CancellationError {} catch {
-                if work.update(id, expecting: pending.revision, { $0.status = "Update unavailable"; $0.issue = error.localizedDescription }) {
+            } catch is CancellationError {
+                token.send(.cancelled)
+            } catch {
+                guard !Task.isCancelled, workJobTokens[id] == token,
+                      let revision = work.completionRevision(for: pending) else { return }
+                if work.update(id, expecting: revision, { item in
+                    if operation.workflow != nil {
+                        if pending.workflowOutput == nil {
+                            item.values["result"] = self.settings.commandBarLanguage.text("未完成","Failed")
+                            if operation.workflow?.usesModel == true { item.values["workflowStatus"] = item.values["result"] }
+                        }
+                    }
+                    item.status = "Update unavailable"
+                    item.issue = error.localizedDescription
+                }) {
+                    if let owner, userTitle != nil { recordToolInteraction(owner, success: false) }
                     projectWorkResult(id)
+                    token.send(.failed)
                     if let failure = error as? SourceReadFailure, let status = failure.accessStatus, let owner {
                         siteMemory.recordAPI(url: failure.url, status: status, taskID: owner)
                     }
                     reportTaskIssue(id, source: .data, detail: error.localizedDescription)
+                } else {
+                    token.send(.failed)
+                    reportTaskIssue(owner ?? id, source: .data, detail: error.localizedDescription)
                 }
             }
-            persistSideTasks()
+            commitTaskChanges()
         }
         workJobs[id] = job
         return job

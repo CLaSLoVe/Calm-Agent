@@ -163,7 +163,7 @@ enum ParallelCardsCheck {
         Diagnostics.storage = model.preferences
         defer {
             let events = model.preferences.array(forKey: "diagnostics.v1") as? [[String: Any]] ?? []
-            for event in events where ["round", "cards_partitioned", "recovery_switch", "calculation_bound_inputs", "request_finished", "tool_error"].contains(event["event"] as? String) {
+            for event in events where ["round", "recovery_switch", "calculation_bound_inputs", "request_finished", "tool_error"].contains(event["event"] as? String) {
                 print(JSONText.encode(event))
             }
             Diagnostics.storage = .standard
@@ -235,11 +235,12 @@ enum ParallelCardsCheck {
             Diagnostics.storage = .standard
         }
         let pair = "我要看微软和苹果的股价"
-        func submit(_ text: String, in conversation: UUID? = nil, editing id: UUID? = nil) async throws {
-            if let id { model.editInterface(id) } else { model.selectChat(true, conversation: conversation) }
+        func submit(_ text: String, in conversation: UUID? = nil) async throws {
+            model.selectChat(true, conversation: conversation)
             model.command = text
             let start = Date()
             model.sendCommand()
+            await model.dialogueJob?.value
             while model.busy || model.globalRoutingTask != nil || !model.pendingRoutingRequests.isEmpty {
                 guard Date().timeIntervalSince(start) < 210 else { throw AppError.message("Timed out: " + text) }
                 try await Task.sleep(for: .milliseconds(100))
@@ -325,6 +326,12 @@ enum ParallelCardsCheck {
             return try await quotes(companies)
         }
         switch scenario {
+        case "scoped-edit":
+            for check in try await ScopedCardEditCheck.run(model, live: true) { print("PASS " + check) }
+        case "decision-edit":
+            for check in try await ScopedCardEditCheck.run(model, live: true, measureDecisions: true) { print("PASS " + check) }
+        case "future-edit":
+            try await ScopedCardFutureCheck.run(model)
         case "local-document", "record-source":
             let destination: URL
             let card: SideTask
@@ -332,9 +339,8 @@ enum ParallelCardsCheck {
                 let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".csv")
                 defer { try? FileManager.default.removeItem(at: fixture) }
                 try "item,quantity\nInk,3\nPaper,5\n".write(to: fixture, atomically: true, encoding: .utf8)
-                model.command = "把这个 CSV 按数量从大到小排，给我 sorted.csv"
-                try model.attachWorkFiles([fixture])
-                try await submit(model.command)
+                try model.importAttachments([fixture], to: nil)
+                try await submit("把这个 CSV 按数量从大到小排，给我 sorted.csv")
                 guard let task = model.visibleTasks.first, let file = task.workFile,
                     model.visibleTasks.count == 1 else { throw AppError.message("Missing file card") }
                 destination = try file.existingURL()
@@ -394,7 +400,7 @@ enum ParallelCardsCheck {
                 try await submit(ProcessInfo.processInfo.environment["ORVLET_PLAYER_CHANGE_REQUEST"] ?? "想听lofi")
                 guard model.visibleTasks.map(\.id) == [player.id], let task = model.visibleTasks.first,
                     task.musicQueue?.current?.id != track.id, task.musicQueue?.previous.contains(track) == true,
-                    let browser = model.musicBrowser(player.id) else { throw AppError.message("Track change lost its player or history") }
+                    let browser = model.browserSessions.page(player.id) else { throw AppError.message("Track change lost its player or history") }
                 let state = try await browser.observe()
                 print(JSONText.encode(state.filter { ["title","url","readyState","playing","muted","hasMedia","mediaError","adPlaying","currentTime"].contains($0.key) }))
                 guard state["playing"] as? Bool == true, state["muted"] as? Bool == true else { throw AppError.message("Unverified muted playback") }
@@ -407,7 +413,7 @@ enum ParallelCardsCheck {
                 print(JSONText.encode(["player": player.id.uuidString, "cards": 1, "queued": queue.upcoming.count]))
             } else {
                 for (request, reuse) in [("想听lofi", true), ("放点 bossa nova", true), ("再来一个轻快点的", true), ("另开一个播放器放爵士", false)] {
-                    let result = try await model.agent.understand(request, clarification: nil, key: nil)
+                    let result = try await model.agent.understand(request, key: nil)
                     let reused = result.targetTaskID == player.id.uuidString
                     print(JSONText.encode(["input": request, "layout": result.placement?.layout.rawValue ?? "", "owner": result.targetTaskID ?? "new"]))
                     guard reused == reuse, result.clarificationQuestion == nil,
@@ -419,7 +425,7 @@ enum ParallelCardsCheck {
                 other.listening = true
                 player.playing = true
                 model.sideTasks = [other, player]
-                let choice = try await model.agent.understand("换点爵士听听", clarification: nil, key: nil)
+                let choice = try await model.agent.understand("换点爵士听听", key: nil)
                 guard choice.targetTaskID == player.id.uuidString else { throw AppError.message("Did not target the playing session") }
                 print(JSONText.encode(["input": "换点爵士听听", "players": 2, "usedPlayingPlayer": true]))
             }
@@ -669,7 +675,7 @@ enum ParallelCardsCheck {
                     throw URLError(.cannotConnectToHost)
                 }
                 do {
-                    let response = try await PublicDataClient().fetch(address)
+                    let response = try await PublicDataClient.fetch(address)
                     attempts.append(["host": host, "status": "received", "url": address])
                     return response
                 } catch {
@@ -787,7 +793,7 @@ enum ParallelCardsCheck {
             if fixed { model.agent.completionOverride = nil }
             let before = try await render(first, compact: true, index: 0)
             if extend { try await submit("把地区改成可以选的，时间数字放大一点", in: first.id) }
-            else { try await submit(clock ? "时间的数字放大一点，保留地区选择" : "结果的数字放大一点，保留币种选择", editing: first.id) }
+            else { try await submit(clock ? "时间的数字放大一点，保留地区选择" : "结果的数字放大一点，保留币种选择", in: first.id) }
             guard model.visibleTasks.count == 1, let revised = model.visibleTasks.first, revised.id == first.id,
                 !first.presentation.hasSameDesign(as: revised.presentation), !model.taskFailed else {
                 throw AppError.message("The original card did not receive the requested edit")

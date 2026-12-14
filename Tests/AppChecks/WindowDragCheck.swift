@@ -16,6 +16,7 @@ enum WindowDragCheck {
         model.settings.reduceMotion = true
         model.settings.compactLayout = .vertical
         model.settings.appearance = .light
+        model.settings.commandBarLanguage = .english
         var task = SideTask(kind: .web, title: "Best of lofi hip hop 2021 ✨ [beats to relax/study to]")
         task.listening = true
         task.prefersSource = false
@@ -35,7 +36,7 @@ enum WindowDragCheck {
             screen: NSRect(x: -18000, y: -18000, width: 5000, height: 5000), edge: .left)
         // The rail can remain anchored at the bottom after expanding/repositioning.
         model.shellLayout.compact.origin.y = model.shellLayout.frame.minY
-        let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let focus = BackgroundFocusCheck()
         let panel = ShellPanel(contentRect: model.shellLayout.frame, styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered, defer: false)
         var moveStates: [Bool] = []
@@ -78,6 +79,18 @@ enum WindowDragCheck {
             NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: 0,
                 windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
         }
+        guard let title = hit(85, 15) as? WindowDragArea.DragView,
+              let menu = title.menu(for: event(.rightMouseDown, title.convert(.zero, to: nil))) else {
+            throw AppError.message("Missing context menu on the rendered card title")
+        }
+        try StateMachineCheck.require(menu.items.filter { $0.title == "Open chat" }.count == 1
+            && menu.items.first?.title == "Open chat" && menu.items.last?.title == "Move to Trash"
+            && menu.items.dropLast().last?.isSeparatorItem == true && title.onDoubleClick != nil && title.allowsWindowDrag,
+            "The card title has one conversation entry and keeps double-click and dragging", &checks)
+        menu.performActionForItem(at: 0)
+        try StateMachineCheck.require(model.conversationTaskID == task.id && model.conversationHistoryVisible && model.commandPanelVisible,
+            "The card menu opens the selected project's transcript and composer", &checks)
+        model.selectChat(false)
         drag.mouseDown(with: event(.leftMouseDown, start))
         drag.mouseDragged(with: event(.leftMouseDragged, start.offsetBy(dx: 2, dy: 1)))
         try StateMachineCheck.require(panel.frame.origin == origin, "Click jitter does not move the shell", &checks)
@@ -105,8 +118,14 @@ enum WindowDragCheck {
             compact: NSRect(x: larger.maxX - 136, y: larger.minY, width: 136, height: model.compactSize.height),
             content: NSRect(x: larger.minX, y: larger.minY, width: 440, height: 340), edge: .left)
         panel.setFrame(larger, display: false)
-        try await Task.sleep(for: .milliseconds(100))
-        host.layoutSubtreeIfNeeded()
+        // Wait for both the resized controls and their SwiftUI anchor preferences.
+        for _ in 0..<30 {
+            try await Task.sleep(for: .milliseconds(30))
+            host.layoutSubtreeIfNeeded()
+            if let play = hit(220, 185), !(play is WindowDragArea.DragView),
+               let queue = hit(100, 270), !(queue is WindowDragArea.DragView),
+               hit(220, 320) is WindowDragArea.DragView { break }
+        }
         try StateMachineCheck.require(hit(220, 185) != nil && !(hit(220, 185) is WindowDragArea.DragView),
             "Playback exclusion follows a resized card", &checks)
         try StateMachineCheck.require(hit(100, 270) != nil && !(hit(100, 270) is WindowDragArea.DragView),
@@ -115,8 +134,11 @@ enum WindowDragCheck {
             "Extra space below an expanded queue remains draggable", &checks)
         try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-window-drag-queue.png")
         panel.orderOut(nil)
-        try StateMachineCheck.require(NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground && !panel.isVisible,
+        try StateMachineCheck.require(!focus.tookFocus && !NSApp.isActive && !panel.isVisible,
             "Drag checks leave desktop focus and visible windows unchanged", &checks)
+        checks += try PresentationPreferenceCheck.run()
+        checks += try await FloatingTaskWindowsCheck.run()
+        checks += try await EverydayCardCheck.run()
         return checks
     }
 }

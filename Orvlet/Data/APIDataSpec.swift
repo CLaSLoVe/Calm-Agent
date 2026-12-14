@@ -1,6 +1,5 @@
 import Foundation
 
-/// A saved acquisition method, not a saved claim that an old value is current.
 struct APIDataField: Codable {
     var key: String
     var label: String
@@ -23,9 +22,9 @@ struct APIDataControl: Codable {
     var optionLabels: [String: String]? = nil
 }
 struct APIDataSpec: Codable {
-    static let maximumSourceFields = 10
-    static let maximumValues = 32
-    static let maximumInputs = 8
+    static let maximumSourceFields = TaskValues.keyLimit
+    static let maximumValues = TaskValues.keyLimit
+    static let maximumInputs = TaskValues.keyLimit
     var url: String
     var fields: [APIDataField]
     var recordPagePointer: String? = nil
@@ -39,7 +38,6 @@ struct APIDataSpec: Codable {
     var expectations: [String: String]?
     var maxAgeSeconds: Double?
     var refreshSeconds: Double? = nil
-    // Captured by the host at generation; a later refresh keeps the card's own language.
     var interfaceLanguage: String? = nil
     var usesEnglishPresetCopy: Bool {
         interfaceLanguage == nil || interfaceLanguage?.caseInsensitiveCompare("English") == .orderedSame
@@ -47,30 +45,26 @@ struct APIDataSpec: Codable {
     var refreshLabel: String? = nil
     var visuals: [CardVisual]? = nil
     var card: DataCardPreset? = nil
-    // Host-owned opt-out after a deliberate interface edit; not an acquisition parameter.
     var customLayout: Bool? = nil
-    // Compiler-verified multi-segment path inputs. Query inputs remain escaped.
     var pathParameters: [String]? = nil
     var primarySourcePointer: String? = nil
     var reminder: CardReminderRule? = nil
 
     var keys: Set<String> { Set(fields.map(\.key) + (outputs ?? []).map(\.key)) }
     var derivedKeys: Set<String> { Set((outputs ?? []).map(\.key)).subtracting(fields.map(\.key)) }
-    /// Bind optional visuals only to declared series or computed outputs. Never guess an axis.
     func bindingVisuals() -> APIDataSpec {
         guard let visuals else { return self }
         let columns = fields.filter { $0.itemPointer != nil }.map { CardVisual.Column(key: $0.key, label: $0.label) }
             + (outputs ?? []).map { CardVisual.Column(key: $0.key, label: $0.label) }
         var copy = self
-        copy.visuals = Array(visuals.compactMap { $0.bound(to: columns) }.prefix(3))
+        copy.visuals = visuals.compactMap { $0.bound(to: columns) }
         return copy
     }
 
-    /// Presentation and validation share one set of displayed values.
     var displayRows: [APIDataOutput] {
         var rows =
             (outputs ?? []).isEmpty
-            ? fields.filter { $0.itemPointer == nil && (!isWttrWeather || !$0.pointer.contains("/nearest_area/") || $0.key == card?.contextKey) }
+            ? fields.filter { $0.itemPointer == nil && (!hasLegacyForecastControls || !$0.pointer.contains("/nearest_area/") || $0.key == card?.contextKey) }
                 .map { APIDataOutput(key: $0.key, label: $0.label, unit: $0.unit) }
             : outputs!
         if let primary = card?.primaryKey, !rows.contains(where: { $0.key == primary }),
@@ -96,7 +90,7 @@ struct APIDataSpec: Codable {
             key.range(of: "^[a-zA-Z][a-zA-Z0-9_]{0,30}$", options: .regularExpression) != nil && !reserved.contains(key)
         }
         guard !fields.isEmpty, fields.count <= Self.maximumSourceFields, keys.count <= Self.maximumValues, (outputs ?? []).count <= Self.maximumValues else {
-            throw ToolArgumentError(path: fields.isEmpty || fields.count > Self.maximumSourceFields ? "$.source.fields" : "$.source.outputs", issue: "Provide 1–10 source fields and at most 32 total source/output fields.")
+            throw ToolArgumentError(path: fields.isEmpty || fields.count > Self.maximumSourceFields ? "$.source.fields" : "$.source.outputs", issue: "Provide source fields within the shared limit of \(Self.maximumValues) source and output keys.")
         }
         var seen: Set<String> = []
         for (index, output) in all.enumerated() {
@@ -136,10 +130,10 @@ struct APIDataSpec: Codable {
             (inputs ?? [:]).values.allSatisfy({ $0.count <= 1000 })
         else {
             throw ToolArgumentError(path: "$.source.inputs", issue:
-                "Provide at most 8 distinct valid input keys with string values up to 1000 characters.")
+                "Provide at most \(Self.maximumInputs) distinct valid input keys with string values up to 1000 characters.")
         }
         guard (controls ?? []).count <= Self.maximumInputs else {
-            throw ToolArgumentError(path: "$.source.controls", issue: "provide at most 8 controls")
+            throw ToolArgumentError(path: "$.source.controls", issue: "provide at most \(Self.maximumInputs) controls")
         }
         var controlKeys = Set<String>()
         for (index, control) in (controls ?? []).enumerated() {
@@ -225,8 +219,8 @@ struct APIDataSpec: Codable {
                     "maxAgeSeconds must be between 60 and 604800; omit it when a freshness limit is not required.")
             }
         }
-        if let refreshSeconds, !refreshSeconds.isFinite || !(15...86400).contains(refreshSeconds) {
-            throw ToolArgumentError(path: "$.source.refreshSeconds", issue: "choose a refresh interval from 15 to 86400 seconds")
+        if let refreshSeconds, !refreshSeconds.isFinite || !TaskRefresh.networkInterval.contains(refreshSeconds) {
+            throw ToolArgumentError(path: "$.source.refreshSeconds", issue: "choose a schedulable refresh interval of at least 15 seconds")
         }
         var normalized = bindingVisuals()
         normalized.card = try card?.bound(keys: keys.union(inputKeys), rows: displayRows)
@@ -240,10 +234,6 @@ struct APIDataSpec: Codable {
                 throw ToolArgumentError(path: "$.source.controls", issue: "The selected value must belong to the field’s catalogue or declared options.")
             }
         }
-        if isWttrWeather, let day = inputs?["weatherDay"], !["0", "1", "2"].contains(day) {
-            throw AppError.message("Choose an available forecast day.")
-        }
-        normalized = normalized.withWeatherControls
         if let card = normalized.card, card.kind == .weather {
             let output = normalized.outputs?.first { $0.key == card.primaryKey }
             let unit = output?.unit ?? normalized.fields.first(where: { $0.key == card.primaryKey })?.unit
@@ -329,8 +319,6 @@ struct APIDataSpec: Codable {
         }
         return value
     }
-    /// Object member names are reported identities too (records keyed by region,
-    /// category, version, etc.). Count only keys on a complete, existing value path.
     static func reportedKeys(_ pointer: String, in root: Any) -> [String] {
         guard pointer.hasPrefix("/") else { return [] }
         var value = root
@@ -370,8 +358,6 @@ struct APIDataSpec: Codable {
         return formatter.date(from: value)
     }
     static func timestamp(_ value: String) -> Date? {
-        // A selected publication field has already established the semantic role.
-        // Standard encodings are decoded here, never assembled by the model.
         if value.range(of: #"^[0-9]{10}(?:\.[0-9]+)?$|^[0-9]{13}$"#, options: .regularExpression) != nil,
             let number = Double(value) {
             return Date(timeIntervalSince1970: number / (value.count == 13 ? 1000 : 1))
@@ -392,7 +378,7 @@ struct APIDataSpec: Codable {
         "properties": [
             "card": DataCardPreset.schema, "visuals": CardVisual.schema, "reminder": CardReminderRule.schema,
             "refreshLabel": ["type": "string", "description": "Refresh button label in the configured interface language; defaults to Refresh."],
-            "refreshSeconds": ["type": "number", "minimum": 15, "maximum": 86400,
+            "refreshSeconds": ["type": "number", "minimum": 15, "maximum": TaskRefresh.longestInterval,
                 "description": "Background refresh interval for a changing reading, even when collapsed. Use 60 for current quotes unless requested otherwise; omit for one-time results."],
             "url": [
                 "type": "string",
@@ -503,16 +489,13 @@ struct APIDataSpec: Codable {
 
 
 extension APIDataSpec {
-    /// Source adapters normalize edits before either agent or UI execution.
     func updatingInputs(_ fields: [String:String]) -> APIDataSpec {
         var spec = self
-        if spec.isWttrWeather {
-            if let day = fields["weatherDay"], day != spec.inputs?["weatherDay"], let key = spec.weatherDateKey {
+        if spec.hasLegacyForecastControls {
+            if spec.fields.contains(where: { $0.pointer.contains("/weather/{weatherDay}/") }), let day = fields["weatherDay"], day != spec.inputs?["weatherDay"], let key = spec.weatherDateKey {
                 spec.expectations?[key] = nil
             }
-            if let place = fields["weatherLocation"], place != spec.inputs?["weatherLocation"] {
-                // A deliberate location edit supersedes the original request's geographic constraints.
-                // Display the returned nearest city instead of relabelling old readings with the typed name.
+            if spec.url.contains("/{weatherLocation}"), let place = fields["weatherLocation"], place != spec.inputs?["weatherLocation"] {
                 for field in spec.fields where field.pointer.contains("/nearest_area/") {
                     spec.expectations?[field.key] = nil
                 }

@@ -19,7 +19,7 @@ struct SystemBrowserSettings: View {
                 }.labelsHidden().frame(width: 170)
             }
             if SystemBrowserApplication.sandboxed {
-                Text("Use the Orvlet-Browser build to run your default browser inside Orvlet.")
+                Text("Use the Ferrila-Browser build to run your default browser inside Ferrila.")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             }
             if engine == .builtIn, NativeChromium.available {
@@ -27,7 +27,7 @@ struct SystemBrowserSettings: View {
             }
             if engine == .systemBrowser {
                 if let application {
-                    Text("\(application.name) runs inside Orvlet with a separate, saved profile. New pages use this choice.")
+                    Text("\(application.name) runs inside Ferrila with a separate, saved profile. New pages use this choice.")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                     HStack {
                         Menu(application.supportsExtensionImport ? "Import cookies and extensions" : "Import cookies") {
@@ -68,8 +68,8 @@ struct SystemBrowserSettings: View {
             }
         } message: {
             Text(application?.supportsExtensionImport == true
-                ? "Copy login cookies and enabled store extensions into Orvlet. Saved passwords, browsing history and open tabs are excluded. Your original browser stays unchanged; Orvlet's previous profile is kept as a backup."
-                : "Copy login cookies into Orvlet. Saved passwords, browsing history and open tabs are excluded. Your original browser stays unchanged; Orvlet's previous profile is kept as a backup.")
+                ? "Copy login cookies and enabled store extensions into Ferrila. Saved passwords, browsing history and open tabs are excluded. Your original browser stays unchanged; Ferrila's previous profile is kept as a backup."
+                : "Copy login cookies into Ferrila. Saved passwords, browsing history and open tabs are excluded. Your original browser stays unchanged; Ferrila's previous profile is kept as a backup.")
         }
     }
     private func showExtensions() {

@@ -1,0 +1,121 @@
+import Foundation
+
+struct ModelProposal {
+    let response: [String: Any]
+    let tools: [[String: Any]]
+
+    @MainActor static func answer(_ reply: String, authoredLinks: [String]? = nil) -> Self {
+        let call = GoalSubmission.answerCall(reply, authoredLinks: authoredLinks)
+        let finish = AgentToolRegistry.definitions.filter {
+            ($0["function"] as? [String: Any])?["name"] as? String == "finish"
+        }
+        return Self(response: ["tool_calls": [call]], tools: finish)
+    }
+}
+
+struct ActionBatch {
+    struct Step {
+        let id: String
+        let action: PreparedAction
+        let input: [String: Any]
+        let signature: String
+        let wire: [String: Any]
+    }
+    var steps: [Step] = []
+}
+
+@MainActor
+extension AgentController {
+    func prepareBatch(_ calls: [[String: Any]], tools: [[String: Any]], rejected: [String: ToolArgumentError] = [:],
+                      inspecting: (String, [String: Any]) -> Void = { _, _ in }) throws -> ActionBatch {
+        guard (1...8).contains(calls.count) else {
+            throw AppError.message("Use a tool, or finish(answer/needs_input). Text alone cannot complete an action.")
+        }
+        let offered = tools.compactMap { $0["function"] as? [String:Any] }
+        var batch = ActionBatch()
+        var ids = Set<String>()
+        var hasInterface = false
+        for (index, call) in calls.enumerated() {
+            guard let id = call["id"] as? String, !id.isEmpty, ids.insert(id).inserted,
+                  var function = call["function"] as? [String: Any], var name = function["name"] as? String else {
+                throw AppError.message("Use named functions with unique tool call IDs.")
+            }
+            var input = try ToolContract.payload(function["arguments"], tool: name)
+            if let raw = input.removeValue(forKey:"deliveries"), !(raw is NSNull) {
+                guard index == 0, RequestRun.current?.submission != nil else {
+                    throw ToolArgumentError(path:"$.deliveries",issue:"Declare deliveries on the first call of the batch.")
+                }
+                let outputs = try DeliveryGoal.decode(raw).map { item in
+                    try item.bound(in:model.work) { handle in
+                        guard let id = UUID(uuidString:handle), let revision = executionLedger.observedRevisions[id],
+                              item.canBind(id, revision:revision, in:model.work) else {
+                            throw ToolArgumentError(path:"$.deliveries.target",issue:"Choose a current result ID from inspect_results.")
+                        }
+                        return DeliveryGoal.Binding(artifact:id,revision:revision)
+                    }
+                }
+                try executionLedger.declare(outputs)
+            }
+            if RequestRun.current?.submission != nil && !executionLedger.declared {
+                throw ToolArgumentError(path:"$.deliveries", issue:"Declare the requested outputs before execution, including a single deliverable.")
+            }
+            if name == "repair_step" {
+                guard offered.contains(where: { $0["name"] as? String == name }),
+                      calls.count == 1, let previous = failedStep else {
+                    throw AppError.message("Repair one retained step at a time.")
+                }
+                name = previous.name
+                inspecting(name, previous.arguments)
+                input = try previous.repaired(input)
+            }
+            inspecting(name, input)
+            guard let spec = offered.first(where:{ $0["name"] as? String == name }) else { throw AppError.message("Load this capability before using its tools.") }
+            if recovery.exhausted(name, input) {
+                let source = input["source"] as? [String: Any] ?? input
+                let route = (source["url"] as? String).map(SourceReadFailure.route) ?? name
+                throw AppError.message("Unavailable for this request: " + route + ". Use the available response or another source.")
+            }
+            let signature = RequestExecutionLedger.signature(name, input, goal: input["goal"] as? Int)
+            if let previous = rejected[signature] {
+                throw ToolArgumentError(path: previous.path, issue: "these unchanged arguments already failed: " + previous.issue)
+            }
+            let action: PreparedAction
+            do {
+                action = try prepareAction(name, input)
+                if let params = spec["parameters"] as? [String:Any],
+                   let fields = params["properties"] as? [String:[String:Any]] {
+                    for (key, field) in fields where field["enum"] != nil {
+                        if let value = action.arguments[key] {
+                            do { try ToolContract.validate(value,schema:field,path:"$." + key) }
+                            catch { throw ToolArgumentError(path:"$." + key,issue:field["description"] as? String ?? "Choose an option available to this run.") }
+                        }
+                    }
+                }
+                _ = try executionLedger.resolveGoal(action.goal)
+            } catch {
+                if calls.count == 1, FailedStep.tools.contains(name) {
+                    failedStep = FailedStep(name: name, arguments: input)
+                }
+                throw error
+            }
+            if [.handoffCodex, .develop, .runPython, .runCommand, .publishFiles, .discoverTools, .callTool].contains(action.tool) && calls.count > 1 {
+                throw ToolArgumentError(path: "$.tool_calls", issue: "Run a draft alone and inspect its observations before choosing the next step")
+            }
+            if action.tool == .finish && index != calls.count - 1 {
+                throw ToolArgumentError(path: "$.tool_calls", issue: "Finish must be the final step.")
+            }
+            if action.tool.capability.publishesInterface {
+                guard !hasInterface else {
+                    throw ToolArgumentError(path: "$.tool_calls", issue: "Publish executable interfaces sequentially. Arrange retained results together with present_results.")
+                }
+                hasInterface = true
+            }
+            var wire = call
+            function["name"] = name
+            function["arguments"] = JSONText.encode(input)
+            wire["function"] = function
+            batch.steps.append(.init(id: id, action: action, input: input, signature: signature, wire: wire))
+        }
+        return batch
+    }
+}

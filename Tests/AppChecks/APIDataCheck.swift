@@ -23,7 +23,8 @@
                 calculation:
                     "const value=Number(input.amount)*Number(state.rate); if(!Number.isFinite(value))throw Error('Invalid amount'); return {state:{converted:value.toFixed(2)}};",
                 outputs: [APIDataOutput(key: "converted", label: "Result", unitKey: "quote")],
-                expectations: ["base": "{fromCurrency}", "quote": "{toCurrency}"], maxAgeSeconds: 432000)
+                expectations: ["base": "{fromCurrency}", "quote": "{toCurrency}"], maxAgeSeconds: 432000,
+                card: .init(kind: .currency, primaryKey: "converted", unitKey: "quote", rateKey: "rate"))
         }
         static func run() async throws -> [String] {
             var checks: [String] = []
@@ -132,21 +133,20 @@
                 values["converted"] == "47.60" && values["sourceDate"] == "Data as of " + today,
                 "API conversion uses the fetched rate and source date, not a model constant")
             let invalid = CardMarkup(html: "<script>bad()</script>", compactHTML: "", css: "")
-            let surface = try spec.surface(title: "Currency conversion", state: values, proposed: invalid)
+            try check((try? spec.surface(title: "Currency conversion", state: values, proposed: invalid)) == nil,
+                      "Invalid markup is rejected instead of secretly saving the default")
+            let surface = try spec.surface(title: "Currency conversion", state: values)
             try check(
                 surface.fields.count == 3 && surface.markup.html.contains("data-field='amount'")
                     && surface.markup.html.contains("sourceDate") && surface.markup.html.contains("refreshData")
                     && surface.markup.compactHTML.contains("converted"),
-                "Invalid generated styling falls back to a bound result with source, date and refresh")
+                "An omitted layout uses the default with source, date and refresh")
             let unwired = CardMarkup(
                 html: surface.markup.html.replacingOccurrences(of: "data-input='updateData'", with: "")
                     .replacingOccurrences(of: "data-change='updateData'", with: ""),
                 compactHTML: surface.markup.compactHTML, css: surface.markup.css)
-            let rewired = try spec.surface(title: "Currency conversion", state: values, proposed: unwired)
-            try check(
-                rewired.markup.html.contains("data-input='updateData'")
-                    && rewired.markup.html.contains("data-change='updateData'"),
-                "Generated layouts receive host-managed input behavior without another model call")
+            let manual = try spec.surface(title: "Currency conversion", state: values, proposed: unwired)
+            try check(manual.markup.hasSameDesign(as: unwired), "Manual inputs remain manual across reconstruction")
             let restored = try JSONDecoder().decode(TaskSurface.self, from: JSONEncoder().encode(surface))
             try check(
                 restored.apiData?.url == spec.url && restored.actions.first?.kind == .remote,
@@ -197,9 +197,12 @@
             rejected = false
             do { _ = try await model.apiData.read(spec) } catch { rejected = true }
             try check(rejected, "Missing API fields fail validation instead of silently yielding a plausible number")
+            var protectedURL = URLComponents(string: "https://example.com/data")!
+            protectedURL.user = "fixture-user"
+            protectedURL.password = "fixture-password"
             for raw in [
                 "http://example.com/data", "https://127.0.0.1/data", "https://localhost/data",
-                "https://" + "user:pass" + "@example.com/data", "https://example.com/data?api_key=synthetic",
+                protectedURL.string!, "https://example.com/data?api_key=synthetic",
             ] {
                 rejected = false
                 do { _ = try PublicDataClient.url(raw) } catch { rejected = true }
@@ -507,6 +510,9 @@
             let identical = try await quotes.read(exchange)
             try check(exchange.presentationState(identical)["currencyRateEquation"] == "1 HKD = 1 HKD",
                 "A verified same-currency pair shows its unit rate exactly")
+            exchange.card?.rateKey = nil
+            try check(exchange.presentationState(identical)["currencyRateEquation"] == "",
+                "A known host cannot supply an undeclared rate binding")
             exchange.url = "https://example.org/quote/{fromCurrency}/{toCurrency}"
             var unbound = identical
             unbound["sourceRequest"] = try exchange.requestURL().absoluteString
@@ -597,7 +603,7 @@
             model.busy = false
             model.finishAmbientRequest()
             var legacy = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
-            try check(legacy.preferredInterfaceLanguage == "English", "Legacy settings default to English")
+            try check(legacy.preferredInterfaceLanguage == legacy.commandBarLanguage.text("中文", "English"), "Unspecified language follows the command bar")
             var draft = legacy
             draft.interfaceLanguage = "  Português do Brasil  "
             legacy.applyPreferences(from: draft)
@@ -605,7 +611,7 @@
             try check(restored.preferredInterfaceLanguage == "Português do Brasil" && restored.interfaceLanguageInstruction.contains("Português do Brasil"), "A freely entered interface language survives a settings round trip")
             draft.interfaceLanguage = "  "
             legacy.applyPreferences(from: draft)
-            try check(legacy.preferredInterfaceLanguage == "English", "Clearing the preference restores English")
+            try check(legacy.preferredInterfaceLanguage == legacy.commandBarLanguage.text("中文", "English"), "Clearing the override follows the command bar")
             var attempts = 0
             let recovered = try await PublicDataClient.readWithRetry {
                 attempts += 1
@@ -710,7 +716,7 @@
                     code: model.taskCode,
                     fetch: { url in
                         fetches += 1
-                        return try await PublicDataClient().fetch(url)
+                        return try await PublicDataClient.fetch(url)
                     })
                 let start = Date()
                 let spec = currency()

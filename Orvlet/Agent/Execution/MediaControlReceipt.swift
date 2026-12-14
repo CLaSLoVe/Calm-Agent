@@ -2,33 +2,29 @@ import Foundation
 
 @MainActor
 extension AgentController {
-    /// Transport proof belongs to the player, independent of page composition.
     func verifiedPlayback(requireAudible: Bool) async throws -> [String: Any] {
         let browser = model.browser
         let navigation = browser.navigationGeneration
-        let initial = try await model.observation()
-        try Task.checkCancellation()
-        guard model.browser === browser, !browser.disposed, browser.navigationGeneration == navigation else { throw CancellationError() }
-        try await Task.sleep(for: .milliseconds(1100))
-        let later = try await model.observation()
-        try Task.checkCancellation()
-        guard model.browser === browser, !browser.disposed, browser.navigationGeneration == navigation else { throw CancellationError() }
-        guard MusicPlayback.advances(from: initial, to: later, minimum: 0.2),
-            !requireAudible || later["audible"] as? Bool == true
-        else {
-            throw AppError.message(
-                "Playback is not yet verified. Check the player, mute, ads, sign-in or loading state and continue.")
+        let generation = browser.playbackGeneration
+        var previous: [String: Any] = [:]
+        return try await EffectConfirmation.observe(seconds: 30) { [self] in
+            let later = try await model.observation()
+            try Task.checkCancellation()
+            guard model.browser === browser, !browser.disposed, browser.navigationGeneration == navigation,
+                  browser.playbackGeneration == generation else { throw CancellationError() }
+            if later["playbackFailed"] as? Bool == true { throw PlaybackSourceUnavailable() }
+            defer { previous = later }
+            guard MusicPlayback.advances(from: previous, to: later),
+                  !requireAudible || later["audible"] as? Bool == true else { return nil }
+            return later
         }
-        return later
     }
 
-    /// A capability verifies its real effect. Routing (Jev or main model) does not change execution.
     func executeMediaControl(_ input: [String: Any]) async throws -> [String: Any] {
         guard let operation = input["operation"] as? String, PageBinding.mediaOperations.contains(operation) else {
             throw AppError.message("Choose a supported playback control.")
         }
         let revision = steeringRevision
-        if let owner = model.requestPageID { try await model.prepareTaskSource(owner) }
         let player = model.browser
         let before = try await model.observation()
         try Task.checkCancellation()
@@ -42,43 +38,54 @@ extension AgentController {
         var action = input
         action["action"] = "media"
         action["operation"] = op
-        _ = try await dispatch("act", action)
         try Task.checkCancellation()
-        var after = try await model.observation()
-        if ["play", "next", "previous"].contains(op) {
-            after = try await verifiedPlayback(
-                requireAudible:
-                    before["muted"] as? Bool != true && (before["volume"] as? Double ?? 1) > 0)
-        }
-        let sameSource = before["url"] as? String == after["url"] as? String
+        guard revision == steeringRevision, model.browser === player else { throw CancellationError() }
+        _ = try await executeBrowserTool("act", action, revision: revision)
+        try Task.checkCancellation()
+        guard model.browser === player, revision == steeringRevision else { throw CancellationError() }
         let value = (input["value"] as? NSNumber)?.doubleValue
-        let confirmed: Bool
-        switch op {
-        case "play": confirmed = sameSource && after["playing"] as? Bool == true
-        case "pause": confirmed = sameSource && after["hasMedia"] as? Bool == true && after["playing"] as? Bool == false
-        case "next", "previous":
-            let expected = op == "next" ? queue?.upcoming.first?.id : queue?.previous.last?.id
-            confirmed =
-                expected.map { MusicTrack.videoID(after["url"] as? String ?? "") == $0 }
-                ?? (!sameSource && after["playing"] as? Bool == true)
-        case "volume":
-            confirmed = sameSource && value.map { abs((after["volume"] as? Double ?? -1) - $0) < 0.02 } == true
-        case "seek":
-            confirmed = sameSource && value.map { abs((after["currentTime"] as? Double ?? -10) - $0) < 3 } == true
-        case "mute", "unmute": confirmed = sameSource && after["muted"] as? Bool == (op == "mute")
-        case "toggleMute": confirmed = sameSource && (before["muted"] as? Bool) != (after["muted"] as? Bool)
-        case "loop", "unloop": confirmed = sameSource && after["looping"] as? Bool == (op == "loop")
-        default: confirmed = false
+        let transport = ["play", "next", "previous"].contains(op)
+        let requireAudible = before["muted"] as? Bool != true && (before["volume"] as? Double ?? 1) > 0
+        let generation = player.playbackGeneration
+        let navigation = player.navigationGeneration
+        var previous: [String: Any] = [:]
+        let after: [String: Any] = try await EffectConfirmation.observe(seconds: transport ? 30 : 5) { [self] in
+            let after = try await model.observation()
+            try Task.checkCancellation()
+            guard model.browser === player, revision == steeringRevision, !player.disposed,
+                  generation == player.playbackGeneration, navigation == player.navigationGeneration else { throw CancellationError() }
+            let sameSource = before["url"] as? String == after["url"] as? String
+            if transport, after["playbackFailed"] as? Bool == true { throw PlaybackSourceUnavailable() }
+            if transport {
+                defer { previous = after }
+                guard MusicPlayback.advances(from: previous, to: after),
+                      !requireAudible || after["audible"] as? Bool == true else { return nil }
+            }
+            let confirmed: Bool
+            switch op {
+            case "play": confirmed = sameSource
+            case "pause": confirmed = sameSource && after["hasMedia"] as? Bool == true && after["playing"] as? Bool == false
+            case "next", "previous":
+                let expected = op == "next" ? queue?.upcoming.first?.id : queue?.previous.last?.id
+                confirmed = expected.map { MusicTrack.videoID(after["url"] as? String ?? "") == $0 } ?? !sameSource
+            case "volume":
+                confirmed = sameSource && value.map { abs((after["volume"] as? Double ?? -1) - $0) < 0.02 } == true
+            case "seek":
+                confirmed = sameSource && value.map { abs((after["currentTime"] as? Double ?? -10) - $0) < 3 } == true
+            case "mute", "unmute": confirmed = sameSource && after["muted"] as? Bool == (op == "mute")
+            case "toggleMute": confirmed = sameSource && (before["muted"] as? Bool).flatMap { old in
+                (after["muted"] as? Bool).map { $0 != old }
+            } == true
+            case "loop", "unloop": confirmed = sameSource && after["looping"] as? Bool == (op == "loop")
+            default: confirmed = false
+            }
+            return confirmed ? after : nil
         }
         guard revision == steeringRevision else { throw CancellationError() }
-        guard confirmed else {
-            clearEffectVerification()
-            throw AppError.message("The player did not confirm the requested change.")
-        }
         if ["play", "next", "previous"].contains(op), after["audible"] as? Bool == true {
             model.beginBackgroundListening()
         }
-        if effectReply.isEmpty { verifyEffect(model.userText("已更新。", "Updated.")) }
+        if effectReply.isEmpty { verifyOperation(model.userText("已更新。", "Updated.")) }
         return ["verified": true, "operation": op, "state": AgentContext.page(after, detail: "state")]
     }
 }

@@ -2,7 +2,6 @@ import CryptoKit
 import Foundation
 import WebKit
 
-/// A site observation applies to one read operation. Never store a URL path, query, page text or credential.
 @MainActor
 final class SiteMemory {
     enum Access: String, Codable {
@@ -43,11 +42,8 @@ final class SiteMemory {
             let authParts: Set<Substring> = ["signin", "sign-in", "sign_in", "login", "log-in", "logon", "servicelogin", "authorize", "oauth2", "oauth"]
             login = parts.contains { authParts.contains($0) }
             logout = parts.contains { ["logout", "log-out", "signout", "sign-out"].contains($0) }
-            // These labels are host-defined. Opaque route IDs also separate arbitrary entries on the same origin.
             let operation = parts.last.flatMap { ["favorites", "favourites", "bookmarks", "saved", "collections", "library", "account", "profile"].contains($0) ? String($0) : nil }
             label = client == "api" ? "Public API" : login ? "Sign-in" : operation?.capitalized ?? "Page"
-            // Ignore analytics. A query or fragment may select a private resource or a different
-            // action, so decline ambiguous routes. Identity providers often include a return URL.
             if !login || client == "api" {
                 guard (url.queryItems ?? []).allSatisfy({
                     let name = $0.name.lowercased()
@@ -141,7 +137,6 @@ final class SiteMemory {
         return records(route.key).filter { $0.session == nil || $0.session == profile?.session }.max { $0.date < $1.date }
     }
 
-    /// Receipts are derived from a completed Orvlet navigation plus visible, structured page signals.
     func observe(requested: String, page: [String: Any], profile: BrowserProfile, taskID: UUID, verifiedReading: Bool = false) {
         guard model.persistHistory, let raw = page["url"] as? String,
             let intended = Route(requested, client: profile.client), let actual = Route(raw, client: profile.client),
@@ -219,18 +214,17 @@ final class SiteMemory {
 }
 
 extension AppModel {
-    func handleSiteReport(_ text: String, owner: UUID, reference: UUID?) -> Bool {
-        let command = text.lowercased()
-        guard !externalBrowser, command.range(of: #"^(?:请)?(?:记住|记一下|记下)|^(?:please )?remember\b"#, options: .regularExpression) != nil,
-            command.range(of: #"(登不上|登录不了|无法登录|登入不了|不能登录|没法登录|couldn.t (?:log|sign) in|can.t (?:log|sign) in|could not (?:log|sign) in|unable to (?:log|sign) in)"#, options: .regularExpression) != nil,
+    func handleSiteReport(_ text: String, owner: UUID, reference: UUID?, siteURL: String?) -> Bool {
+        guard !externalBrowser,
             let profile = browser.siteMemoryProfile else { return false }
-        let urls = AgentController.mentionedSiteURLs(text)
-        var url = urls.count == 1 ? urls[0] : nil
-        if urls.isEmpty, let reference,
-            let source = sideTasks.first(where: { $0.id == reference && $0.kind == .web })?.sourceURL { url = source }
+        let url: String?
+        if let siteURL, reference == nil, AgentController.mentionedSiteURLs(text).contains(siteURL) {
+            url = siteURL
+        } else if let reference, siteURL == nil {
+            url = sideTasks.first(where: { $0.id == reference && $0.kind == .web })?.sourceURL
+        } else { return false }
         guard let url, siteMemory.report(url: url, profile: profile, taskID: owner) else { return false }
-        let chinese = text.unicodeScalars.contains { (0x3400...0x9fff).contains($0.value) }
-        let reply = chinese ? "已记下你在这个入口遇到的登录问题。下次会重新检查。" : "Saved your sign-in report for this entry. I’ll check access on the next visit."
+        let reply = "Saved your sign-in report for this entry. I’ll check access on the next visit."
         deliverReply(reply, kind: .information, taskID: owner)
         return true
     }
@@ -267,13 +261,12 @@ extension BrowserController {
 }
 
 extension AgentController {
-    /// Include only the exact source the user supplied or the selected task actually owns.
     func siteHints() -> [[String: String]] {
         guard model.persistHistory else { return [] }
         let selected = model.sideTasks.first { $0.id == activeTaskID }
         var urls = [recovery.siteDestination, selected?.sourceURL].compactMap { $0 }
         let ownerBrowser: BrowserController? = selected?.kind == .web
-            ? (activeTaskID == model.browser.id ? model.browser : model.parkedBrowsers[activeTaskID]) : nil
+            ? model.browserSessions.page(activeTaskID) : nil
         let pending = ownerBrowser?.pendingSignInEntry
         if let pending { urls.insert(pending, at: 0) }
         let api = try? selected?.taskSurface?.apiData?.requestURL().absoluteString
@@ -329,6 +322,6 @@ extension AgentController {
         }
         guard let detector = LinkDetector.detector else { return [] }
         let source = String(text.prefix(4000))
-        return detector.matches(in: source, range: NSRange(source.startIndex..., in: source)).compactMap { $0.url?.absoluteString }.prefix(2).map { $0 }
+        return detector.matches(in: source, range: NSRange(source.startIndex..., in: source)).compactMap { $0.url?.absoluteString }
     }
 }

@@ -7,7 +7,7 @@ extension AgentController {
         switch name {
         case "find_music":
             let music = try JSONDecoder().decode(MusicRequest.self, from: JSONSerialization.data(withJSONObject: input))
-            try bindMusicRequest(newPlayerQuote: music.newPlayerQuote)
+            try bindMusicRequest(independentPlayer: music.independentPlayer == true)
             if music.placement == .replace { model.activeRequest?.expectsPlayback = true }
             do {
                 let reply = try await executeMusicRequest(
@@ -39,13 +39,13 @@ extension AgentController {
             pendingSurface = plan
             return ["ok": true, "reused": true]
         case "navigate":
+            guard recovery.remainingExploration > 0 else { throw ExplorationLimit() }
             let destination = input["url"] as? String
             if let destination {
                 if model.playbackSources.avoids(destination), model.activeRequest?.expectsPlayback == true || requestIntent.playbackIntent == "play" {
                     throw PlaybackSourceUnavailable()
                 }
                 recovery.siteDestination = destination
-                recovery.attemptingPage(destination)
             }
             if !preparedBrowser {
                 try model.prepareBrowserForNewTask(destination: destination)
@@ -81,7 +81,7 @@ extension AgentController {
             model.hasCustomSurface = false
             if !model.pinned {
                 model.install(.webpage)
-                if !model.collapsed && !model.chatVisible { model.selectChat(false) }
+                if !model.collapsed && !model.chatVisible && model.suspendedBar == nil { model.selectChat(false) }
             }
             let page = try await model.performBrowserAction(a)
             try Task.checkCancellation()
@@ -94,16 +94,6 @@ extension AgentController {
                 model.activeRequest?.expectsPlayback = true
                 model.markPlaybackTask(model.browser.id)
                 if model.playbackSources.avoids(model.webURL) { throw PlaybackSourceUnavailable() }
-            }
-            // Resolve an exact, unique accessible name when a provider omits role.
-            // Never interpret arbitrary CSS, aliases or ambiguous matches as a target.
-            if ["click", "type", "select", "submit"].contains(input["action"] as? String ?? ""), input["id"] == nil,
-                input["role"] == nil,
-                let name = input["name"] as? String
-            {
-                let observed = try await model.observation()
-                let matches = (observed["elements"] as? [[String: Any]] ?? []).filter { $0["label"] as? String == name }
-                if matches.count == 1, let id = matches.first?["id"] as? String { input["id"] = id }
             }
             operatedPage = true
             ownCurrentPage()
@@ -130,8 +120,6 @@ extension AgentController {
                 let rows = model.lastObservation["elements"] as? [[String: Any]],
                 let href = rows.first(where: { $0["id"] as? String == target })?["href"] as? String,
                 model.playbackSources.avoidsLink(href, on: model.webURL) { throw PlaybackSourceUnavailable() }
-            // Agent page clicks must not toggle an already playing player. Direct
-            // human page interaction and native pause controls remain unrestricted.
             input["preservePlayback"] = requestIntent.playbackIntent != "pause"
             if input["action"] as? String == "reload" { input["fresh"] = true }
             if model.playbackSources.avoids(model.webURL), input["action"] as? String == "reload",
@@ -141,7 +129,6 @@ extension AgentController {
                 let href = row["href"] as? String, let base = URL(string: model.webURL),
                 let target = URL(string: href, relativeTo: base)?.absoluteURL,
                 target.scheme == "http" || target.scheme == "https" {
-                // Keep the original protected operation through its sign-in redirect.
                 if SiteMemory.Route(target.absoluteString, client: "")?.login != true || recovery.siteDestination == nil {
                     recovery.siteDestination = target.absoluteString
                 }
@@ -160,7 +147,6 @@ extension AgentController {
                 page["playing"] as? Bool == true, page["adPlaying"] as? Bool != true,
                 let i = model.sideTasks.firstIndex(where: { $0.id == model.browser.id })
             {
-                // Explicit agent playback intent, not incidental media on an information page.
                 model.sideTasks[i].listening = true
                 model.sideTasks[i].prefersSource = false
             }
@@ -170,7 +156,6 @@ extension AgentController {
             pendingSurface = nil
             if model.requestCardID != nil { ownCurrentPage() }
             var plan = try InterfaceComposer.decodePlan(JSONText.encode(input))
-            try plan.markup?.validateLanguage(model.settings.preferredInterfaceLanguage)
             plan.markup?.interfaceLanguage = model.settings.preferredInterfaceLanguage
             plan.readings = try checkedPageReadings(plan.readings ?? [], values: input["readingValues"] as? [String: String], observation: model.lastObservation)
             let mapped = try plan.validated(observation: model.lastObservation)
@@ -225,6 +210,7 @@ extension AgentController {
 
     private func recoverMusicSearch(_ request: MusicRequest) async throws -> [String: Any] {
         guard request.placement == .replace else { throw MusicSelectionUnavailable() }
+        try DecisionLimit.claimRetry(or: MusicSelectionUnavailable())
         let revision = steeringRevision
         if let owner = model.requestPageID {
             try await model.prepareTaskSource(owner, replacingMedia: true)

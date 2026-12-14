@@ -22,8 +22,6 @@ final class SurfaceCache {
         guard let url = URL(string: raw), url.host != nil, ["https", "http"].contains(url.scheme ?? "") else {
             return nil
         }
-        // Content IDs (for example YouTube v=) are part of task identity.
-        // A valid action binding does not make another page's factual HTML reusable.
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
         components.fragment = nil
         components.scheme = components.scheme?.lowercased()

@@ -111,7 +111,7 @@
                 contentRect: NSRect(x: 160, y: 160, width: 520, height: 710), styleMask: [.titled, .closable],
                 backing: .buffered, defer: false)
             window.title = "Orvlet Models Preview"
-            window.contentView = NSHostingView(rootView: SettingsView(model: model, initialTab: 2))
+            window.contentView = NSHostingView(rootView: SettingsView(model: model, initialTab: 1))
             previewWindow = window
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)

@@ -55,7 +55,7 @@ enum SiteMemoryCheck {
         }
 
         let first = UUID(), second = UUID()
-        try check(model.handleSiteReport("记住 https://example.org/saved 我上次登不上", owner: first, reference: nil) &&
+        try check(model.handleSiteReport("记住 https://example.org/saved 我上次登不上", owner: first, reference: nil, siteURL: "https://example.org/saved") &&
             model.siteMemory.hint(url: "https://example.org/saved", profile: profile)?.access == .userReported,
             "An explicit sign-in report is attributable to the human and scoped to their entry")
         let endpoint = "https://example.org/api/favorites"

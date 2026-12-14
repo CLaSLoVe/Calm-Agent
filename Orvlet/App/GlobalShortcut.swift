@@ -23,30 +23,55 @@ enum SummonShortcut: String, Codable, CaseIterable {
 final class GlobalShortcut {
     private var hotKey: EventHotKeyRef?
     private var handler: EventHandlerRef?
-    let action: () -> Void
-    init(action: @escaping () -> Void) { self.action = action }
+    enum Gesture { case down, tap, hold, release }
+    private let action: (Gesture) -> Void
+    private var threshold: Task<Void, Never>?
+    private var held = false
+    private var down = false
+    init(action: @escaping (Gesture) -> Void) { self.action = action }
+
+    func receive(pressed: Bool) {
+        if pressed {
+            guard !down else { return }
+            down = true
+            action(.down)
+            threshold = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled, let self, down else { return }
+                held = true
+                action(.hold)
+            }
+        } else {
+            guard down else { return }
+            threshold?.cancel()
+            threshold = nil
+            down = false
+            action(held ? .release : .tap)
+            held = false
+        }
+    }
+
     func register(_ shortcut: SummonShortcut) -> Bool {
-        if let hotKey {
-            UnregisterEventHotKey(hotKey)
-            self.hotKey = nil
+        unregister()
+        var events = [UInt32(kEventHotKeyPressed), UInt32(kEventHotKeyReleased)].map {
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: $0)
         }
-        if handler == nil {
-            var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-            let status = InstallEventHandler(
-                GetApplicationEventTarget(),
-                { _, _, pointer in
-                    guard let pointer else { return OSStatus(eventNotHandledErr) }
-                    let owner = Unmanaged<GlobalShortcut>.fromOpaque(pointer).takeUnretainedValue()
-                    Task { @MainActor in owner.action() }
-                    return noErr
-                }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
-            guard status == noErr else { return false }
-        }
+        let status = InstallEventHandler(GetApplicationEventTarget(), { _, event, pointer in
+            guard let event, let pointer else { return OSStatus(eventNotHandledErr) }
+            let owner = Unmanaged<GlobalShortcut>.fromOpaque(pointer).takeUnretainedValue()
+            let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+            MainActor.assumeIsolated { owner.receive(pressed: pressed) }
+            return noErr
+        }, events.count, &events, Unmanaged.passUnretained(self).toOpaque(), &handler)
+        guard status == noErr else { return false }
         return RegisterEventHotKey(
             UInt32(kVK_Space), shortcut.modifiers, EventHotKeyID(signature: 0x4F52_564C, id: 1),
             GetApplicationEventTarget(), 0, &hotKey) == noErr
     }
     func unregister() {
+        threshold?.cancel()
+        down = false
+        if held { action(.release); held = false }
         if let hotKey {
             UnregisterEventHotKey(hotKey)
             self.hotKey = nil

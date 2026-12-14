@@ -5,6 +5,27 @@
 
     @MainActor
     enum BuiltinCardsCheck {
+        static func capsuleNames(_ host:NSView,titles:[String],value:Int) async throws -> Set<String> {
+            func compactWebViews(_ node: NSView) -> [WKWebView] {
+                if let page = node as? WKWebView { return [page] }
+                return node.subviews.flatMap(compactWebViews)
+            }
+            var names = Set<String>()
+            for _ in 0..<60 {
+                names.removeAll()
+                for page in compactWebViews(host) {
+                    let name = try? await page.evaluateJavaScript("""
+                        (() => {const s=document.querySelector('.calm-glance small'),v=document.querySelector('.calm-glance strong');
+                            return s && s.scrollWidth <= s.clientWidth && v?.textContent==='\(value)' ? s.textContent : ''})()
+                        """)
+                    if let name = name as? String { names.insert(name) }
+                }
+                if names == Set(titles) { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            return names
+        }
+
         static func background() async throws -> [String] {
             var checks: [String] = []
             let focus = BackgroundFocusCheck()
@@ -83,7 +104,17 @@
                 card: DataCardPreset(kind: .weather, primaryKey: "high"))
             let forecast = try weather.surface(title: "Weather", state: ["high": "25", "sourceHost": "example.com", "resultStatus": ""])
             try await render("weather", markup: forecast.markup, state: forecast.state, selector: ".weather-alternate", expected: "77 °F")
+            var explicit = weather
+            explicit.url = "https://wttr.in/Hong_Kong?format=j1"
+            let validated = try explicit.validated()
+            try StateMachineCheck.require(validated.url == explicit.url && validated.inputControls.isEmpty,
+                "A provider URL cannot introduce inputs or rewrite the requested location", &checks)
             let conversion = APIDataCheck.currency()
+            var generic = conversion
+            generic.card = nil
+            let plain = try generic.surface(title: "Independent", state: ["converted":"51.52","quote":"CNY","sourceHost":"api.frankfurter.dev","resultStatus":""])
+            try StateMachineCheck.require(plain.preset == nil && !plain.actions.contains { $0.operation == "swap" },
+                "Matching input values and a known host cannot select a preset or add actions", &checks)
             let currency = try conversion.surface(title: "Currency", state: ["base":"HKD","quote":"CNY","rate":"0.92","converted":"51.52",
                     "sourceHost":"api.frankfurter.dev","sourceRequest":try conversion.requestURL().absoluteString,"resultStatus":""])
             try await render("currency", markup: currency.markup, state: currency.state, selector: ".currency-preset", expected: "1 HKD",
@@ -126,23 +157,7 @@
             }.background(Color.white))
             panel.contentView = host
             panel.orderBack(nil)
-            func compactWebViews(_ node: NSView) -> [WKWebView] {
-                if let page = node as? WKWebView { return [page] }
-                return node.subviews.flatMap(compactWebViews)
-            }
-            var names = Set<String>()
-            for _ in 0..<60 {
-                names.removeAll()
-                for page in compactWebViews(host) {
-                    let name = try? await page.evaluateJavaScript("""
-                        (() => {const s=document.querySelector('.calm-glance small'),v=document.querySelector('.calm-glance strong');
-                            return s && s.scrollWidth <= s.clientWidth && v?.textContent==='14' ? s.textContent : ''})()
-                        """)
-                    if let name = name as? String { names.insert(name) }
-                }
-                if names == Set(titles) { break }
-                try await Task.sleep(for: .milliseconds(50))
-            }
+            let names = try await capsuleNames(host,titles:titles,value:14)
             try StateMachineCheck.require(names == Set(titles), "Two saved interactive capsules show distinct unclipped names beside identical values", &checks)
             func primaryButtons(_ node: NSView) -> [WindowDragArea.DragView] {
                 if let button = node as? WindowDragArea.DragView, button.onDoubleClick == nil, button.onClick != nil {
@@ -244,16 +259,11 @@
                             .init(key: "identity", label: "Code", pointer: "/id")
                         ])
                         source.expectations = ["identity": code]
-                        source.card = DataCardPreset(kind: .reading, primaryKey: "value")
-                        switch index {
-                        case 0: source.card?.subject = code
-                        case 1: source.card?.contextKey = "identity"
-                        default: source.card?.displayNameKey = "identity"
-                        }
+                        source.card = DataCardPreset(kind: .reading, primaryKey: "value", subject: name)
                         let id = UUID()
                         sampleIDs.append(id)
                         let service = APIDataService(code: model.taskCode, fetch: { _ in ["id": code, "value": 100] })
-                        let reading = try source.surface(title: headings[index], state: try await service.read(source), request: "关注" + name)
+                        let reading = try source.surface(title: headings[index], state: try await service.read(source))
                         model.publishTaskSurface(reading, id: id)
                     }
                     model.activeRequest = nil
@@ -289,7 +299,7 @@
                         ]
                     })
                 var currency = APIDataCheck.currency()
-                currency.card = DataCardPreset(kind: .currency, primaryKey: "converted", unitKey: "quote")
+                currency.card = DataCardPreset(kind: .currency, primaryKey: "converted", unitKey: "quote", rateKey: "rate")
                 currency = try currency.validated()
                 let surface = try currency.surface(title: "Currency", state: try await model.apiData.read(currency))
                 try check(
@@ -402,46 +412,27 @@
                 model.agent.interpretationOverride = nil
                 model.activeRequest = nil
 
-                // Recreate a previous host-generated form, including its plain currency inputs.
-                var legacy = surface
-                legacy.preset = nil
-                legacy.apiData?.card = nil
-                legacy.apiData?.controls = [
-                    APIDataControl(key: "amount", label: "Amount", kind: "number"),
-                    APIDataControl(key: "fromCurrency", label: "From"),
-                    APIDataControl(key: "toCurrency", label: "To"),
-                ]
-                legacy.markup = CardMarkup(
-                    html:
-                        "<section class='data-result'><div class='data-inputs'><input type='number' data-field='amount'><input data-field='fromCurrency'><input data-field='toCurrency'></div><strong data-bind='converted'></strong><span data-bind='quote'></span><button data-action='refreshData'>Refresh</button></section>",
-                    compactHTML: "<strong data-bind='converted'></strong><span data-bind='quote'></span>",
-                    css: APIDataSpec.genericDataCSS)
-                let legacyID = UUID()
-                model.publishTaskSurface(try legacy.validated(), id: legacyID)
-                model.sideTasks[model.sideTasks.firstIndex(where: { $0.id == legacyID })!].dataUpdatedAt = Date()
-                model.selectTask(legacyID, expanded: true)
-                let migratedCard = try await rendered(
+                let pickerID = UUID()
+                try model.commitTaskSurface(surface, id: pickerID, ticket: nil)
+                model.selectTask(pickerID, expanded: true)
+                let picker = try await rendered(
                     ".currency-preset", ready: "document.querySelector('[data-field=fromCurrency]').options.length>64")
-                let upgraded = model.sideTasks.first(where: { $0.id == legacyID })!
-                try check(
-                    upgraded.taskSurface?.preset == "currency"
-                        && upgraded.presentation.html.contains("swapCurrencies")
-                        && upgraded.title == "Currency converter",
-                    "Opening an old standard currency form upgrades its picker and layout without another model call")
-                try check(
-                    (try await migratedCard.evaluateJavaScript("document.querySelectorAll('select').length===2"))
-                        as? Bool == true,
-                    "Legacy plain-text currency fields become actual keyboard-accessible native selectors")
+                let installed = model.sideTasks.first(where: { $0.id == pickerID })!
+                try check(installed.taskSurface?.preset == "currency" && installed.presentation.html.contains("swapCurrencies"),
+                         "The persisted currency preset retains its controls")
+                try check((try await picker.evaluateJavaScript("document.querySelectorAll('select').length===2")) as? Bool == true,
+                          "Currency fields use keyboard-accessible selectors")
+                model.interfaceMemory.remember(installed, purpose: "Convert currency")
                 let choices = FastCardReuse.candidates(
-                    text: "Convert 100 USD to CNY", recipes: [try model.interfaceMemory.recipe(legacyID.uuidString)])
+                    text: "Convert 100 USD to CNY", recipes: [try model.interfaceMemory.recipe(pickerID.uuidString)])
                 try check(
                     choices.count == 1 && choices[0].slots.allSatisfy({ $0.values.count <= 64 }),
                     "A complete native currency picker retains a bounded Jev reuse path")
-                var custom = upgraded.presentation
+                var custom = installed.presentation
                 custom.css += ".preset-number{font-size:28px}"
-                try model.applyInterfaceRevision(legacyID, markup: custom, original: upgraded)
-                model.upgradeStandardCard(legacyID)
-                let customized = model.sideTasks.first(where: { $0.id == legacyID })!
+                try model.applyInterfaceRevision(pickerID, markup: custom, original: installed)
+                model.upgradeStandardCard(pickerID)
+                let customized = model.sideTasks.first(where: { $0.id == pickerID })!
                 let recreated = try customized.taskSurface!.apiData!.surface(
                     title: customized.title, state: customized.state, proposed: customized.presentation)
                 try check(
@@ -474,7 +465,7 @@
                             },
                         ] as [String: Any]
                     })
-                let weather = try APIDataSpec(
+                let legacy = APIDataSpec(
                     url: "https://wttr.in/Hong_Kong?format=j1",
                     fields: [
                         APIDataField(key: "temperature", label: "Temperature", pointer: "/weather/1/maxtempC"),
@@ -488,7 +479,10 @@
                     ],
                     expectations: ["country": "Hong Kong", "date": "2026-11-05"],
                     card: DataCardPreset(kind: .weather, primaryKey: "temperature", contextKey: "country")
-                ).validated()
+                )
+                guard let weather = legacy.upgradingSavedPreset(legacy.card, state: [:]) else {
+                    throw AppError.message("The saved forecast could not be restored")
+                }
                 let weatherState = try await model.apiData.read(weather)
                 try check(
                     weather.fields.first?.unit == "°C" && weather.inputs?["weatherDay"] == "1"

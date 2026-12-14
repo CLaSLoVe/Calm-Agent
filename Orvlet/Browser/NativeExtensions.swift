@@ -2,7 +2,6 @@ import AppKit
 import Combine
 import CryptoKit
 
-/// Extension packages belong to the native profile, never to the signed bundle.
 @MainActor
 final class NativeExtensions: ObservableObject {
     struct Entry: Codable, Identifiable, Equatable {
@@ -70,7 +69,6 @@ final class NativeExtensions: ObservableObject {
     }
     func remove(_ id: String) throws {
         guard entries.contains(where: { $0.id == id }) else { return }
-        // Keep files until restart: a worker may still be using this package.
         try save(entries.filter { $0.id != id })
     }
     static func manifest(at directory: URL) throws -> [String: Any] {

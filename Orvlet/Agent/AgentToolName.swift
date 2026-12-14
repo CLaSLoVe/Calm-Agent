@@ -1,12 +1,19 @@
 import Foundation
 
-/// Stable wire names. Domains select executors; they do not grant permissions.
 enum AgentToolName: String, CaseIterable {
     enum Domain { case data, workspace, native, browser, completion }
+    case deviceCapabilities = "device_capabilities"
+    case discoverTools = "discover_tools"
+    case callTool = "call_tool"
     case loadTools = "load_tools"
+    case cardLibrary = "card_library"
     case manageTask = "manage_task"
     case readValue = "read_value"
     case showReadings = "show_readings"
+    case httpRequest = "http_request"
+    case searchPublic = "search_public"
+    case readPublic = "read_public"
+    case createTextCard = "create_text_card"
     case inspectApi = "inspect_api"
     case queryApi = "query_api"
     case buildDataTool = "build_data_tool"
@@ -14,12 +21,18 @@ enum AgentToolName: String, CaseIterable {
     case presentResults = "present_results"
     case operateResult = "operate_result"
     case writeDocument = "write_document"
+    case workspaceFiles = "workspace_files"
+    case programLibrary = "program_library"
+    case develop
+    case runCommand = "run_command"
+    case runPython = "run_python"
+    case publishFiles = "publish_files"
     case runCode = "run_code"
+    case previewCard = "preview_card"
     case presentUi = "present_ui"
     case controlTask = "control_task"
     case reuseSavedUi = "reuse_saved_ui"
     case timerStart = "timer_start"
-    case calendarClarify = "calendar_clarify"
     case calendarCreate = "calendar_create"
     case findMusic = "find_music"
     case observe
@@ -32,23 +45,106 @@ enum AgentToolName: String, CaseIterable {
     case restore
     case screenshot
     case finish
+    case handoffCodex = "handoff_codex"
     case controlMedia = "control_media"
-    /// Inspection and final verification may always be repeated. Effects use request-scoped receipts.
-    var changesState: Bool {
-        switch self {
-        case .loadTools, .observe, .screenshot, .history, .inspectApi, .inspectResults, .calendarClarify, .finish: return false
-        default: return true
-        }
+
+    enum Effect { case read, write, fileAccess, taskControl, http }
+    enum Access { case agent, bridge, observedPage, human, humanInstruction }
+    enum ProgramAccess { case publicRead, localRead, projectAction }
+    enum ReferenceKind: String { case publicURL, project }
+    struct Export {
+        let kind: ReferenceKind
+        let rows: String
+        let key: String
+        var version: String? = nil
     }
-    var domain: Domain {
+    struct Selection {
+        let kind: ReferenceKind
+        let parameter: String
+        var conflicts: Set<String> = []
+    }
+    struct Capability {
+        let export: Export?
+        let selection: Selection?
+        let programAccess: ProgramAccess?
+        let domain: Domain
+        let effect: Effect
+        let access: Access
+        let preparesPage: Bool
+        let publishesInterface: Bool
+
+        init(_ domain: Domain, _ effect: Effect, _ access: Access = .agent,
+             page: Bool = false, interface: Bool = false, program: ProgramAccess? = nil, export:Export? = nil, selection:Selection? = nil) {
+            self.export = export
+            self.selection = selection
+            programAccess = program
+            self.domain = domain
+            self.effect = effect
+            self.access = access
+            preparesPage = page
+            publishesInterface = interface
+        }
+
+        var bridgeEnabled: Bool { access == .bridge || access == .observedPage }
+        func writes(_ input: [String: Any]) -> Bool {
+            switch effect {
+            case .http: return input["method"] as? String != "GET" || input["service"] != nil || input["upload"] != nil
+            case .read: return false
+            case .write: return true
+            case .fileAccess: return input["code"] != nil
+            case .taskControl: return input["operation"] as? String != "inspect"
+            }
+        }
+
+    }
+
+    func declaresCompletion(_ input: [String: Any]) -> Bool {
+        if capability.domain == .completion { return true }
+        if let complete = input["complete"] as? Bool { return complete }
+        return self == .runCode && input["replyKey"] is String
+    }
+
+    var capability: Capability {
         switch self {
-        case .inspectApi, .readValue, .queryApi, .buildDataTool, .showReadings, .inspectResults, .presentResults, .operateResult: return .data
-        case .loadTools, .manageTask, .runCode, .writeDocument, .presentUi, .controlTask, .reuseSavedUi: return .workspace
-        case .timerStart, .calendarClarify, .calendarCreate: return .native
-        case .findMusic, .observe, .reuseUi, .navigate, .act, .composeUi, .visibility, .history, .restore, .screenshot,
-            .controlMedia:
-            return .browser
-        case .finish: return .completion
+        case .loadTools, .develop, .previewCard: return .init(.workspace, .read)
+        case .callTool: return .init(.workspace, .write, .humanInstruction)
+        case .deviceCapabilities: return .init(.workspace, .read, .human, program:.localRead)
+        case .discoverTools, .runPython, .runCommand: return .init(.workspace, .read, .human)
+        case .publishFiles: return .init(.workspace, .write, .human)
+        case .workspaceFiles: return .init(.workspace, .fileAccess)
+        case .programLibrary: return .init(.workspace, .taskControl, .human)
+        case .cardLibrary: return .init(.workspace, .taskControl, .humanInstruction)
+        case .manageTask: return .init(.workspace, .write, .agent)
+        case .controlTask: return .init(.workspace, .taskControl)
+        case .runCode: return .init(.workspace, .read)
+        case .writeDocument: return .init(.workspace, .write)
+        case .presentUi: return .init(.workspace, .write, interface: true)
+        case .reuseSavedUi: return .init(.workspace, .write, .agent, interface: true)
+        case .createTextCard: return .init(.workspace, .write, .human)
+        case .readPublic: return .init(.data, .read, program:.publicRead,
+            export:.init(kind:.publicURL,rows:"documents",key:"url"),
+            selection:.init(kind:.publicURL,parameter:"urls",conflicts:["observation"]))
+        case .httpRequest: return .init(.data,.http,.humanInstruction)
+        case .searchPublic: return .init(.data,.read,program:.publicRead,
+            export:.init(kind:.publicURL,rows:"results",key:"url"))
+        case .inspectApi: return .init(.data, .read, program: .publicRead)
+        case .inspectResults: return .init(.data, .read, program: .localRead,
+            export:.init(kind:.project,rows:"results",key:"id",version:"revision"),
+            selection:.init(kind:.project,parameter:"valuesFor"))
+        case .readValue, .queryApi, .buildDataTool, .presentResults: return .init(.data, .write, .agent)
+        case .showReadings: return .init(.data, .write, .agent)
+        case .operateResult: return .init(.data, .write, program: .projectAction)
+        case .calendarCreate, .timerStart: return .init(.native, .write, .humanInstruction)
+        case .findMusic: return .init(.browser, .write, .agent)
+        case .controlMedia: return .init(.browser, .write, page: true)
+        case .observe, .screenshot: return .init(.browser, .read, .bridge, page: true)
+        case .navigate: return .init(.browser, .write, .bridge, page: true)
+        case .act: return .init(.browser, .write, .observedPage, page: true)
+        case .composeUi, .reuseUi: return .init(.browser, .write, .observedPage, page: true, interface: true)
+        case .visibility, .restore: return .init(.browser, .write, .bridge)
+        case .history: return .init(.browser, .read, .bridge)
+        case .handoffCodex: return .init(.completion, .write, .human)
+        case .finish: return .init(.completion, .read, .bridge)
         }
     }
 }

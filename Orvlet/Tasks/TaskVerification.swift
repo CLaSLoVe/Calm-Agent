@@ -1,14 +1,24 @@
 import Foundation
 
-/// Describes behavior requested before the executor chooses a layout.
-enum TaskBehavior: String, Codable { case snapshot, live, advancing, interactive }
+enum TaskBehavior: String, Codable {
+    case snapshot, live, advancing, interactive
+
+    func requiresRuntime(for surface: TaskSurface) -> Bool {
+        guard surface.runtime == nil else { return false }
+        switch self {
+        case .live: return surface.apiData?.refreshSeconds == nil
+        case .advancing: return surface.markup.scene?.animated != true && surface.markup.program?.checks.contains(where: { $0.waitForChange != nil }) != true
+        case .snapshot, .interactive: return false
+        }
+    }
+}
 struct TaskActionCheck: Codable {
     var action: String
     var input: [String: String]
     var expected: [String: String] = [:]
     var expectedError: String? = nil
     static let schema: [String: Any] = [
-        "type": "array", "maxItems": 12,
+        "type": "array", "maxItems": TaskValues.keyLimit,
         "items": [
             "type": "object",
             "properties": [
@@ -34,8 +44,6 @@ extension TaskActionCheck {
 }
 @MainActor
 enum TaskVerification {
-    /// Saved definitions already passed the changed-input gate when first published.
-    /// Their checks still execute; fresh inputs may legitimately equal a saved check.
     enum DefinitionOrigin { case generated, saved }
     static func checkedActionOutput(_ response: [String: Any], at path: String) throws -> [String: String] {
         do { _ = try GeneratedReminder.fromAction(response) }
@@ -43,11 +51,37 @@ enum TaskVerification {
         return try TaskValues.decode(response)
     }
 
-    static func validateActions(
+    static func transitions(_ surface: TaskSurface, runtime: any TaskCodeExecuting) async throws -> String {
+        let decoder = JSONDecoder()
+        let items = try decoder.decode([String].self, from: Data((surface.state["items"] ?? "").utf8))
+        var proof: [String: Any] = ["orderedValues": items, "initial": surface.state["currentValue"] ?? ""]
+        let exhaustive = items.count * surface.actions.count <= 12
+        for action in surface.actions {
+            let targets = try decoder.decode([Int].self, from: Data((surface.state[action.id + "Targets"] ?? "").utf8))
+            guard items.count == targets.count, targets.allSatisfy(items.indices.contains) else { throw PipelineFailure.presentation }
+            if exhaustive {
+                for index in items.indices {
+                    var state = surface.state
+                    state["activeIndex"] = String(index)
+                    state["currentValue"] = items[index]
+                    let response = try await runtime.run(code: action.code ?? "", input: [:], state: state, declaredInputs: [])
+                    let result = try checkedActionOutput(response, at: "$.stateView.buttons")
+                    guard result["activeIndex"] == String(targets[index]), result["currentValue"] == items[targets[index]]
+                    else { throw PipelineFailure.presentation }
+                }
+            }
+            proof[action.id] = targets
+        }
+        return (exhaustive ? "Executed every transition. " : "Compiled transition table. ") +
+            "Each action maps every zero-based index to the following destination index: " + JSONText.encode(proof)
+    }
+
+    @discardableResult static func validateActions(
         _ surface: TaskSurface, runtime: any TaskCodeExecuting, required: Bool, origin: DefinitionOrigin = .generated
-    ) async throws {
+    ) async throws -> [String:String] {
+        var fileChecks = [String:String]()
         let checks = surface.checks ?? []
-        guard checks.count <= 12 else { throw ToolArgumentError(path: "$.checks", issue: "use at most twelve representative action checks") }
+        guard checks.count <= TaskValues.keyLimit else { throw ToolArgumentError(path: "$.checks", issue: "use at most \(TaskValues.keyLimit) representative action checks") }
         let actions = surface.actions.filter { $0.kind == .code }
         if required, !actions.isEmpty {
             let missing = Set(actions.map(\.id)).subtracting(checks.filter { $0.expectedError == nil }.map(\.action))
@@ -70,6 +104,7 @@ enum TaskVerification {
                 }
             }
         }
+        var rendered = Set<String>()
         var executed = Set<String>()
         for (index, check) in checks.enumerated() {
             let path = "$.checks[\(index)]"
@@ -81,11 +116,11 @@ enum TaskVerification {
                 expectedError.map({ !$0.isEmpty && $0.count <= 200 }) ?? true else {
                 throw ToolArgumentError(path: path + ".expected", issue: "supply visible expected outputs for success, or expectedError for invalid input")
             }
-            guard Set(check.input.keys).isSubset(of: Set(surface.fields)), check.input.count <= 12 else {
+            guard Set(check.input.keys).isSubset(of: Set(surface.fields)) else {
                 throw ToolArgumentError(path: path + ".input", issue: "use the declared inputs: " + surface.fields.joined(separator: ", "))
             }
             let outputs = Set(surface.state.keys).union(surface.runtime?.keys ?? []).union(surface.markup.bindingKeys)
-            guard Set(check.expected.keys).isSubset(of: outputs), check.expected.count <= 24 else {
+            guard Set(check.expected.keys).isSubset(of: outputs), check.expected.count <= TaskValues.keyLimit else {
                 throw ToolArgumentError(path: path + ".expected", issue: "unknown output keys: " + Set(check.expected.keys).subtracting(outputs).sorted().joined(separator: ", "))
             }
             let signature = JSONText.encode([
@@ -93,11 +128,23 @@ enum TaskVerification {
                 "expectedError": expectedError ?? "",
             ])
             if !executed.insert(signature).inserted { continue }
-            let input = surface.state.filter { surface.fields.contains($0.key) }.merging(check.input) { _, new in new }
-            let output: [String: String]
+            let input, output, result: [String:String]
             do {
-                let response = try await runtime.run(code: action.code ?? "", input: input, state: surface.state, declaredInputs: surface.fields)
-                output = try checkedActionOutput(response, at: path)
+                if let folder = action.folder {
+                    input = check.input
+                    let base = surface.state.merging(input) { _, new in new }
+                    let proof = try await folder.probe(code: action.code ?? "", fields: input, state: base, runtime: runtime)
+                    fileChecks[action.id, default: ""] += " " + proof.1
+                    output = try checkedActionOutput(proof.0, at: path)
+                    result = base.merging(output) { _, new in new }
+                    guard CardProgram.fits(result) else { throw ToolArgumentError(path: path, issue: "Project storage exceeded.") }
+                } else {
+                    let run = try await LocalActionResult.run(action.code ?? "", fields: surface.fields, submitted: check.input,
+                                                              state: surface.state, journal: surface.journal, runtime: runtime)
+                    input = run.input
+                    output = run.patch
+                    result = run.values
+                }
             } catch let error as TaskCodeError {
                 if let expectedError, error.localizedDescription.contains(expectedError) { continue }
                 throw ToolArgumentError(
@@ -110,11 +157,6 @@ enum TaskVerification {
                 throw ToolArgumentError(
                     path: path, issue: "Handler returned successfully but this check expected an error.")
             }
-            // Buttons and control_task apply a state patch. An action check may also
-            // assert that other displayed values survived the operation.
-            let base = surface.state.merging(input) { _, new in new }
-            try surface.journal?.validatePatch(output, base: base)
-            let result = base.merging(output) { _, new in new }
             guard output.keys.contains(where: { check.expected[$0] != nil }),
                 check.expected.allSatisfy({ result[$0.key] == $0.value }) else {
                 let actual = output.filter { check.expected[$0.key] != nil }
@@ -124,16 +166,25 @@ enum TaskVerification {
                         "Handler \(check.action) returned \(JSONText.encode(actual)); resulting checked values are \(JSONText.encode(result.filter { check.expected[$0.key] != nil })). Expected \(JSONText.encode(check.expected)). Verify at least one returned output. Input is an object with declared keys [\(surface.fields.joined(separator: ", "))]. Read input[fieldName]. Correct the logic or expected result without changing the user requirement."
                 )
             }
+            if RequestRun.current?.submission != nil, required, origin == .generated,
+               surface.markup.program == nil, action.folder == nil, !surface.fields.isEmpty, action.workflow == nil,
+               !rendered.contains(action.id), !CardMarkup.bindingKeys(in:surface.markup.html).isDisjoint(with:check.expected.keys),
+               surface.markup.boundControlIDs.contains(action.id) {
+                try await surface.markup.checkRenderedTransition(action:action.id,input:input,before:surface.state,after:result,expected:check.expected)
+                rendered.insert(action.id)
+                fileChecks[action.id,default:""] += " Rendered control submitted the checked fields; expanded view displayed the checked output."
+            }
         }
+        return fileChecks
     }
-    static func verify(_ id: UUID, intent: RequestIntent, model: AppModel) async throws {
+    static func verify(_ id: UUID, intent: RequestIntent, model: AppModel,
+                       preserving priorPhase: TaskRuntimeState.Phase? = nil) async throws {
         guard let task = model.sideTasks.first(where: { $0.id == id }), let surface = task.taskSurface else {
             throw PipelineFailure.execution
         }
-        let scheduledReading = intent.behavior == .live && surface.apiData?.refreshSeconds != nil
-        if [.live, .advancing].contains(intent.behavior), surface.runtime == nil, !scheduledReading {
+        if intent.behavior.requiresRuntime(for: surface) {
             throw AppError.message(
-                "The request needs continuing updates. A one-time run_code result or Refresh button is insufficient. Supply runtime sources/refresh and bind the live output keys in both views."
+                "The request needs continuing updates. A one-time run_code result or Refresh button is insufficient. Supply runtime sources/refresh and bind the live output to the presentation."
             )
         }
         if let spec = surface.runtime {
@@ -147,7 +198,14 @@ enum TaskVerification {
                     )
                 }
             }
-            try await model.taskRuntime.verify(runtimeID)
+            if let priorPhase, priorPhase == .paused || priorPhase == .stopped {
+                guard model.runtimeTask(runtimeID)?.state.phase == priorPhase else { throw PipelineFailure.execution }
+                guard intent.behavior != .advancing && intent.behavior != .live else {
+                    throw ToolArgumentError(path: "$.behavior", issue: "The task is inactive. A saved change does not prove live updates. Preserve its phase unless the user asked to start it.")
+                }
+            } else {
+                try await model.taskRuntime.verify(runtimeID)
+            }
             if intent.behavior == .advancing && (spec.refresh?.intervalSeconds ?? 1) <= 3 {
                 let bound = surface.markup.bindingKeys
                 let before = model.taskRuntime.receipts[runtimeID]
@@ -164,11 +222,9 @@ enum TaskVerification {
             }
         }
         if intent.behavior == .interactive {
-            guard !surface.actions.isEmpty else {
+            guard !surface.actions.isEmpty || surface.markup.program != nil || surface.markup.scene?.animated == true else {
                 throw AppError.message("The requested interactive tool has no actions.")
             }
-            // Code actions already executed their checks before commit. Runtime controls
-            // are host implementations, while agent actions explicitly request new work.
         }
     }
 }

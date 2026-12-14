@@ -168,7 +168,7 @@
             }
             try check(
                 invalidTimer, "An AI timer classification without a human duration cannot start an invented countdown")
-            let countdown = RequestIntent(kind: .timer, timerSeconds: 600, timerEvidence: "十分钟")
+            let countdown = RequestIntent(kind: .timer, timerSeconds: 600)
             try check(
                 try countdown.validated(for: "帮我倒计时十分钟").timerSeconds == 600,
                 "AI-extracted non-numeric durations are supported without keyword routing")
@@ -210,7 +210,7 @@
             model.hasCustomSurface = true
             try model.prepareBrowserForNewTask(destination: clock.sourceURL)
             try check(
-                model.browser.id == owner && model.parkedBrowsers.isEmpty,
+                model.browser.id == owner && model.browserSessions.parked.isEmpty,
                 "Opening the same URL keeps one browser task instead of parking a duplicate")
             try check(
                 !SavedSession(url: clock.sourceURL!, title: "Clock", plan: .webpage, mediaType: "video").isMedia,
@@ -434,13 +434,13 @@
             model.sideTasks[0].expires = Date().addingTimeInterval(-1)
             model.tickTasks()
             try check(
-                model.sideTasks[0].hidden && model.sideTasks[0].terminalLabel != nil,
-                "Automatic expiry hides the receipt without closing its task")
+                !model.listedTasks.contains { $0.id == draft.id } && model.archivedTaskHistory.contains { $0.id == draft.id && $0.terminalLabel != nil },
+                "Automatic expiry archives and closes the receipt")
             model.closeTask(draft.id)
             try check(
                 !model.sideTasks.contains(where: { $0.id == draft.id })
                     && model.archivedTaskHistory.contains(where: { $0.id == draft.id }),
-                "A hidden receipt can be closed and retains its history")
+                "Repeated closure preserves history")
             _ = model.restoreHistoryTask(draft.id, showCard: false)
             let timer = try model.startTimer(seconds: 60, title: "Tea")
             _ = try await model.endTask(timer, action: .complete)
@@ -449,7 +449,7 @@
                     && model.sideTasks.first(where: { $0.id == timer })?.terminalLabel != nil,
                 "Completion stops the actual timer before displaying its acknowledgement")
             model.editTaskList()
-            try check(model.taskListEditing && model.taskShelfVisible, "Edit opens the task list in editing mode")
+            try check(model.cardLibraryWindow == nil && model.taskShelfVisible, "Task management opens the quick list in place")
             var native = RequestIntent(kind: .timer)
             native.taskAction = .cancel
             _ = try native.validated(for: "never mind")

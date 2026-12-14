@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import EventKit
 import Foundation
 
 struct CalendarDraft: Codable {
@@ -8,8 +9,7 @@ struct CalendarDraft: Codable {
     var end: String?
     var timeZone: String?
     var calendar: String?
-    var category: String?
-    var kind: String?
+    var resolution: String?
     var location: String?
     var notes: String?
     var url: String?
@@ -24,7 +24,6 @@ struct PreparedCalendarEvent: Codable {
     var notes: String
     var url: String
     var allDay: Bool
-    var assumedEnd: Bool
     var sourceTimeZone: String
     var arguments: [String] {
         ["create", calendar, title, start, end, location, notes, url, allDay ? "true" : "false"]
@@ -36,6 +35,7 @@ final class CalendarService {
     #if DEBUG
         var runnerOverride: (([String]) async throws -> String)?
         var permissionOverride: ((Bool) async -> OSStatus)?
+        var dataAuthorizationOverride: ((Bool) async -> EKAuthorizationStatus)?
         var lastAccessIssue: String?
     #endif
     var journalDirectory: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -46,7 +46,7 @@ final class CalendarService {
         guard !draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, draft.title.count <= 1000,
             (draft.notes?.count ?? 0) <= 16000, (draft.location?.count ?? 0) <= 2000
         else { throw AppError.message("Calendar details are missing or too long.") }
-        guard let zone = TimeZone(identifier: draft.timeZone ?? "Asia/Hong_Kong") else {
+        guard let zone = draft.timeZone.map({ TimeZone(identifier:$0) }) ?? hostTimeZone else {
             throw AppError.message("Unknown event time zone. Ask the user to clarify it.")
         }
         let allDay = draft.allDay ?? false
@@ -65,16 +65,12 @@ final class CalendarService {
         }
         let start = try parse(draft.start)
         let end: Date
-        var assumed = false
         if let explicit = draft.end, !explicit.isEmpty {
             end = try parse(explicit)
         } else if allDay {
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = hostTimeZone
             end = calendar.date(byAdding: .day, value: 1, to: start)!
-        } else if ["seminar", "lecture", "meeting"].contains(draft.kind ?? "") {
-            end = start.addingTimeInterval(3600)
-            assumed = true
         } else {
             throw AppError.message("The end time is missing. Ask the user instead of guessing a duration.")
         }
@@ -88,26 +84,21 @@ final class CalendarService {
         }
         var notes = draft.notes ?? ""
         notes += "\nTime zone: \(zone.identifier)."
-        if assumed { notes += "\nEnd time assumed: one hour after the start." }
         formatter.timeZone = hostTimeZone
         return PreparedCalendarEvent(
             calendar: calendar, title: draft.title, start: formatter.string(from: start),
             end: formatter.string(from: end), location: draft.location ?? "", notes: notes, url: link, allDay: allDay,
-            assumedEnd: assumed, sourceTimeZone: zone.identifier)
+            sourceTimeZone: zone.identifier)
     }
-    static func normalizedTitle(_ value: String) -> String {
-        value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
-            .filter { $0.isLetter || $0.isNumber }
-    }
-    static func confirmation(_ event: [String: Any]) -> String {
+    static func confirmation(_ event: [String: Any], hostTimeZone: TimeZone = .current) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = .current
+        formatter.timeZone = hostTimeZone
         formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
         let start = formatter.date(from: event["start"] as? String ?? "")
         let end = formatter.date(from: event["end"] as? String ?? "")
-        formatter.timeZone = TimeZone(identifier: event["sourceTimeZone"] as? String ?? "Asia/Hong_Kong")
+        formatter.timeZone = event["allDay"] as? Bool == true ? hostTimeZone : (TimeZone(identifier: event["sourceTimeZone"] as? String ?? "") ?? hostTimeZone)
         formatter.dateFormat = event["allDay"] as? Bool == true ? "MMM d" : "MMM d, HH:mm"
         var time = start.map { formatter.string(from: $0) } ?? ""
         if event["allDay"] as? Bool != true, let end {
@@ -119,7 +110,6 @@ final class CalendarService {
         var reply =
             "\(prefix) \(event["calendar"] as? String ?? "Calendar"): \(event["title"] as? String ?? "Event"), \(time)"
         if !location.isEmpty { reply += ", " + location }
-        if event["assumedEnd"] as? Bool == true { reply += ". End time assumed: one hour." }
         return reply
     }
     static func cardState(_ event: [String: Any], hostTimeZone: TimeZone = .current) -> [String: String]? {
@@ -180,7 +170,7 @@ final class CalendarService {
         }
         return state
     }
-    func run(_ arguments: [String], allowPermissionPrompt: Bool = false) async throws -> String {
+    func run(_ arguments: [String]) async throws -> String {
         #if DEBUG
             if let runnerOverride { return try await runnerOverride(arguments) }
         #endif
@@ -188,15 +178,10 @@ final class CalendarService {
             Self.nativeQueue.async {
                 do {
                     continuation.resume(
-                        returning: try CalendarNativeTransport.run(arguments, allowPrompt: allowPermissionPrompt))
+                        returning: try CalendarNativeTransport.run(arguments))
                 } catch {
                     let status = (error as NSError).code
-                    if status == -1743 || status == -1744 {
-                        continuation.resume(
-                            throwing: AppError.message(
-                                "Allow Orvlet to control Calendar in System Settings → Privacy & Security → Automation, then check Setup again."
-                            ))
-                    } else if status == -1712, arguments.first == "create" {
+                    if status == -1712, arguments.first == "create" {
                         continuation.resume(
                             throwing: AppError.message(
                                 "Calendar did not confirm in time. The event may have been created; check Calendar before retrying."
@@ -209,46 +194,43 @@ final class CalendarService {
         }
     }
     nonisolated private static let nativeQueue = DispatchQueue(label: "app.orvlet.calendar", qos: .userInitiated)
-    func create(_ draft: CalendarDraft, shouldProceed: () -> Bool = { true }) async throws -> [String: Any] {
+    func create(_ draft: CalendarDraft, scope: UUID, shouldProceed: () -> Bool = { true }) async throws -> [String: Any] {
         let calendarData = Data(try await run(["list"]).utf8)
         guard let calendars = try JSONSerialization.jsonObject(with: calendarData) as? [[String: Any]] else {
             throw AppError.message("Calendar list could not be read.")
         }
         let writable = calendars.filter { $0["writable"] as? Bool == true }.compactMap { $0["name"] as? String }
-        let name: String
-        if let requested = draft.calendar, !requested.isEmpty {
-            guard writable.contains(requested) else {
-                throw AppError.message(
-                    "Requested calendar is not writable. Choose from: " + writable.joined(separator: ", "))
+        guard let name = draft.calendar, writable.filter({ $0 == name }).count == 1 else {
+            let names = writable.filter { candidate in
+                JevRequestTriage.eligible(candidate) && writable.filter { $0 == candidate }.count == 1
             }
-            name = requested
-        } else {
-            let preferred = draft.category == "personal" ? ["安排", "Personal", "Home"] : ["工作", "Work"]
-            guard let selected = preferred.first(where: writable.contains) ?? writable.first else {
-                throw AppError.message("No writable calendar exists. Choose a calendar in Apple Calendar first.")
-            }
-            name = selected
+            return ToolConflict.observation("destination_required", ["writableCalendars": names])
         }
         let event = try Self.prepare(draft, calendar: name)
-        let found =
-            try JSONSerialization.jsonObject(with: Data(try await run(["find", name, event.start]).utf8))
-            as? [[String: Any]] ?? []
-        if let duplicate = found.first(where: {
-            Self.normalizedTitle($0["title"] as? String ?? "") == Self.normalizedTitle(event.title)
-        }), let uid = duplicate["uid"] as? String {
-            return try await confirmed(name, uid: uid, status: "exists", event: event)
-        }
-        if let possible = found.first(where: { row in
-            let a = Self.normalizedTitle(row["title"] as? String ?? "")
-            let b = Self.normalizedTitle(event.title)
-            return (min(a.count, b.count) > 16 && (a.contains(b) || b.contains(a)))
-                || (!event.location.isEmpty && row["location"] as? String == event.location
-                    && row["end"] as? String == event.end)
-        }) {
-            return [
-                "status": "possible_duplicate", "event": possible,
-                "message": "A similar event already exists. Ask whether this is the same event; nothing was added.",
-            ]
+        guard let found = try JSONSerialization.jsonObject(with: Data(try await run(["find", name, event.start]).utf8))
+            as? [[String: Any]] else { throw AppError.message("Calendar observations could not be verified.") }
+        try Task.checkCancellation()
+        guard shouldProceed() else { throw CancellationError() }
+        let version = try ToolConflict.version(found)
+        let conflict = try ToolConflict(scope: scope, operation: event.arguments, version: version)
+        let separate = conflict.choice("createSeparate")
+        if !found.isEmpty || draft.resolution != nil {
+            var candidates = [[String: Any]]()
+            for row in found {
+                guard let uid = row["uid"] as? String, !uid.isEmpty else { throw PipelineFailure.targetUnavailable }
+                let reuse = conflict.choice("reuse", object: uid)
+                if draft.resolution == reuse {
+                    return try await confirmed(name, uid: uid, status: "exists", event: event, expected: row)
+                }
+                var info: [String: Any] = ["reuse": reuse]
+                for field in ["title", "start", "end", "location"] {
+                    if let text = row[field] as? String, JevRequestTriage.eligible(text) { info[field] = text }
+                }
+                candidates.append(info)
+            }
+            if draft.resolution != separate {
+                return ToolConflict.observation("conflict", ["existing": candidates, "createSeparate": separate])
+            }
         }
         try Task.checkCancellation()
         guard shouldProceed() else {
@@ -261,18 +243,22 @@ final class CalendarService {
             if let data = try? Data(contentsOf: file),
                 let previous = try? JSONDecoder().decode(PreparedCalendarEvent.self, from: data),
                 previous.calendar == event.calendar && previous.start == event.start
-                    && Self.normalizedTitle(previous.title) == Self.normalizedTitle(event.title)
             {
-                throw AppError.message(
-                    "A previous attempt is unconfirmed. No duplicate was created. Check Calendar before retrying; request saved at "
-                        + file.path)
+                throw EffectUnconfirmed()
             }
         }
         let journal = journalDirectory.appendingPathComponent(UUID().uuidString + ".pending")
         try JSONEncoder().encode(event).write(to: journal, options: .atomic)
         ToolExecutionScope.current?.effectStarted = true
-        let result =
-            try JSONSerialization.jsonObject(with: Data(try await run(event.arguments).utf8)) as? [String: Any] ?? [:]
+        let result: [String: Any]
+        do {
+            let response = try await run(event.arguments + [version])
+            result = try JSONSerialization.jsonObject(with: Data(response.utf8)) as? [String: Any] ?? [:]
+        } catch let error as CalendarSnapshotChanged {
+            ToolExecutionScope.current?.effectStarted = false
+            try FileManager.default.removeItem(at: journal)
+            throw error
+        }
         guard let uid = result["uid"] as? String else {
             throw AppError.message("Calendar did not return an event ID. Check Calendar before retrying.")
         }
@@ -283,25 +269,26 @@ final class CalendarService {
         try FileManager.default.removeItem(at: journal)
         return verified
     }
-    private func confirmed(_ name: String, uid: String, status: String, event: PreparedCalendarEvent) async throws
+    private func confirmed(_ name: String, uid: String, status: String, event: PreparedCalendarEvent, expected: [String: Any]? = nil) async throws
         -> [String: Any]
     {
-        let data = Data(try await run(["read", name, uid]).utf8)
-        guard var read = try JSONSerialization.jsonObject(with: data) as? [String: Any], read["uid"] as? String == uid,
-            read["start"] as? String == event.start
-        else { throw AppError.message("Calendar read-back did not match. Check the event before retrying.") }
-        if status == "created" {
-            guard read["title"] as? String == event.title, read["end"] as? String == event.end,
-                read["location"] as? String == event.location, read["notes"] as? String == event.notes,
-                read["allDay"] as? Bool == event.allDay, read["url"] as? String == event.url
-            else {
-                throw AppError.message(
-                    "Calendar read-back differs from the requested details. Check the saved event before retrying.")
+        var read: [String: Any] = try await EffectConfirmation.observe(seconds: 5, interval: .milliseconds(400)) { [self] in
+            let data = Data(try await run(["read", name, uid]).utf8)
+            guard let read = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                read["uid"] as? String == uid, read["start"] as? String == event.start else { return nil }
+            if let expected {
+                let fields = ["uid", "calendar", "title", "start", "end", "location", "allDay", "notes", "url"]
+                guard NSDictionary(dictionary: read.filter { fields.contains($0.key) })
+                    .isEqual(to: expected.filter { fields.contains($0.key) }) else { throw CalendarSnapshotChanged() }
+            } else {
+                guard read["title"] as? String == event.title, read["end"] as? String == event.end,
+                    read["location"] as? String == event.location, read["notes"] as? String == event.notes,
+                    read["allDay"] as? Bool == event.allDay, read["url"] as? String == event.url else { return nil }
             }
+            return read
         }
         read["status"] = status
         read["verified"] = true
-        read["assumedEnd"] = event.assumedEnd
         read["sourceTimeZone"] = event.sourceTimeZone
         read["hostTimeZone"] = TimeZone.current.identifier
         return read

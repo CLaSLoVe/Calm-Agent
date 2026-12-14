@@ -24,33 +24,32 @@
                 model.settings.appearance = .light
                 model.sideTasks = [paused("Focus"), paused("Break")]
                 model.selectedTaskID = model.sideTasks[0].id
-                model.taskShelfVisible = true
-                model.taskListEditing = true
+                model.showCardLibrary()
                 model.closeTask(model.sideTasks[0].id)
                 try check(
-                    model.taskShelfVisible && model.taskListEditing,
-                    "Removing selected task keeps shelf and edit mode open")
+                    model.cardLibraryWindow != nil,
+                    "Closing a selected task leaves the library open")
                 model.selectedTaskID = model.sideTasks[0].id
-                model.dismissTask(model.sideTasks[0].id)
-                try check(model.taskShelfVisible, "Hiding selected task keeps shelf open")
+                model.foldLibraryCard(model.sideTasks[0].id)
+                try check(model.cardLibraryWindow != nil, "Folding the selected card keeps the manager open")
                 var web = SideTask(kind: .web, title: "Web fixture")
                 web.listening = true
                 model.sideTasks.append(web)
                 model.selectedTaskID = web.id
                 model.closeTask(web.id)
-                try check(model.taskShelfVisible, "Closing a browser task keeps shelf open")
+                try check(model.cardLibraryWindow != nil, "Closing a browser task keeps the library open")
                 var hidden = false
                 let originalHide = model.onHide
                 model.onHide = { hidden = true }
                 model.closeTask(model.sideTasks[0].id)
-                try check(model.taskShelfVisible && !hidden, "Removing the final task retains the empty shelf")
+                try check(model.cardLibraryWindow != nil && hidden, "Removing the final task dismisses the strip and retains the library")
                 model.onHide = originalHide
                 model.collapsed = false
                 model.clickExpanded = false
                 model.pointerInside = false
                 model.refreshHover()
                 try await Task.sleep(for: .milliseconds(350))
-                try check(model.taskShelfVisible, "Pointer leaving the shelf does not collapse it")
+                try check(model.cardLibraryWindow != nil, "Pointer leaving the manager keeps it open")
                 var older = SideTask(kind: .web, title: "Earlier activity")
                 older.listening = true
                 var current = SideTask(kind: .web, title: "Current activity")
@@ -59,18 +58,16 @@
                 model.sideTasks = [older, current]
                 model.selectedTaskID = older.id
                 let candidates = JevRequestTriage.candidates(model, explicit: nil)
-                try check(candidates.first?.id == current.id, "Current activity is ranked ahead of stale selection")
-                let defaults = JevRequestTriage.continuationDefaults(candidates, preferred: current.id)
-                try check(
-                    defaults[older.id] == current.id && defaults[current.id] == current.id,
-                    "Equivalent activities have one default while retaining explicitly selectable instances")
+                try check(candidates.map(\.id) == [older.id, current.id], "Playing state does not reorder the candidates")
                 let request = JevRequestTriage.request(
                     text: "Change content", candidates: candidates, explicit: nil,
-                    preferred: model.continuationPreference(in: candidates))
+                    events: model.routingEvents())
+                try check(request.routes.isSuperset(of: ["task_0", "task_1"]),
+                    "Every available player remains independently addressable")
                 func answers(_ allocation: String) -> [String: Any] {
                     let choices = [
-                        "route": "task_0", "instance": allocation, "budget": "low", "control": "none",
-                        "capability": "music",
+                        "route": "task_1", "instance": allocation, "delivery": "unspecified", "group": "single",
+                        "family": "music", "cardScope": "ordinary",
                     ]
                     return Dictionary(
                         uniqueKeysWithValues: request.questions.map { key, value in
@@ -98,7 +95,7 @@
                     JSONSerialization.data(withJSONObject: ["answers": answers("additional")]),
                     candidates: candidates, explicit: nil, routes: request.routes)
                 try check(
-                    additional.additionalInstance && additional.target == nil && !additional.routeKnown,
+                    additional.additionalInstance && additional.target == nil && additional.referenceTaskID == current.id,
                     "Additional allocation is verified separately instead of overwriting the matched task")
                 let composition = AgentToolRegistry.definitions.first {
                     ($0["function"] as? [String: Any])?["name"] as? String == "compose_ui"
@@ -113,8 +110,6 @@
                 model.sideTasks = [paused("Focus timer"), paused("Break timer"), paused("Reading timer")]
                 model.selectedTaskID = model.sideTasks[0].id
                 model.collapsed = true
-                model.taskShelfVisible = true
-                model.taskListEditing = false
                 model.reconcileTasks()
                 model.onShow?()
                 let report: [String: Any] = ["ok": true, "checks": checks]

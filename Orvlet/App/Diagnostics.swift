@@ -12,12 +12,12 @@ enum Diagnostics {
         #if DEBUG
             ContinuationStudy.record(event, fields)
             if benchmarkEvents != nil,
-                ["api", "round", "tool", "tool_error", "model_request", "model_error", "intent_invalid", "decision_context", "ui_spec", "card_placement"].contains(event)
+                ["card_preview","inference_stopped","inference_incomplete","inference_resumed","goal_check","wire_sent","wire_received","api", "round", "tool", "tool_error", "model_request", "model_error", "intent_invalid", "decision_context", "ui_spec", "card_placement"].contains(event)
             {
                 var entry = fields.filter {
                     [
-                        "seconds", "model", "usage", "tools", "name", "category", "reason", "promptBytes", "toolBytes",
-                        "toolCount", "route", "form", "fields", "stage", "reasonCode", "timeoutSeconds", "layout", "requested", "nextUse", "sharedContent",
+                        "seconds", "model", "serviceTier", "usage", "tools", "name", "category", "reason", "promptBytes", "toolBytes", "messageBytes", "inputTokens", "outputTokens", "totalTokens",
+                        "toolCount", "route", "form", "fields", "stage", "reasonCode", "timeoutSeconds", "layout", "requested", "nextUse", "fieldPath",
                     ].contains($0.key)
                 }
                 entry["event"] = event
@@ -25,15 +25,13 @@ enum Diagnostics {
             }
         #endif
         if file == nil {
-            // Bounded support metadata only: no messages, source URLs, model
-            // responses, generated code, field values or credentials.
             let allowed: Set<String> = [
                 "behavior", "fieldPath", "requestID", "taskID", "stage", "seconds", "name", "tools", "attempt", "kind",
                 "format", "failed", "status",
                 "cancelled", "type", "category", "argumentKeys", "contentLength", "paused", "origin", "held",
                 "waitingForInterface", "restoringPlayback", "revision", "playing", "currentTime", "promptBytes",
                 "toolBytes", "toolCount", "route",
-                "routeKnown", "methodCount", "candidateCount", "reused", "reasonCode", "budget", "capability",
+                "routeKnown", "methodCount", "candidateCount", "cardCount", "matchedCount", "reused", "reasonCode", "budget", "capability",
                 "question", "threshold", "choice", "accepted", "confidence", "selectedProbability",
                 "directControl", "cardReuse", "messageBytes", "inputBytes", "responseBytes",
                 "inputTokens", "outputTokens", "totalTokens", "model", "host", "modelCallID",
@@ -62,6 +60,7 @@ enum Diagnostics {
         try? handle.write(contentsOf: data + Data("\n".utf8))
     }
     static func category(_ error: Error) -> String {
+        if let layout = error as? CardLayoutFailure { return "layout." + layout.rawValue }
         if error is ToolArgumentError || error is DecodingError { return "schema" }
         if error is ModelAccessError { return "credentials" }
         if error is TaskCodeError { return "calculation" }
@@ -76,6 +75,7 @@ enum Diagnostics {
     }
     static func supportSummary() -> String {
         JSONText.encode([
+            "toolQuality": ToolQuality.read(storage).summary,
             "version": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "",
             "events": storage.array(forKey: "diagnostics.v1") ?? [],
         ])

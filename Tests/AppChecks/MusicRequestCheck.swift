@@ -35,10 +35,10 @@
             let agent = AgentController(model: model)
             let text = "播放踏雪"
             agent.preparedRequest = PreparedRequest(text: text,
-                triage: RequestTriage(capability: .music, routeKnown: true), model: model)
-            let route = try await agent.understand(text, clarification: nil, key: nil, allowFast: false)
-            try StateMachineCheck.require(route.targetTaskID == player.id.uuidString && route.placement?.layout == .operate,
-                "A new song routes to the hidden paused player even when fast routing suggested a fresh card", &checks)
+                triage: RequestTriage(capability: .music, routeKnown: true, cardScope: .ordinary), model: model)
+            let route = try await agent.understand(text, key: nil, allowFast: false)
+            try StateMachineCheck.require(route.targetTaskID == nil && route.placement == nil,
+                "A fresh music request cannot be silently assigned to a hidden player", &checks)
 
             var olderMix = SideTask(kind: .web, title: "Phonk mix")
             olderMix.musicSessionRole = .shared
@@ -47,26 +47,26 @@
             model.sideTasks[2].playing = true
             let style = "放点phonk"
             agent.preparedRequest = PreparedRequest(text: style,
-                triage: RequestTriage(capability: .music, target: olderMix.id, routeKnown: true), model: model)
-            let styleRoute = try await agent.understand(style, clarification: nil, key: nil, allowFast: false)
-            try StateMachineCheck.require(styleRoute.targetTaskID == player.id.uuidString,
-                "A style matching an older mix changes the current player's music", &checks)
+                triage: RequestTriage(capability: .music, target: olderMix.id, routeKnown: true, cardScope: .ordinary), model: model)
+            let styleRoute = try await agent.understand(style, key: nil, allowFast: false)
+            try StateMachineCheck.require(styleRoute.targetTaskID == olderMix.id.uuidString,
+                "A model-selected player keeps ownership when another player is active", &checks)
             var fixture = Endpoint(baseURL: "http://127.0.0.1:19244/api-wire/music-placement", model: "fixture")
             fixture.options.authentication = .none
             agent.requestEndpoint = fixture
-            for (request, expectedOwner) in [(style, player.id), ("继续播放旧的那个", olderMix.id)] {
+            for (request, expectedOwner) in [(style, olderMix.id), ("继续播放旧的那个", olderMix.id)] {
                 let routed = try await agent.placeCards(request, cards: [olderMix, player], preferred: nil, key: "")
                 let tools = agent.offeredTools(for: routed).compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
                 try StateMachineCheck.require(routed.targetTaskID == expectedOwner.uuidString
-                    && tools.contains("find_music") && tools.contains("control_media") == (request != style),
-                    "Fallback placement distinguishes a new selection from resuming the named player: " + request, &checks)
+                    && tools.contains("find_music") && tools.contains("control_media"),
+                    "Placement preserves the player and leaves both supported operations available: " + request, &checks)
             }
             agent.requestEndpoint = nil
             model.beginAmbientRequest(style)
             model.adoptRequestTask(.web(olderMix.id))
             try agent.bindMusicRequest()
-            try StateMachineCheck.require(model.requestPageID == player.id && model.sideTasks.first(where: { $0.id == olderMix.id })?.hidden == true,
-                "A tentative match on a song title cannot reopen that older player for a new selection", &checks)
+            try StateMachineCheck.require(model.requestPageID == olderMix.id && model.sideTasks.first(where: { $0.id == olderMix.id })?.hidden == false,
+                "A resolved older player remains the destination during music binding", &checks)
             model.activeRequest = nil
             model.sideTasks.removeAll { $0.id == olderMix.id }
             model.sideTasks[2].playing = false
@@ -75,6 +75,7 @@
             let draft = UUID()
             let message = model.appendMessage(text, isUser: true, taskID: draft)
             model.beginAmbientRequest(text, messageID: message)
+            model.adoptRequestTask(.web(player.id))
             try agent.bindMusicRequest()
             try model.enqueueMusic([MusicTrack(id: "bcdefghijkl", title: "踏雪")], id: agent.activeTaskID)
             let continued = model.sideTasks.first { $0.id == player.id }
@@ -87,24 +88,24 @@
             model.activeRequest = nil
             agent.currentRequest = "Reproduce esta canción en un reproductor separado."
             model.beginAmbientRequest(agent.currentRequest)
-            try agent.bindMusicRequest(newPlayerQuote: "en un reproductor separado")
+            try agent.bindMusicRequest(independentPlayer: true)
             try StateMachineCheck.require(model.requestPageID == nil && model.activeRequest?.musicSessionRole == .independent,
                 "An explicit independent-player instruction works in the language of the request", &checks)
             model.activeRequest = nil
             agent.currentRequest = "Play ‘New Player’. Don't open another player."
-            model.beginAmbientRequest(agent.currentRequest)
+            model.beginAmbientRequest(agent.currentRequest, taskID: player.id)
             try agent.bindMusicRequest()
             try StateMachineCheck.require(model.requestPageID == player.id && model.activeRequest?.musicSessionRole == .shared,
                 "A title or negated instruction mentioning another player preserves the shared session", &checks)
-            try StateMachineCheck.require(model.reusableMusicSession(preferred: separate.id)?.id == separate.id
-                && model.reusableMusicSession(preferred: nil)?.id == player.id,
+            try StateMachineCheck.require(model.musicSession(id: separate.id)?.id == separate.id
+                && model.musicSession(id: player.id)?.id == player.id,
                 "An independent player can be addressed deliberately and stays outside default music routing", &checks)
             let original = URL(string: track.url)!
             model.didEnterWebAddress(URL(string: track.url + "&t=30")!, replacing: original, taskID: player.id)
-            try StateMachineCheck.require(model.reusableMusicSession(preferred: nil)?.id == player.id,
+            try StateMachineCheck.require(model.musicSession(id: player.id)?.id == player.id,
                 "Entering another link to the same track preserves the player and queue", &checks)
             model.didEnterWebAddress(URL(string: "https://example.org/article")!, replacing: original, taskID: player.id)
-            try StateMachineCheck.require(model.reusableMusicSession(preferred: nil) == nil
+            try StateMachineCheck.require(model.musicSession(id: player.id) == nil
                 && model.sideTasks.contains(where: { $0.id == player.id && $0.prefersSource == true && $0.musicQueue == nil }),
                 "A typed address repurposes the existing page and releases its former music ownership", &checks)
             return checks
@@ -130,7 +131,7 @@
                 do {
                     let seconds = try await DeliveryCheck.submit(model, text)
                     guard let task = model.sideTasks.first(where: { $0.isMediaTask && $0.playing }),
-                        let controller = model.musicBrowser(task.id)
+                        let controller = model.browserSessions.page(task.id)
                     else {
                         throw AppError.message("No playing music task after the request")
                     }

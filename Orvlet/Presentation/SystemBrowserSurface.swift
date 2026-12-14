@@ -16,7 +16,6 @@ struct SystemBrowserSurface: NSViewRepresentable {
     }
 }
 
-/// A live browser viewport. Cocoa owns focus/IME; Chromium owns the actual DOM and selection.
 final class SystemBrowserCanvas: NSView, NSTextInputClient {
     let page: SystemBrowserPage
     var presented = false
@@ -33,7 +32,6 @@ final class SystemBrowserCanvas: NSView, NSTextInputClient {
         layer?.masksToBounds = true
         layer?.cornerRadius = 10
         setAccessibilityLabel("Task browser page")
-        // Video frames repaint only this canvas, not the surrounding SwiftUI tree.
         page.$frame.sink { [weak self] _ in self?.needsDisplay = true }.store(in: &updates)
         page.$issue.sink { [weak self] _ in self?.needsDisplay = true }.store(in: &updates)
     }

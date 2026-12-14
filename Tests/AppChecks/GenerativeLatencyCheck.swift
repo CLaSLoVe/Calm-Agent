@@ -36,6 +36,59 @@ enum GenerativeLatencyCheck {
         let repeats = Int(ProcessInfo.processInfo.environment["ORVLET_LATENCY_REPEATS"] ?? "1") ?? 1
         guard (1...10).contains(repeats) else { exit(2) }
         let selected = ProcessInfo.processInfo.environment["ORVLET_LATENCY_CASE"]
+        if selected == "goal-round-50" || TrialBudget.enabled {
+            do { try await GoalRoundCheck.run(folder); exit(0) }
+            catch { print(error.localizedDescription); exit(1) }
+        }
+        if selected == "surface-replay" {
+            ModelClient.checkOutgoingBody = { _ in throw PipelineFailure.execution }
+            do {
+                struct Replay:Decodable { let surface:TaskSurface; let key:String }
+                let replay = try JSONDecoder().decode(Replay.self,from:FileHandle.standardInput.readDataToEndOfFile())
+                var surface = try replay.surface.validated()
+                surface.boundInputKey = replay.key
+                try await CardAppProbe.verify(surface)
+                try await CardAppProbe.verifyInput(surface,key:replay.key)
+                print("Saved project interaction checks and private input probe passed")
+                exit(0)
+            } catch { print(error.localizedDescription); exit(1) }
+        }
+        if selected == "delivery-restart" {
+            do { try await GoalJournalCheck.restart(folder); exit(0) }
+            catch { print(error.localizedDescription); exit(1) }
+        }
+        if selected == "journal-fault" {
+            ModelClient.checkOutgoingBody = { _ in throw PipelineFailure.execution }
+            do { try await GoalJournalCheck.run(folder); exit(0) }
+            catch { print(error.localizedDescription); exit(1) }
+        }
+        if selected == "architecture-trials" { exit(await ArchitectureTrialCheck.run(folder) ? 0 : 1) }
+        if selected == "goal-pressure" || selected == "goal-pressure-format" { exit(await GoalPressureCheck.run(folder,formattingOnly:selected == "goal-pressure-format") ? 0 : 1) }
+        if selected == "goal-protocol" { exit(await GoalProtocolCheck.run(folder) ? 0 : 1) }
+        if selected == "unseen-goals" { exit(await UnseenGoalCheck.run(folder) ? 0 : 1) }
+        if selected == "primary-source" { exit(await SourceLookupCheck.run(folder) ? 0 : 1) }
+        if selected == "unified" || selected == "floating" || selected == "task-drag" {
+            do {
+                var checks: [String]
+                if selected == "task-drag" {
+                    checks = try await TaskDismissalCheck.commandDrag(in: folder)
+                } else if selected == "floating" {
+                    checks = try await FloatingTaskWindowsCheck.run()
+                } else {
+                    checks = try await WindowDragCheck.run()
+                    checks += try await ReadingCheck.run()
+                }
+                try JSONSerialization.data(withJSONObject: checks, options: .prettyPrinted)
+                    .write(to: folder.appendingPathComponent("results.json"), options: .atomic)
+                exit(0)
+            } catch {
+                print("Unified check failed: " + error.localizedDescription)
+                exit(1)
+            }
+        }
+        if selected == "selection" { await PredictionCheck.checkGeneration(folder); return }
+        if selected == "predictions" { await PredictionCheck.benchmark(folder, repeats: repeats); return }
+        if selected == "reading" { await ReadingCheck.benchmark(folder); return }
         var results: [[String: Any]] = []
         for round in 0..<repeats {
             let captures = repeats == 1 ? folder : folder.appendingPathComponent("round-" + String(round + 1))
@@ -63,7 +116,7 @@ enum GenerativeLatencyCheck {
     }
 
     private static func measure(_ sample: Sample, _ folder: URL) async -> [String: Any] {
-        let suite = "orvlet.live.card." + UUID().uuidString
+        let suite = FreshExperiment.newSuite()
         let defaults = UserDefaults(suiteName: suite)!
         let model = AppModel(defaults: defaults)
         model.isLiveTest = true
@@ -112,8 +165,16 @@ enum GenerativeLatencyCheck {
             repeat {
                 try await Task.sleep(for: .milliseconds(30))
                 if elapsed() > 75 { throw AppError.message("75 s elapsed before a verified interaction") }
+                // The shelf benchmark exercises the compact and expanded surfaces.
+                // A valid separate window must be docked before querying the shelf.
+                if let floating = model.sideTasks.first(where:{ $0.taskSurface != nil && model.detachedIDs.contains($0.id) }),
+                   model.commandRuns.isEmpty {
+                    row["initialLocation"] = "window"
+                    model.returnToCapsule(floating.id)
+                    host.layoutSubtreeIfNeeded()
+                }
                 guard let task = model.ambientTasks.first(where: { $0.taskSurface != nil }) else {
-                    if !model.busy && elapsed() > 1 {
+                    if !model.busy && model.dialogueJob == nil && model.commandRuns.isEmpty && elapsed() > 1 {
                         throw AppError.message("Request completed without a generated card")
                     }
                     continue
@@ -270,13 +331,16 @@ enum GenerativeLatencyCheck {
             row["ok"] = true
         } catch {
             row["error"] = error.localizedDescription
+            row["dialogue"] = model.dialogue.map { String(describing:$0) } ?? ""
+            row["resultCount"] = model.sideTasks.count
+            row["deliveries"] = model.sideTasks.map { ["kind":$0.kind.rawValue,"surface":$0.taskSurface != nil,"hidden":$0.hidden,"title":$0.title] as [String:Any] }
             row["windowSize"] = [panel.frame.width, panel.frame.height]
             row["requestedSize"] = [model.windowSize.width, model.windowSize.height]
             try? await capture(panel, to: folder.appendingPathComponent(sample.id + "-failure.png"))
         }
         row["trialSeconds"] = elapsed()
         row["trace"] = (Diagnostics.benchmarkEvents ?? []).map { e in
-            e.filter { ["event", "stage", "name", "model", "seconds", "tools", "promptBytes", "toolBytes", "category"].contains($0.key) }
+            e.filter { ["event", "stage", "name", "model", "seconds", "tools", "promptBytes", "toolBytes", "category", "reason"].contains($0.key) }
         }
         return row
     }
@@ -361,7 +425,7 @@ enum GenerativeLatencyCheck {
         throw AppError.message("Expanded action did not show the requested result " + expecting)
     }
 
-    private static func capture(_ window: NSWindow, to url: URL) async throws {
+    static func capture(_ window: NSWindow, to url: URL) async throws {
         guard let view = window.contentView, let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
             throw AppError.message("Could not capture rendered shell")
         }

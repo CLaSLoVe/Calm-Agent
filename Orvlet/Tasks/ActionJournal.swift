@@ -1,6 +1,5 @@
 import Foundation
 
-/// An optional behavior for a scalar that the person records repeatedly.
 struct ActionJournalSpec: Codable, Equatable {
     enum Scope: String, Codable { case day, allTime }
     var valueKey: String
@@ -19,7 +18,6 @@ struct ActionJournalSpec: Codable, Equatable {
         ], "required": ["valueKey", "scope"]
     ]
 
-    /// Only the recorded quantity is reversible. Inputs remain the user's current choices.
     func validatePatch(_ patch: [String: String], base: [String: String]) throws {
         guard patch.allSatisfy({ $0.key == valueKey || base[$0.key] == $0.value }),
               (patch[valueKey] ?? base[valueKey]).flatMap(Double.init)?.isFinite == true else {
@@ -32,7 +30,7 @@ struct ActionJournalSpec: Codable, Equatable {
               valueKey != "journalRecent", !surface.fields.contains("journalRecent"), !surface.fields.contains(valueKey), surface.markup.bindingKeys.contains(valueKey),
               surface.runtime == nil, surface.apiData == nil,
               surface.actions.contains(where: { $0.kind == .code }),
-              surface.actions.allSatisfy({ $0.kind == .code || $0.kind == .view || ($0.kind == .resource && $0.id == "undoJournal") }),
+              surface.actions.allSatisfy({ $0.kind == .code || $0.kind == .view || $0.workflow?.usesModel == false || ($0.kind == .resource && $0.id == "undoJournal") }),
               !surface.actions.contains(where: { $0.id == "undoJournal" && $0.kind != .resource }),
               [recentLabel, undoLabel].compactMap({ $0 }).allSatisfy({ !$0.isEmpty && $0.count <= 60 })
         else {
@@ -86,7 +84,6 @@ extension WorkArtifact {
 }
 
 extension CardMarkup {
-    /// Keep host-projected controls and records out of saved/reused card designs.
     var excludingJournal: CardMarkup {
         guard let start = html.range(of: "<section class='calm-journal'><header><small class='calm-label'>"),
               let end = html.range(of: "</section>", range: start.upperBound..<html.endIndex) else { return self }
@@ -124,7 +121,6 @@ extension TaskSurface {
         if !actions.contains(where: { $0.id == "undoJournal" }) {
             actions.append(.init(id: "undoJournal", kind: .resource, operation: "undoJournal"))
         }
-        // Only the three visible records cross the web-view boundary.
         let entries = (artifact.journalHistory?.entries ?? []).prefix(3).compactMap { entry -> [String: Double]? in
             guard let old = Double(entry.before), let new = Double(entry.after), (new - old).isFinite else { return nil }
             return ["time": entry.at.timeIntervalSince1970 * 1000, "change": new - old]

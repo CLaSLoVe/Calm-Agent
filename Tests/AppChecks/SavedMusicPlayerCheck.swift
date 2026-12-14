@@ -24,7 +24,6 @@ enum SavedMusicPlayerCheck {
         owner.musicQueue?.volume = 0.43
         owner.musicQueue?.upcoming = [songs[1]]
         var old = player(songs[2])
-        old.hidden = true
         old.musicQueue?.previous = [songs[3]]
         old.musicQueue?.upcoming = [songs[1], songs[4]]
         var separate = player(songs[5])
@@ -34,6 +33,23 @@ enum SavedMusicPlayerCheck {
         video.prefersSource = true
         var custom = player(songs[7])
         custom.customCompact = true
+        // Legacy closed views must remain separately restorable. Only open
+        // duplicates participate in queue consolidation and overflow checks.
+        let legacySuite = suite + "-closed"
+        let legacy = UserDefaults(suiteName: legacySuite)!
+        defer { legacy.removePersistentDomain(forName: legacySuite) }
+        var closed = old
+        closed.hidden = true
+        legacy.set(try SavedTaskList().encoded([closed, owner]), forKey: "sideTasks.v1")
+        for launch in 1...2 {
+            let restored = AppModel(defaults: legacy)
+            defer { restored.taskClock?.invalidate(); restored.browser.dispose() }
+            restored.loadSideTasks()
+            try StateMachineCheck.require(restored.listedTasks.count == 1 &&
+                restored.listedTasks.first?.id == owner.id && restored.listedTasks.first?.musicQueue == owner.musicQueue &&
+                restored.archivedTaskHistory.first { $0.id == closed.id }?.musicQueue == closed.musicQueue,
+                "Launch \(launch) keeps the closed legacy queue in history and the active queue intact", &checks)
+        }
         let source = [old, custom, separate, owner, video]
         defaults.set(try SavedTaskList().encoded(source), forKey: "sideTasks.v1")
 
@@ -62,9 +78,12 @@ enum SavedMusicPlayerCheck {
             "A saved playing session with a closed card cannot autoplay or arm a dormant player", &checks)
         next.restoreSessionOnLaunch(SavedSession(url: old.sourceURL!, title: old.title))
         try StateMachineCheck.require(!next.restoringSession, "Startup leaves retired page sessions closed", &checks)
-        next.restoreSessionOnLaunch(SavedSession(url: owner.sourceURL! + "&t=3", title: owner.title))
+        next.restoreSessionOnLaunch(SavedSession(url: owner.sourceURL!, title: owner.title))
+        try StateMachineCheck.require(!next.restoringSession && next.dormantLaunchSession == nil,
+            "A URL alone cannot claim an existing player", &checks)
+        next.restoreSessionOnLaunch(SavedSession(url: owner.sourceURL! + "&t=3", title: owner.title, taskID: owner.id))
         try StateMachineCheck.require(next.browser.id == owner.id && next.restoringSession,
-            "A legacy session reattaches to its original shelf player before navigation", &checks)
+            "The named session reattaches only to its saved player", &checks)
         next.cancelRestoration()
         next.browser.dispose()
         var full = owner
