@@ -6,6 +6,15 @@
 
 <p align="center">macOS · <a href="https://github.com/CLaSLoVe/Orvlet/releases/download/v1.13.0/Ferrila-WebKit-1.13.0-macOS-20261210-140614.zip">Download for Mac</a> · <a href="https://claslove.github.io/Orvlet/">Watch the demo · 2:05</a> · <a href="#get-started">Get started</a> · <a href="README.zh-CN.md">简体中文</a></p>
 
+## Turn one sentence into an interactive desktop card
+
+Tasks keep running in the background. Cards sit quietly at the edge of your screen, ready for a quick glance or adjustment.
+
+- **Enter a request**　Press <kbd>⌥</kbd> + <kbd>Space</kbd> to type or hold to speak. Use <kbd>→</kbd> to autocomplete, <kbd>↓</kbd> to select, and <kbd>Return</kbd> to run.
+- **Use a card**　Click a capsule to expand it. Drag it out to float the card, or hold <kbd>⌘</kbd> while dragging it out to close it.
+
+---
+
 **Make me a floating tool that turns LaTeX into SVG.**
 
 <p align="center">

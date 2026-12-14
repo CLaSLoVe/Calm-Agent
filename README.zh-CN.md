@@ -6,6 +6,15 @@
 
 <p align="center">macOS · <a href="https://github.com/CLaSLoVe/Orvlet/releases/download/v1.13.0/Ferrila-WebKit-1.13.0-macOS-20261210-140614.zip">下载 Mac 版</a> · <a href="https://claslove.github.io/Orvlet/">观看演示 · 2:05</a> · <a href="#开始使用">开始使用</a> · <a href="README.md">English</a></p>
 
+## 一句话，把需求变成可交互的桌面卡片。
+
+任务在后台持续运行，安静地收在屏幕边缘，需要时看一眼、随手调整。
+
+- **输入需求**　<kbd>⌥</kbd> + <kbd>空格</kbd> 唤起，长按语音输入，<kbd>→</kbd> 补全，<kbd>↓</kbd> 选择，<kbd>回车</kbd> 执行。
+- **操作卡片**　点击胶囊展开，拖出独立悬浮，按住 <kbd>⌘</kbd> 拖出关闭。
+
+---
+
 **做个浮在幻灯片旁边的小工具，把 LaTeX 公式转成 SVG。**
 
 <p align="center">
