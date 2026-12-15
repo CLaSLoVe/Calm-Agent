@@ -35,7 +35,9 @@ if [[ -z "$variant" ]]; then
     build_settings+=('EXCLUDED_SOURCE_FILE_NAMES=$(inherited) NativeChromiumCheck.swift')
   fi
   build_settings+=("FRAMEWORK_SEARCH_PATHS=\$(inherited) $PWD/.local/dependencies/sparkle-2.11.0"
-                   "MARKETING_VERSION=1.14.5" "CURRENT_PROJECT_VERSION=59")
+                   "MARKETING_VERSION=1.15.0" "CURRENT_PROJECT_VERSION=60")
+  # Empty for a stable release. Beta and stable share a single increasing build number.
+  beta_number=1
 fi
 # Release's whole-module compiler can otherwise use every CPU inside a single job.
 xcodebuild -jobs 4 SWIFT_USE_PARALLEL_WHOLE_MODULE_OPTIMIZATION=NO \
@@ -48,7 +50,7 @@ if [[ -z "$variant" ]]; then
   product="$build_root/Build/Products/$configuration/Ferrila.app"
   python3 scripts/bundle_python.py "$product" "$configuration" "$runtime_identity"
   signing_entitlements="$ORVLET_RUN_DIR/Ferrila-WebKit.entitlements"
-  python3 scripts/webkit_updates.py embed "$product" "$runtime_identity" "$signing_entitlements"
+  python3 scripts/webkit_updates.py embed "$product" "$runtime_identity" "$signing_entitlements" "$beta_number"
 fi
 if [[ "$configuration" == Debug && -z "${ORVLET_DERIVED_DATA:-}" ]]; then
   product=Build/Products/Debug/Ferrila.app

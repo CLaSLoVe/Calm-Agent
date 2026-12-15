@@ -10,12 +10,51 @@ struct WebKitRelease: Decodable {
     let tag_name: String
     let assets: [Asset]
 
-    enum Availability { case current, signedFeed, missingFeed }
+    enum Availability: Equatable { case current, signedFeed, missingFeed, betaFeed(String) }
+
+    nonisolated private static func numeric(_ field: String) -> Bool {
+        !field.isEmpty && field.utf8.allSatisfy { (48...57).contains($0) } && UInt(field) != nil
+    }
+
+    private var releaseVersion: String? {
+        guard !draft, tag_name.first == "v" else { return nil }
+        let parts = String(tag_name.dropFirst()).components(separatedBy:"-beta.")
+        guard parts.count == (prerelease ? 2 : 1) else { return nil }
+        if prerelease, !Self.numeric(parts[1]) || UInt(parts[1]) == 0 { return nil }
+        let fields = parts[0].components(separatedBy:".")
+        guard fields.count == 3, fields.allSatisfy(Self.numeric) else { return nil }
+        return parts[0]
+    }
+
+    // The filename is advisory. Sparkle still authenticates the feed and archive
+    // and compares the signed build against the running application.
+    private var packageBuild: UInt? {
+        let prefix = "Ferrila-WebKit-" + String(tag_name.dropFirst()) + "-"
+        let builds = assets.compactMap { asset -> UInt? in
+            guard asset.name.hasPrefix(prefix), asset.name.hasSuffix(".zip") else { return nil }
+            let number = String(asset.name.dropFirst(prefix.count).dropLast(4))
+            return Self.numeric(number) ? UInt(number) : nil
+        }
+        return builds.count == 1 ? builds.first : nil
+    }
+
+    func choose(installed: String, build: UInt, includeBeta: Bool, releases: [WebKitRelease]) throws -> Availability {
+        let stable = try availability(installed:installed)
+        guard includeBeta else { return stable }
+        var best = max(build, stable == .signedFeed ? packageBuild ?? 0 : 0)
+        var result = stable
+        for release in releases where release.prerelease {
+            guard let version = release.releaseVersion, version.compare(installed,options:.numeric) != .orderedAscending,
+                  release.assets.contains(where:{ $0.name == "Ferrila-WebKit.xml" }),
+                  let next = release.packageBuild, next > best else { continue }
+            best = next
+            result = .betaFeed("https://github.com/CLaSLoVe/Calm-Agent/releases/download/\(release.tag_name)/Ferrila-WebKit.xml")
+        }
+        return result
+    }
+
     func availability(installed: String) throws -> Availability {
-        let version = String(tag_name.dropFirst())
-        let fields = version.split(separator: ".", omittingEmptySubsequences: false)
-        guard !draft, !prerelease, tag_name.first == "v", fields.count == 3,
-              fields.allSatisfy({ UInt($0) != nil }) else { throw URLError(.cannotParseResponse) }
+        guard !prerelease, let version = releaseVersion else { throw URLError(.cannotParseResponse) }
         let order = version.compare(installed,options:.numeric)
         guard order != .orderedAscending else { return .current }
         if assets.contains(where: { $0.name == "Ferrila-WebKit.xml" }) { return .signedFeed }
@@ -32,7 +71,37 @@ final class WebKitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate {
     private lazy var controller = SPUStandardUpdaterController(startingUpdater:true,updaterDelegate:self,userDriverDelegate:nil)
     private var schedule: Task<Void,Never>?
     private let automaticKey = "WebKitUpdates.automatic"
+    private let betaKey = "WebKitUpdates.beta"
+    private var betaFeed: String?
+    private let build = UInt(Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "") ?? 0
     let version = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? ""
+    var versionLabel: String {
+        if let number = Bundle.main.object(forInfoDictionaryKey:"FerrilaBetaNumber") as? Int {
+            return version + " Beta \(number)"
+        }
+        return version
+    }
+    var beta: Bool {
+        get { model?.preferences.bool(forKey:betaKey) ?? false }
+        set {
+            guard let model, newValue != beta, !checking, deferred == nil else { return }
+            objectWillChange.send()
+            model.preferences.set(newValue, forKey:betaKey)
+            notice = nil
+            if newValue { check(manual:true) }
+        }
+    }
+
+    func allowedChannels(for updater: SPUUpdater) -> Set<String> {
+        beta && betaFeed != nil ? ["beta"] : []
+    }
+
+    func feedURLString(for updater: SPUUpdater) -> String? { beta ? betaFeed : nil }
+
+    func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
+        betaFeed = nil
+        checking = false
+    }
     var automatic: Bool {
         get { model?.preferences.object(forKey:automaticKey) as? Bool ?? true }
         set {
@@ -43,14 +112,17 @@ final class WebKitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate {
     }
 
     func start(_ model: AppModel) {
-        guard !model.isLiveTest, !CommandLine.arguments.contains("--background-checks") else { return }
         self.model = model
         scheduleChecks()
     }
 
+    private var offline: Bool {
+        model?.isLiveTest != false || CommandLine.arguments.contains("--background-checks")
+    }
+
     private func scheduleChecks() {
         schedule?.cancel()
-        guard automatic else { return }
+        guard automatic, !offline else { return }
         schedule = Task { [weak self] in
             try? await Task.sleep(for:.seconds(20))
             while !Task.isCancelled {
@@ -63,26 +135,31 @@ final class WebKitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate {
     }
 
     func check(manual:Bool) {
-        guard let model, !checking else { return }
+        guard let model, !checking, !offline else { return }
         if let deferred { resume(deferred); return }
         checking = true
         notice = nil
         Task {
-            defer { checking = false }
+            var handedOff = false
+            defer { if !handedOff { checking = false; betaFeed = nil } }
             do {
-                let url = URL(string:"https://api.github.com/repos/CLaSLoVe/Calm-Agent/releases/latest")!
                 let config = URLSessionConfiguration.ephemeral
                 config.httpCookieStorage = nil
                 config.urlCredentialStorage = nil
                 config.timeoutIntervalForResource = 15
                 let session = URLSession(configuration:config)
                 defer { session.finishTasksAndInvalidate() }
-                let (bytes,response) = try await session.data(from:url)
-                guard (response as? HTTPURLResponse)?.statusCode == 200, bytes.count < 2_000_000 else {
-                    throw URLError(.badServerResponse)
+                func fetch<T: Decodable>(_ path:String) async throws -> T {
+                    let url = URL(string:"https://api.github.com/repos/CLaSLoVe/Calm-Agent/releases" + path)!
+                    let (bytes,response) = try await session.data(from:url)
+                    guard (response as? HTTPURLResponse)?.statusCode == 200, bytes.count < 5_000_000 else {
+                        throw URLError(.badServerResponse)
+                    }
+                    return try JSONDecoder().decode(T.self,from:bytes)
                 }
-                let release = try JSONDecoder().decode(WebKitRelease.self,from:bytes)
-                let status = try release.availability(installed:version)
+                let release: WebKitRelease = try await fetch("/latest")
+                let candidates: [WebKitRelease] = beta ? try await fetch("?per_page=100") : []
+                let status = try release.choose(installed:version, build:build, includeBeta:beta, releases:candidates)
                 guard manual || automatic else { return }
                 model.preferences.set(Date(),forKey:"WebKitUpdates.checked")
                 switch status {
@@ -90,10 +167,12 @@ final class WebKitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate {
                     if manual { notice = model.userText("已是最新版本", "Up to date") }
                 case .missingFeed:
                     if manual { notice = model.userText("新版尚未提供签名更新", "Signed update not published yet") }
-                case .signedFeed:
-                    // Metadata is advisory. Only Sparkle's fixed, signed feed chooses the package and build.
+                case .signedFeed, .betaFeed:
+                    guard !controller.updater.sessionInProgress else { return }
+                    if case .betaFeed(let url) = status { betaFeed = url }
+                    handedOff = true
                     if manual { controller.checkForUpdates(nil) }
-                    else if !controller.updater.sessionInProgress { controller.updater.checkForUpdatesInBackground() }
+                    else { controller.updater.checkForUpdatesInBackground() }
                 }
             } catch {
                 if manual { notice = model.userText("暂时无法检查更新，请稍后重试", "Couldn’t check for updates. Try again later.") }
@@ -126,6 +205,7 @@ final class WebKitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate {
 
     func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,
                  untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
+        checking = false
         Task { @MainActor in self.resume(installHandler) }
         return true
     }
@@ -137,7 +217,7 @@ struct WebKitUpdateRow: View {
     var body: some View {
         VStack(alignment:.leading,spacing:6) {
             HStack {
-                Text("Ferrila WebKit " + updates.version)
+                Text("Ferrila WebKit " + updates.versionLabel)
                     .font(.system(size:12,weight:.medium)).lineLimit(1)
                 Spacer()
                 Button(updates.deferred != nil ? model.userText("更新并重启", "Update and restart") :
@@ -147,6 +227,10 @@ struct WebKitUpdateRow: View {
             }
             Toggle(model.userText("自动检查更新", "Automatically check for updates"), isOn:$updates.automatic)
                 .toggleStyle(.checkbox).font(.system(size:12))
+            Toggle(model.userText("接收 Beta 版本更新", "Receive beta updates"), isOn:$updates.beta)
+                .toggleStyle(.checkbox).font(.system(size:12))
+                .disabled(updates.checking || updates.deferred != nil)
+                .accessibilityIdentifier("webkit-beta-updates")
             if let notice = updates.notice {
                 Text(notice).font(.system(size:11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             }

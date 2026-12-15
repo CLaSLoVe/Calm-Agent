@@ -48,7 +48,7 @@ def next_build(minimum, previous):
     return max(minimum, int(prior["CFBundleVersion"]) + 1)
 
 
-def embed(app, identity, entitlements):
+def embed(app, identity, entitlements, beta=""):
     bundle = app / "Contents"
     destination = bundle / "Frameworks/Sparkle.framework"
     run("ditto", SPARKLE / "Sparkle.framework", destination)
@@ -60,6 +60,11 @@ def embed(app, identity, entitlements):
     if identity != "-":
         previous = ROOT / "dist/Ferrila-WebKit.app/Contents/Info.plist"
         data["CFBundleVersion"] = str(next_build(int(data["CFBundleVersion"]), previous))
+    data.pop("FerrilaBetaNumber", None)
+    if beta:
+        if not beta.isascii() or not beta.isdigit() or int(beta) < 1:
+            raise ValueError("Beta number must be a positive integer")
+        data["FerrilaBetaNumber"] = int(beta)
     data.update(SUPublicEDKey=PUBLIC, SUFeedURL=f"{RELEASES}/latest/download/{FEED}",
                 SUEnableInstallerLauncherService=True, SUEnableAutomaticChecks=False,
                 SUAutomaticallyUpdate=False, SUVerifyUpdateBeforeExtraction=True,
@@ -87,6 +92,11 @@ def package(app, folder):
     if public != PUBLIC:
         raise SystemExit("This release key does not match the updater")
     version, build = data["CFBundleShortVersionString"], data["CFBundleVersion"]
+    beta = data.get("FerrilaBetaNumber")
+    if beta is not None:
+        if type(beta) is not int or beta < 1:
+            raise ValueError("Invalid beta version")
+        version += f"-beta.{beta}"
     folder.mkdir(parents=True, exist_ok=True)
     zipfile = folder / f"Ferrila-WebKit-{version}-{build}.zip"
     feed = folder / FEED
@@ -102,6 +112,8 @@ def package(app, folder):
     XML.SubElement(channel, "title").text = "Ferrila WebKit"
     item = XML.SubElement(channel, "item")
     XML.SubElement(item, "title").text = "Ferrila " + version
+    if beta:
+        XML.SubElement(item, "{%s}channel" % sparkle).text = "beta"
     for tag, value in [("version", build), ("shortVersionString", version),
                        ("minimumSystemVersion", data["LSMinimumSystemVersion"])]:
         XML.SubElement(item, "{%s}%s" % (sparkle, tag)).text = value
@@ -112,7 +124,8 @@ def package(app, folder):
     XML.ElementTree(rss).write(feed, encoding="utf-8", xml_declaration=True)
     run(signer, "--account", ACCOUNT, feed)
     run(signer, "--account", ACCOUNT, "--verify", feed)
-    print(f"Verified local release v{version} ({build})\n{zipfile}\n{feed}")
+    kind = "GitHub pre-release only" if beta else "stable release"
+    print(f"Verified local {kind} v{version} ({build})\n{zipfile}\n{feed}")
 
 
 if __name__ == "__main__":
@@ -120,7 +133,7 @@ if __name__ == "__main__":
     if command == "prepare":
         prepare()
     elif command == "embed":
-        embed(Path(args[0]), args[1], Path(args[2]))
+        embed(Path(args[0]), args[1], Path(args[2]), *args[3:])
     elif command == "package":
         prepare()
         package(ROOT / "dist/Ferrila-WebKit.app", Path(args[0]))
