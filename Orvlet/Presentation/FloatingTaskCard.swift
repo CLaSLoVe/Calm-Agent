@@ -5,11 +5,26 @@ struct CardEditFeedback: View {
     @ObservedObject var model: AppModel
     let status: CardEditStatus
     @Environment(\.colorScheme) private var scheme
+    @State private var showProgress = false
 
     var body: some View {
+        let pending = status == .editing || status == .checking
+        HStack(spacing:0) {
+            if !pending || showProgress { feedback }
+        }
+        .allowsHitTesting(false)
+        .task(id:pending) {
+            showProgress = false
+            guard pending else { return }
+            do { try await Task.sleep(for:.milliseconds(500)) } catch { return }
+            withAnimation(model.motionReduced ? nil : .easeOut(duration:0.12)) { showProgress = true }
+        }
+    }
+
+    private var feedback: some View {
         let accent = CalmVisualStyle.tint(model.accent, scheme: scheme)
         let label = status.label(model)
-        HStack(spacing: 5) {
+        return HStack(spacing: 5) {
             if let symbol = status.symbol {
                 Image(systemName: symbol).font(.system(size: 11, weight: .semibold))
             } else {
@@ -18,7 +33,7 @@ struct CardEditFeedback: View {
             Text(label).font(.system(size: 11, weight: .medium)).lineLimit(1)
         }
         .foregroundStyle(status == .failed ? Color.primary : accent)
-        .fixedSize().allowsHitTesting(false)
+        .fixedSize()
         .accessibilityElement(children: .ignore).accessibilityLabel(label)
         .accessibilityIdentifier("card-edit-status")
         .transition(.opacity)

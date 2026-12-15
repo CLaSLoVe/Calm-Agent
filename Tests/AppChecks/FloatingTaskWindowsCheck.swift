@@ -472,6 +472,30 @@ enum FloatingTaskWindowsCheck {
             "Returning the card restores one Timer capsule with both entries", &checks)
     }
 
+    private static func checkEditPosition(_ model: AppModel, view: WorkView, checks: inout [String]) async throws {
+        let panel = NSPanel(contentRect:NSRect(x:-22000,y:-22000,width:300,height:140),
+                            styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        let web = WKWebView(frame:NSRect(x:0,y:0,width:300,height:140))
+        panel.contentView = web
+        defer { panel.contentView = nil }
+        let mount = ProjectSurface.Mount(web,id:view.id) { true }
+        model.projectMounts.add(mount)
+        defer { model.projectMounts.remove(mount) }
+        let html = "<input data-field='draft' value='kept'><main style='height:1800px'></main>"
+        web.loadHTMLString(html,baseURL:nil)
+        try await GoalProtocolCheck.waitFor { !web.isLoading }
+        _ = try await web.evaluateJavaScript("window.scrollTo(0,360)")
+        guard let saved = await CardAppSession.EditPosition.capture(model,view:view) else { throw PipelineFailure.execution }
+        web.loadHTMLString(html + "<p>New version</p>",baseURL:nil)
+        try await GoalProtocolCheck.waitFor { !web.isLoading }
+        saved.apply(to:web,selected:UUID())
+        let unchanged = try await web.evaluateJavaScript("scrollY") as? Int
+        saved.apply(to:web,selected:view.selected)
+        try await GoalProtocolCheck.waitFor { try await web.evaluateJavaScript("scrollY") as? Int == 360 }
+        try StateMachineCheck.require(unchanged == 0 && !panel.isKeyWindow,
+            "A replaced card restores scroll only for its own project without activating a window", &checks)
+    }
+
     private static func adaptiveDocument(_ checks: inout [String]) async throws {
         let trial = FreshExperiment(), model = trial.model
         model.isLiveTest = true
@@ -506,6 +530,8 @@ enum FloatingTaskWindowsCheck {
         let surface = TaskSurface(title:"Studio budget",markup:try app.markup(),fields:[],actions:[],state:[:])
         try model.commitTaskSurface(surface, id:id, ticket:nil)
         let original = model.work.view(id)?.height
+        guard let view = model.work.view(id) else { throw PipelineFailure.execution }
+        try await checkEditPosition(model,view:view,checks:&checks)
         model.detachedIDs.insert(id)
         func open() async throws -> (NSPanel, WKWebView) {
             guard windows.show(id,at:NSPoint(x:-16000,y:-16000)), let panel = windows.panel(for:id),
@@ -531,6 +557,10 @@ enum FloatingTaskWindowsCheck {
         try StateMachineCheck.require(model.cardEditStatus(id) == nil, "An ordinary conversation is not a design edit", &checks)
         run.editingCards.insert(id)
         model.transitionRequest(to:.executing)
+        try await Task.sleep(for:.milliseconds(100))
+        try StateMachineCheck.require(rect(panel,"card-edit-status") == nil && !panel.ignoresMouseEvents,
+            "A quick edit does not flash a progress indicator or block input", &checks)
+        try await Task.sleep(for:.milliseconds(400))
         try await capture(panel,"editing")
         let small = panel.frame
         try StateMachineCheck.require(firstSize == small && !panel.ignoresMouseEvents,

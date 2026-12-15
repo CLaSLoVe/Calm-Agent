@@ -110,6 +110,7 @@
                     checks += try await commandAttentionChecks()
                     checks += try await goalLoopChecks()
                     checks.append(try await GoalCompletionCheck.offlineFileDelivery())
+                    checks.append(try await GoalCompletionCheck.offlineFileDelivery(disconnect:true))
                     checks.append(try await GoalCompletionCheck.offlineFileDelivery(correctOn:4))
                     try await GoalCompletionCheck.editingWhileInUse(&checks)
                 }

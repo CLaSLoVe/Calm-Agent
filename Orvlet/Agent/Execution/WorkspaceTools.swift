@@ -133,6 +133,10 @@ extension AgentController {
             guard nativeRequestActive, let filename = input["filename"] as? String, let code = input["code"] as? String else {
                 throw AppError.message("Supply a document filename and a script.")
             }
+            guard WorkFile.validName(filename) else {
+                throw ToolArgumentError(path:"$.filename", issue:"Choose one safe, supported text document filename.")
+            }
+            let validation = input["verify"] as? String
             let worker = try boundWorkerInput(input)
             var values = worker.values
             guard values["files"] == nil, values["sources"] == nil else {
@@ -153,6 +157,18 @@ extension AgentController {
                 }
                 guard let content = result["content"] as? String else {
                     throw ToolArgumentError(path: "$.code", issue: "return {content: string} with the complete document")
+                }
+                try WorkFile.validateDocument(Data(content.utf8),name:filename)
+                if let validation {
+                    let valid: Bool
+                    do { valid = try await model.taskCode.verifyDocument(code:validation, content:content, original:values) }
+                    catch is CancellationError { throw CancellationError() }
+                    catch {
+                        throw ToolArgumentError(path:"$.verify", issue:"The local check must read input.content and return {valid:boolean} within the worker budget.")
+                    }
+                    guard valid else {
+                        throw ToolArgumentError(path:"$.code",issue:"The file did not satisfy its independent content check. Correct the generator and preserve the check.")
+                    }
                 }
                 return content
             }
@@ -178,7 +194,7 @@ extension AgentController {
             activeTaskID = fileID
             taskSurfaceReady = true
             verifyEffect(model.userText("文件已生成：", "Created ") + file.name)
-            return ["verified": true, "filename": file.name, "bytes": content.utf8.count, "task_id": fileID.uuidString,
+            return ["verified": true, "contentChecked":validation != nil, "filename": file.name, "bytes": content.utf8.count, "task_id": fileID.uuidString,
                     "visible":true,"next":"The file was saved, read back and delivered on its own openable view. Continue outstanding work, or finish(task_ready) if the entire goal is met."]
         case "run_code":
             guard nativeRequestActive, let code = input["code"] as? String else {
@@ -949,6 +965,11 @@ extension AgentController {
         try Task.checkCancellation()
         guard revision == steeringRevision else { return ["superseded": true] }
         try await model.authorizeRuntimeEvents(&surface, replacing:target)
+        var position: CardAppSession.EditPosition?
+        if let patch, let app = surface.markup.program,
+           app != (patch.view.markup ?? patch.originalDesign.markup)?.program {
+            position = await CardAppSession.EditPosition.capture(model,view:patch.view)
+        }
         try Task.checkCancellation()
         guard revision == steeringRevision, target == presentationDestination(), creating == (patch == nil && creatingPresentation) else { throw CancellationError() }
         try model.work.requirePrograms(ToolExecutionScope.current?.programVersions ?? [])
@@ -966,6 +987,7 @@ extension AgentController {
         let committed: UUID
         if let patch {
             let change = try patch.commit(surface, agent: self)
+            model.floatingWindows.rememberPosition(position, for:change.target.id)
             publication = change
             committed = change.installed.id
         } else {
@@ -994,6 +1016,7 @@ extension AgentController {
             } catch {
                 if let patch, let publication {
                     taskSurfaceReady = false
+                    model.floatingWindows.rememberPosition(nil,for:publication.target.id)
                     try patch.rollback(publication, in: model)
                     throw error
                 }

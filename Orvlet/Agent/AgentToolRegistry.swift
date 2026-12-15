@@ -151,8 +151,8 @@ enum AgentToolRegistry {
             function["description"] = "Read public HTTPS URLs in the background. raw:true returns complete file resources for resourceBindings in programs and apps. Binary responses also return resources automatically. Files up to 16 MiB each, 64 MiB retained per request. Apps must fit 8 MiB including encoded files. HTML includes unverifiedLinks. Reuse the observation with linkOffset, offset, find or section (HTML IDs). Cite the exact returned final URL and only observed anchors."
             keys = Set(fields.keys)
         case "write_document":
-            function["description"] = "Deliver a UTF-8 file. JS body returns {content:string}. input.files holds selected texts. For observation bindings load write_document."
-            keys = ["filename", "code"]
+            function["description"] = "Deliver a UTF-8 file. JS body returns {content:string}. input.files holds selected texts. Include verify for checkable totals or constraints. For observation bindings load write_document."
+            keys = ["filename", "code", "verify"]
         case "control_task":
             keys = Set(fields.keys)
             if let steps = fields["steps"] as? [String:Any], let item = steps["items"] as? [String:Any] {
@@ -342,6 +342,7 @@ enum AgentToolRegistry {
             "write_document",
             "Deliver an actual UTF-8 text, delimited text (CSV, TSV), Markdown or JSON file. The request itself can supply all data; no input file or reusable interface is required. Execute a local JavaScript function body with input.files (selected text files keyed by attachment handle) and optional observed bindings. For a single attachment read Object.values(input.files)[0]. Return {content: string} containing the finished document. The host writes and reads back this one file. Continue other requested steps. Set complete:true only on the last operation fulfilling the whole goal.",
             ["filename": ["type": "string"], "code": ["type": "string"], "bindings": RequestObservations.bindingSchema,
+             "verify":["type":"string","description":"Independent local JS body. Read input.content, compare with requested invariants and input.original (original bindings, files and sources), and return {valid:boolean}. Use for checkable quantities and constraints. No host calls."],
              "complete":["type":"boolean","description":"Defaults to false. True only when all requested results have been delivered."]],
             required: ["filename", "code"]),
         ToolSchema.function(

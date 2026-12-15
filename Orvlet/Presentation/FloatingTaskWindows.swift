@@ -6,6 +6,20 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
     private unowned let model: AppModel
     let documents = NSHashTable<CardDocumentHost.Page>.weakObjects()
     var movingDocuments: [UUID: CardDocumentHost.Page] = [:]
+    private var positions: [UUID: CardAppSession.EditPosition] = [:]
+
+    func rememberPosition(_ position: CardAppSession.EditPosition?, for id: UUID) {
+        positions[id] = position
+        guard let position else { return }
+        Task { [weak self, weak position] in
+            try? await Task.sleep(for:.seconds(3))
+            if let position, self?.positions[id] === position { self?.positions[id] = nil }
+        }
+    }
+
+    func takePosition(_ id: UUID) -> CardAppSession.EditPosition? {
+        positions.removeValue(forKey:id)
+    }
 
     // Preserve a live WebKit document while its SwiftUI host is folded away.
     // Only the bound document can resume, pause or retire its activity.
@@ -34,6 +48,7 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
     }
 
     func discardActivity(_ id:UUID) {
+        positions[id] = nil
         folded.removeValue(forKey:id)?.invalidate()
         movingDocuments.removeValue(forKey:id)?.invalidate()
         for page in documents.allObjects where page.id == id {

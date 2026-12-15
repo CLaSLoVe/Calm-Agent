@@ -5,6 +5,7 @@ request. A tool receipt is evidence for that call, not the entire request.
 """
 import argparse
 import json
+import math
 import statistics
 from collections import Counter
 from pathlib import Path
@@ -12,6 +13,7 @@ from pathlib import Path
 
 def summarize(events, tool="present_ui"):
     attempts = Counter()
+    outcomes = {}
     pending = set()
     unknown = set()
     first = {}
@@ -19,7 +21,10 @@ def summarize(events, tool="present_ui"):
     for event in events:
         kind = event.get("event")
         key = event.get("requestID")
-        if kind == "request_finished" and key in attempts:
+        if kind == "request_finished" and key:
+            outcomes[key] = event
+            if key not in attempts:
+                continue
             if key in pending:
                 unknown.add(key)
                 pending.discard(key)
@@ -56,6 +61,20 @@ def summarize(events, tool="present_ui"):
     result = dict(tool=tool, requests=len(eligible), incompleteOrAmbiguous=len(attempts)-len(eligible),
                   attemptsObserved=dict(sorted(Counter(attempts[k] for k in eligible).items())),
                   firstVerifiedOn=dict(sorted(Counter(v[0] for v in verified.values()).items())))
+    # Request outcomes include failures before the first tool and partial work
+    # after a verified tool. A recorded completion is not a user satisfaction score.
+    statuses = Counter(row.get("status") or "unknown" for row in outcomes.values())
+    known = len(outcomes) - statuses["unknown"]
+    durations = sorted(row["seconds"] for row in outcomes.values()
+                       if isinstance(row.get("seconds"), (int, float)) and row["seconds"] >= 0)
+
+    def percentile(q):
+        return round(durations[math.ceil(q * len(durations)) - 1], 3) if durations else None
+
+    result["allRequests"] = dict(finished=len(outcomes), statuses=dict(statuses), knownStatus=known,
+        completionPercent=round(100 * statuses["completed"] / known, 2) if known else None,
+        timingSamples=len(durations), medianSeconds=round(statistics.median(durations), 3) if durations else None,
+        p95Seconds=percentile(.95))
     result["cumulative"] = []
     for limit in (1, 2, 5):
         hits = [key for key, (n, _) in verified.items() if n <= limit]

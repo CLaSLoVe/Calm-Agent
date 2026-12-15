@@ -82,8 +82,8 @@ struct WorkFile: Codable {
         return url
     }
 
-    func write(_ content: Data) throws {
-        guard Self.validName(name) else {
+    static func validateDocument(_ content: Data, name: String) throws {
+        guard validName(name) else {
             throw ToolArgumentError(path: "$.filename", issue: "supply one safe plain text, delimited text or JSON filename")
         }
         if (name as NSString).pathExtension.lowercased() == "json" {
@@ -91,6 +91,10 @@ struct WorkFile: Codable {
                 throw ToolArgumentError(path: "$.code", issue: "return a valid JSON document")
             }
         }
+    }
+
+    func write(_ content: Data) throws {
+        try Self.validateDocument(content, name:name)
         try FileManager.default.createDirectory(at: directory.deletingLastPathComponent(), withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         do {

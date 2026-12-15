@@ -232,6 +232,13 @@ final class TaskCodeRuntime: TaskCodeExecuting {
     func document(code: String, input: [String: Any], requiredReads: [String] = []) async throws -> [String: Any] {
         try await worker(["mode": "document", "code": code, "input": input, "requiredReads": requiredReads])
     }
+    func verifyDocument(code: String, content: String, original: [String:Any]) async throws -> Bool {
+        // An isolated interpreter gets the candidate bytes as text, never generator globals.
+        let result = try await worker(["mode":"execute","code":code, "state":[String:String](),
+            "input":["content":content, "original":original] as [String:Any], "requiredReads":["content"]])
+        guard let flag = result["valid"] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return false }
+        return flag.boolValue
+    }
     func transform(code: String, text: String, dependencies:[ProgramDependency] = [], modules:[String] = []) async throws -> String {
         let result = try await worker(["mode":"execute", "libraries":try ProgramDependency.scripts(dependencies) + modules, "code":code, "input":["text":text],
                                        "state":[String:String](), "requiredReads":["text"]])

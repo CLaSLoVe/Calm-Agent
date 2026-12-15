@@ -400,8 +400,19 @@ extension AppModel {
             return
         }
         if let owner = runOwning(taskID) {
-            if owner.stopping || owner.codexWorkspaceID != nil {
-                queuedTaskRequests.append(TaskUserRequest(taskID: taskID, text: text, messageID: messageID, prepared: prepared, sourceMaterial: sourceMaterial, goal:goal))
+            // Serialize separate, model-bound program edits. Follow-up steering
+            // and operations without this binding keep their existing semantics.
+            var edit: UUID?
+            if owner.isEditingCard(taskID), prepared?.explicitSelection == true,
+               prepared?.target == taskID, goal?.resume == nil,
+               let goals = goal?.deliveries, goals.count == 1,
+               goals[0].evidence == .project, goals[0].operation == nil,
+               let binding = goals[0].binding, work.view(taskID)?.selected == binding.artifact,
+               goals[0].canBind(binding.artifact,revision:binding.revision,in:work) {
+                edit = binding.artifact
+            }
+            if owner.stopping || owner.codexWorkspaceID != nil || edit != nil {
+                queuedTaskRequests.append(TaskUserRequest(taskID: taskID, text: text, messageID: messageID, prepared: prepared, sourceMaterial: sourceMaterial, goal:goal, queuedEdit:edit))
             } else {
                 RequestRun.$current.withValue(owner) {
                     if let request = activeRequest {

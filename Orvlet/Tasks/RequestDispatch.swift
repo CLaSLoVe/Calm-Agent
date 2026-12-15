@@ -667,6 +667,19 @@ extension AppModel {
         }
     }
 
+    // Advance waiting edits only across this run's verified commit to the same artifact.
+    // A later, unrelated program replacement must still fail the version check.
+    func advanceQueuedEdits(after run: RequestRun) {
+        for index in queuedTaskRequests.indices {
+            let next = queuedTaskRequests[index]
+            guard let id = next.queuedEdit, run.verifiedCardEdits.contains(next.taskID),
+                  work.view(next.taskID)?.selected == id,
+                  let proof = run.agent.executionLedger.fulfilled.values.compactMap(\.artifact).first(where: { $0.artifact == id }),
+                  work.completionRevision(for:id,since:proof.revision) != nil else { continue }
+            queuedTaskRequests[index].goal?.deliveries?[0].binding = proof
+        }
+    }
+
     private func launchCommand(_ text: String, taskID: UUID?, messageID: UUID?, prepared: PreparedRequest?, run: RequestRun) {
         adaptive.invalidate()
         adaptive.blockedSources.remove(taskID ?? browser.id)
@@ -696,6 +709,7 @@ extension AppModel {
                     finishCommandDelivery(messageID, failure: failure)
                 }
                 let status = finishAmbientRequest()
+                if status == .completed { advanceQueuedEdits(after:run) }
                 if status == .completed || status == .partial {
                     recordToolDelivery(success: status == .completed, repaired: run.agent.acceptanceRejected)
                 }
@@ -714,7 +728,14 @@ extension AppModel {
                     taskFailed = false
                     DecisionLimit.$budget.withValue(nil) { startCommand(next) }
                 } else if let index = queuedTaskRequests.firstIndex(where: { runOwning($0.taskID) == nil }) {
-                    let next = queuedTaskRequests.remove(at: index)
+                    var next = queuedTaskRequests.remove(at: index)
+                    if let id = next.queuedEdit, let previous = next.prepared,
+                       let output = next.goal?.deliveries?.first, let expected = output.binding,
+                       expected.artifact == id, work.view(next.taskID)?.selected == id,
+                       output.canBind(id,revision:expected.revision,in:work) {
+                        next.prepared = PreparedRequest(text:next.text,intent:previous.intent,triage:previous.triage,
+                                                        model:self,explicitSelection:true)
+                    }
                     DecisionLimit.$budget.withValue(nil) {
                         startCommand(
                             next.text, taskID: next.isNewTask ? nil : next.taskID, receivedAt: next.receivedAt,

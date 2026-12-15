@@ -6,6 +6,57 @@ import Combine
 @MainActor
 final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     private static let world = WKContentWorld.world(name:"orvlet.observer")
+    // Only position metadata crosses a program replacement. The regular state
+    // and draft bindings continue to own the field contents.
+    @MainActor final class EditPosition {
+        private weak var window: NSWindow?
+        private let artifact: UUID
+        private let values: [String:Any]
+        private let hadFocus: Bool
+
+        private init(_ web:WKWebView, artifact:UUID, values:[String:Any]) {
+            self.artifact = artifact
+            self.values = values
+            window = web.window
+            hadFocus = web.window?.isKeyWindow == true && Self.focused(web)
+        }
+        private static func focused(_ web:WKWebView) -> Bool {
+            guard let responder = web.window?.firstResponder as? NSView else { return false }
+            return responder === web || responder.isDescendant(of:web)
+        }
+        static func capture(_ model:AppModel, view:WorkView) async -> EditPosition? {
+            guard let mount = model.projectMounts.allObjects.first(where:{ $0.id == view.id && $0.ready() && $0.view?.window != nil }),
+                  let web = mount.view as? WKWebView, let window = web.window,
+                  let values = try? await web.callAsyncJavaScript("""
+                    const f=document.activeElement, key=f?.dataset?.field;
+                    const p={x:scrollX,y:scrollY};
+                    if (key && key.length<256 && f.matches('input:not([type=password]):not([type=file]),textarea')) {
+                      Object.assign(p,{field:key,type:f.type,start:f.selectionStart,end:f.selectionEnd,top:f.scrollTop});
+                    }
+                    return p;
+                    """,arguments:[:],in:nil,contentWorld:CardAppSession.world) as? [String:Any],
+                  web.window === window, mount.ready() else { return nil }
+            return EditPosition(web, artifact:view.selected, values:values)
+        }
+
+        func apply(to web:WKWebView, selected:UUID?) {
+            guard let window, web.window === window, selected == artifact else { return }
+            let focus = hadFocus && window.isKeyWindow && (window.firstResponder === window || Self.focused(web))
+            web.callAsyncJavaScript("""
+                if (focus && p.field && document.activeElement===document.body) {
+                  const matches=Array.from(document.querySelectorAll('input[data-field],textarea[data-field]'))
+                    .filter(f=>f.dataset.field===p.field && f.type===p.type && !f.disabled);
+                  if (matches.length===1) {
+                    const field=matches[0];
+                    field.focus({preventScroll:true});
+                    if (p.start!==null && p.end!==null) field.setSelectionRange(p.start,p.end);
+                    field.scrollTop=p.top;
+                  }
+                }
+                scrollTo(p.x,p.y);
+                """,arguments:["p":values,"focus":focus],in:nil,in:CardAppSession.world) { _ in }
+        }
+    }
     private weak var web: WKWebView?
     var mount: ProjectSurface.Mount?
     private var program: CardProgram?
@@ -1069,6 +1120,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
         session.onReady = { [weak model, weak web, weak mount] in
             guard let model, let web, web.window != nil, mount?.ready() == true,
                   web.bounds.width > 50, web.bounds.height > 40 else { return }
+            model.floatingWindows.takePosition(id)?.apply(to:web,selected:selected)
             model.captureLibraryDocument(web, id: id)
         }
         session.readOnly = task.taskSurface?.hostOutputKeys ?? []

@@ -459,12 +459,12 @@ final class AgentController {
             } catch {
                 if revision != steeringRevision { continue }
                 try Task.checkCancellation()
-                // A disconnected decision cannot invalidate a verified, current project delivery.
+                // A disconnected decision cannot invalidate a verified, current local delivery.
                 // Only the same request's last successful step can close it. No operation is replayed.
                 if let transport = error as? URLError,
                    [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost].contains(transport.code),
                    member == nil, let run = RequestRun.current, run.submission != nil,
-                   let proof = verifiedProjectDelivery, executionLedger.latestVerifiedStep != nil {
+                   let proof = verifiedLocalDelivery, executionLedger.latestVerifiedStep != nil {
                     try prepareDelivery(proof.reply, run: run)
                     lastToolVerification = proof
                     Diagnostics.record("goal_completion", ["stage":"verified_after_disconnect"])
@@ -578,7 +578,7 @@ final class AgentController {
                         } else if input["complete"] == nil, step.action.goal != nil,
                                   index == batch.steps.count - 1, member == nil,
                                   step.action.tool.capability.writes(input), previews.isEmpty {
-                            terminal = verifiedProjectDelivery
+                            terminal = verifiedLocalDelivery
                         } else {
                             terminal = nil
                         }

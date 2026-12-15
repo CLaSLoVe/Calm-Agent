@@ -27,14 +27,23 @@ extension AgentController {
         }
     }
 
-    var verifiedProjectDelivery: ToolVerification? {
+    // Use the same receipts for an implicit finish and a lost final decision.
+    // Never infer completion of a remote action or an outstanding answer.
+    var verifiedLocalDelivery: ToolVerification? {
         let ledger = executionLedger
         guard replyKind == .success, acceptanceIssue == nil,
               !requestIntent.requiresFreshData || freshSourceLoaded,
               RequestRun.current?.awaitingPresentation == false,
-              ledger.declared, ledger.deliveries.allSatisfy({ $0.evidence == .project }),
-              ledger.fulfilled.values.allSatisfy({ $0.artifact != nil }),
+              ledger.complete,
               let proof = ledger.verificationForFinish, !proof.needsInput else { return nil }
+        for (index, goal) in ledger.deliveries.enumerated() {
+            guard let receipt = ledger.fulfilled[index] else { return nil }
+            switch goal.evidence {
+            case .project: guard receipt.artifact != nil else { return nil }
+            case .file: guard case .file = receipt.outcome else { return nil }
+            default: return nil
+            }
+        }
         return proof
     }
 
@@ -49,7 +58,12 @@ extension AgentController {
         if let saved = run.submission?.resume { try saved.validate(in:model.work) }
         for receipt in executionLedger.fulfilled.values {
             guard let binding = receipt.artifact else { continue }
-            guard model.work.artifact(binding.artifact)?.revision == executionLedger.currentRevision(binding) else {
+            let revision = executionLedger.currentRevision(binding)
+            let current = model.work.artifact(binding.artifact)
+            let privateEdit = run.verifiedCardEdits.contains { model.work.view($0)?.selected == binding.artifact }
+                && current?.definition.privateState == true
+                && model.work.completionRevision(for:binding.artifact,since:revision) != nil
+            guard current?.revision == revision || privateEdit else {
                 throw ToolArgumentError(path:"$.delivery",issue:"A delivered project changed after verification. Inspect the current version without replaying earlier writes.")
             }
         }
@@ -59,19 +73,30 @@ extension AgentController {
                 throw ToolArgumentError(path: "$.delivery", issue: "Bind the actual submitted files to the local worker and return its answer via replyKey.")
             }
         }
+        var verifiedFiles = Set<RequestExecutionLedger.Outcome>()
         for (id, names) in publishedFiles {
             guard let task = model.sideTasks.first(where: { $0.id == id }) else { throw PipelineFailure.targetUnavailable }
             for name in names {
                 if let file = task.workFile, file.name == name {
                     try file.verifyContents()
+                    verifiedFiles.insert(.file(file.directoryID,name:name))
                 } else {
                     guard let file = model.attachments(for: id).first(where: { $0.name == name }) else {
                         throw PipelineFailure.targetUnavailable
                     }
                     guard let version = file.version else { throw EffectUnconfirmed() }
                     try version.check(model.attachmentURL(file))
+                    verifiedFiles.insert(.file(file.id,name:name))
                 }
             }
+        }
+        // Check the exact file, including restored checkpoints and runtime exports.
+        for receipt in executionLedger.fulfilled.values {
+            guard let outcome = receipt.outcome, case .file(let id,let name) = outcome,
+                  !verifiedFiles.contains(outcome) else { continue }
+            guard let file = model.work.snapshot.artifacts.values.compactMap(\.file)
+                .first(where:{ $0.directoryID == id && $0.name == name }) else { throw EffectUnconfirmed() }
+            try file.verifyContents()
         }
         let views = try run.publishedViewIDs.map { id in
             guard let view = model.work.view(id) else { throw EffectUnconfirmed() }

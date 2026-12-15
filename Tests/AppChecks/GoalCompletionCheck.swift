@@ -119,7 +119,7 @@ enum GoalCompletionCheck {
     }
 
     /// The model decisions are fixtures. The composer, worker, file store and receipts are real.
-    static func offlineFileDelivery(correctOn: Int = 1) async throws -> String {
+    static func offlineFileDelivery(correctOn: Int = 1, disconnect: Bool = false) async throws -> String {
         let trial = FreshExperiment(), model = trial.model
         let launcher = GoalProtocolCheck.launcher(model)
         let previous = ModelClient.checkOutgoingBody
@@ -141,8 +141,11 @@ enum GoalCompletionCheck {
         }
         model.agent.completionOverride = { _ in
             decisions += 1
+            if disconnect && decisions > correctOn { throw URLError(.networkConnectionLost) }
             guard decisions <= correctOn else { throw PipelineFailure.execution }
-            let code = decisions < correctOn ? "throw new Error('bad total \(decisions)')" : """
+            let rejected = decisions == 2 ? "return {content:'{invalid'}" : decisions == 3
+                ? "return {content:JSON.stringify({K2:21,J9:24})}" : "throw new Error('bad total \(decisions)')"
+            let code = decisions < correctOn ? rejected : """
             const totals = {};
             for (const [batch, delta] of [['K2',32],['J9',17],['K2',-8],['J9',9],['J9',-5]]) {
               totals[batch] = (totals[batch] || 0) + delta;
@@ -158,20 +161,22 @@ enum GoalCompletionCheck {
                 let changes = ["changes":["$.code":code]]
                 return ["tool_calls":[RequestStep(tool:"repair_step",arguments:JSONText.encode(changes)).call]]
             }
-            let args:[String:Any] = ["filename":"reeds.json","code":code,"goal":0,"complete":true]
+            let args:[String:Any] = ["filename":"reeds.json","code":code,"goal":0,"complete":!disconnect,
+                "verify":"const x=JSON.parse(input.content);return {valid:x.K2===32-8 && x.J9===17+9-5}"]
             return ["tool_calls":[RequestStep(tool:"write_document",arguments:JSONText.encode(args)).call]]
         }
         try await GoalProtocolCheck.enter("帮我交一份 reeds.json 给调音师。按批号汇总可用簧片数，退回的从同批收到的数量里扣。K2 收 32、J9 收 17、K2 退 8、J9 又收 9、J9 退 5。文件顶层只要一个对象，键为批号，值为整数。",model:model,launcher:launcher)
         for run in model.commandRuns { await run.job?.value }
         let saved = WorkRepository(defaults:model.preferences).snapshot
         let files = saved.artifacts.values.compactMap(\.file)
-        guard transmissions == 0, decisions == correctOn, files.count == 1, let file = files.first,
+        guard transmissions == 0, decisions == correctOn + (disconnect ? 1 : 0), files.count == 1, let file = files.first,
               model.messages.filter({ !$0.isUser }).count == 1,
               file.name == "reeds.json", let receipt = model.messages.last?.receipt,
               saved.goals[receipt.goal]?.status == .completed,
               try JSONDecoder().decode([String:Int].self, from:Data(contentsOf:file.existingURL())) == ["K2":24,"J9":21]
         else { throw AppError.message("Offline file replay after \(decisions) decisions and \(files.count) files failed to confirm the contents and durable receipt") }
-        if correctOn > 1 { return "Isolated calculation failures recover in \(decisions) drafts, publish one file and read the exact totals back from disk" }
+        if disconnect { return "A disconnect after file verification retains one correct file and a completed receipt" }
+        if correctOn > 1 { return "Calculation and malformed JSON failures recover in \(decisions) drafts and publish one correct file" }
         return "Scripted decisions, no API: command entry saved reeds.json, read back K2=24 and J9=21 and confirmed completion"
     }
 

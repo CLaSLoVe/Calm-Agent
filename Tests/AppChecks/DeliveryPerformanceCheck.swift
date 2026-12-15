@@ -106,8 +106,50 @@ enum DeliveryPerformanceCheck {
                 "Additional deliverables, signals, invalid content and conflicting targets cannot be silently dropped. Right arrow restores the request"]
     }
 
+    private static func queuedEdits() async throws -> String {
+        let trial = FreshExperiment(), model = trial.model, id = UUID()
+        defer {
+            model.agent.completionOverride = nil
+            for task in model.detachedIDs { model.removePresentation(task) }
+            trial.finish()
+        }
+        model.settings.main = Endpoint(baseURL:"https://example.invalid/v1", model:"fixture")
+        model.settings.useFast = false
+        let form = TaskForm(inputs:[],outputs:[.init(key:"n",label:"Value")],buttons:[],compactSubject:"Before",compactKey:"n")
+        try model.commitTaskSurface(TaskSurface(title:"Before",markup:try form.markup(),fields:[],actions:[],state:["n":"17"]),id:id,ticket:nil)
+        guard let key = model.work.view(id)?.selected, let original = model.work.artifact(key) else { throw PipelineFailure.execution }
+        var calls = 0
+        func submit(_ title:String) {
+            let text = "Rename this to " + title
+            let output = DeliveryGoal(result:text,evidence:.project,target:"t0",binding:.init(artifact:key,revision:original.revision))
+            let intent = RequestIntent(kind:.general,targetTaskID:id.uuidString)
+            model.submitTaskRequest(text,taskID:id,messageID:model.appendMessage(text,isUser:true,taskID:id),
+                prepared:PreparedRequest(text:text,intent:intent,triage:nil,model:model,explicitSelection:true),
+                goal:GoalSubmission(deliveries:[output],request:text,history:[]))
+        }
+        model.agent.completionOverride = { _ in
+            calls += 1
+            guard calls <= 2, model.commandRuns.count == 1 else { throw PipelineFailure.execution }
+            if calls == 1 {
+                submit("Second")
+                guard model.queuedTaskRequests.first?.queuedEdit == key else { throw PipelineFailure.execution }
+            } else if model.work.artifact(key)?.title != "First" { throw PipelineFailure.execution }
+            let args:[String:Any] = ["title":calls == 1 ? "First" : "Second","patch":true,"goal":0,"complete":true]
+            return ["tool_calls":[RequestStep(tool:"present_ui",arguments:JSONText.encode(args)).call]]
+        }
+        submit("First")
+        try await GoalProtocolCheck.waitFor { model.commandRuns.isEmpty }
+        guard calls == 2, model.queuedTaskRequests.isEmpty, model.work.view(id)?.selected == key,
+              model.work.artifact(key)?.title == "Second", model.work.artifact(key)?.values["n"] == "17",
+              model.work.snapshot.goals.values.filter({ $0.status == .completed }).count == 2 else {
+            throw AppError.message("Two edits did not finish serially on the bound card (\(calls) decisions)")
+        }
+        return "A second edit waits for the first and starts from its verified version without another model turn"
+    }
+
     static func run() async throws -> [String] {
         var notes = try await installedCommands()
+        notes.append(try await queuedEdits())
         for mode in ["before", "after", "explicit", "bound", "implicitFinish", "partial"] {
             let test = FreshExperiment(), model = test.model
             defer {
@@ -161,7 +203,49 @@ enum DeliveryPerformanceCheck {
         guard try current.availability(installed:"1.14.0") == .current,
               try next.availability(installed:"1.14.0") == .signedFeed,
               try current.availability(installed:"1.9.0") == .missingFeed else { throw PipelineFailure.execution }
-        notes.append("Only a stable WebKit feed can advance to signed update validation")
+        func release(_ tag:String, _ build:Int, beta:Bool = true, draft:Bool = false) -> WebKitRelease {
+            .init(draft:draft, prerelease:beta, tag_name:"v" + tag,
+                  assets:[.init(name:"Ferrila-WebKit.xml"),.init(name:"Ferrila-WebKit-\(tag)-\(build).zip")])
+        }
+        let stable = release("1.14.5",59,beta:false), final = release("1.15.0",63,beta:false)
+        let list = [release("1.15.0-beta.3",62,draft:true),release("1.15.0-beta.2",61),
+                    release("1.15.0-beta.1",60),release("1.16.0",80), release("1.16.0-beta.1/extra",81),
+                    release("1.16.0-beta.2",82,beta:false),release("1.13.0-beta.4",83)]
+        let second = WebKitRelease.Availability.betaFeed("https://github.com/CLaSLoVe/Calm-Agent/releases/download/v1.15.0-beta.2/Ferrila-WebKit.xml")
+        guard try stable.choose(installed:"1.14.5",build:59,includeBeta:false,releases:list) == .signedFeed,
+              try stable.choose(installed:"1.14.5",build:59,includeBeta:true,releases:list) == second,
+              try stable.choose(installed:"1.15.0",build:60,includeBeta:true,releases:list) == second,
+              try stable.choose(installed:"1.15.0",build:60,includeBeta:false,releases:list) == .current,
+              try stable.choose(installed:"1.15.0",build:61,includeBeta:true,releases:list) == .current,
+              try final.choose(installed:"1.15.0",build:60,includeBeta:true,releases:list) == .signedFeed,
+              try final.choose(installed:"1.15.0",build:60,includeBeta:false,releases:list) == .signedFeed
+        else { throw AppError.message("Stable and beta update routes crossed or regressed") }
+        notes.append("Stable ignores prereleases. Opt-in selects the highest valid beta build, opt-out waits for stable without downgrade")
+        let trial = FreshExperiment(), preferences = trial.model
+        defer { trial.finish() }
+        let updates = preferences.updates
+        for selector in ["allowedChannelsForUpdater:", "feedURLStringForUpdater:", "updater:didFinishUpdateCycleForUpdateCheck:error:"] {
+            guard updates.responds(to:NSSelectorFromString(selector)) else { throw AppError.message("Missing Sparkle hook " + selector) }
+        }
+        updates.start(preferences)
+        let host = NSHostingView(rootView: WebKitUpdateRow(model:preferences,updates:updates))
+        host.frame = NSRect(x:0,y:0,width:300,height:120)
+        let panel = NSPanel(contentRect:NSRect(x:-21000,y:-21000,width:300,height:120),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        panel.contentView = host
+        defer { panel.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        try await GoalProtocolCheck.waitFor { DebugHarness.accessibleElement("webkit-beta-updates",in:host) != nil }
+        let press = #selector(NSAccessibilityProtocol.accessibilityPerformPress)
+        guard !updates.beta, let toggle = DebugHarness.accessibleElement("webkit-beta-updates", in:host),
+              toggle.responds(to:press) else { throw AppError.message("Beta opt-in missing from update settings") }
+        _ = toggle.perform(press)
+        try await GoalProtocolCheck.waitFor { updates.beta }
+        let reopened = WebKitUpdates()
+        reopened.start(preferences)
+        guard reopened.beta, !updates.checking, updates.automatic else { throw PipelineFailure.execution }
+        reopened.beta = false
+        guard !updates.beta else { throw PipelineFailure.execution }
+        notes.append("Beta checkbox is off by default and remembers opt-in and opt-out independently of automatic checks")
         #endif
         return notes
     }

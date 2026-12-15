@@ -253,6 +253,7 @@ struct TaskUserRequest {
     var prepared: PreparedRequest? = nil
     var sourceMaterial: SubmittedMaterial? = nil
     var goal:GoalSubmission? = nil
+    var queuedEdit: UUID? = nil
 }
 
 extension AppModel {

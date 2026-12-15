@@ -618,7 +618,7 @@ struct LocalCardPatch {
               current.closed != true, current.layout == .single,
               current.markup == publication.target.markup, current.reminder == publication.target.reminder,
               current.title == publication.target.title, let item = model.work.artifact(original.id),
-              item.revision == publication.installed.revision, model.workJobs[item.id] == nil,
+              model.work.completionRevision(for:publication.installed) == item.revision, model.workJobs[item.id] == nil,
               model.journalQueue[item.id] == nil else {
             throw AppError.message("The card changed during verification. The previous version is still available on the card.")
         }
@@ -626,6 +626,9 @@ struct LocalCardPatch {
         let installed = publication.installed.values
         let samePrivacy = (restored.definition.privateState == true) == (item.definition.privateState == true)
         for key in Set(installed.keys).union(item.values.keys) where samePrivacy && installed[key] != item.values[key] {
+            guard restored.values[key] != nil else {
+                throw AppError.message("New input belongs to this version. Keep it and review the edit before restoring.")
+            }
             if changesRuntime && item.definition.runtime?.keys.contains(key) == true { continue }
             restored.values[key] = item.values[key]
         }
