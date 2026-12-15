@@ -5,7 +5,6 @@ struct GPTModePicker: View {
     let accent: Color
     let reducedMotion: Bool
     @Environment(\.colorScheme) private var scheme
-    @Namespace private var selection
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -15,7 +14,7 @@ struct GPTModePicker: View {
                     let selected = mode == option
                     let tint = CalmVisualStyle.tint(accent, scheme: scheme)
                     Button {
-                        withAnimation(CalmMotion.layout(reduced: reducedMotion)) { mode = option }
+                        mode = option
                     } label: {
                         VStack(spacing: 7) {
                             Image(systemName: option.symbol).font(.system(size: 18, weight: .medium)).frame(height: 22)
@@ -24,15 +23,12 @@ struct GPTModePicker: View {
                         .foregroundStyle(selected ? tint : Color.primary.opacity(0.68))
                         .frame(maxWidth: .infinity).frame(height: 76)
                         .background {
-                            if selected {
-                                RoundedRectangle(cornerRadius: 13)
-                                    .fill(scheme == .dark ? accent.opacity(0.14) : Color.white)
-                                    .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(accent.opacity(0.65)) }
-                                    .shadow(color: .black.opacity(0.06), radius: 3, y: 2)
-                                    .matchedGeometryEffect(id: "mode", in: selection)
-                            } else {
-                                RoundedRectangle(cornerRadius: 13).fill(.primary.opacity(0.035))
-                            }
+                            RoundedRectangle(cornerRadius: 13).fill(.primary.opacity(0.035))
+                            RoundedRectangle(cornerRadius: 13)
+                                .fill(scheme == .dark ? accent.opacity(0.14) : Color.white)
+                                .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(accent.opacity(0.65)) }
+                                .shadow(color: .black.opacity(0.06), radius: 3, y: 2)
+                                .calmOpacity(selected ? 1 : 0, reduced: reducedMotion)
                         }
                         .overlay(alignment: .topTrailing) {
                             if selected {
@@ -42,7 +38,7 @@ struct GPTModePicker: View {
                         }
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(CalmButtonStyle())
                     .accessibilityLabel(option.rawValue.capitalized)
                     .accessibilityIdentifier("gpt-mode-\(option.rawValue)")
                     .accessibilityAddTraits(selected ? [.isSelected] : [])

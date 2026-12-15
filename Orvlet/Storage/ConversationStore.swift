@@ -260,7 +260,7 @@ extension AppModel {
     }
     func deleteHistoryTasks(_ ids: Set<UUID>) async {
         let ids = ids.subtracting(InstalledProject.ids)
-        guard !ids.isEmpty else { return }
+        guard !ids.isEmpty, permitsCardDeletion(ids) else { return }
         cancelQueuedRequests { ids.contains($0.taskID) }
         pendingRoutingRequests.removeAll { ids.contains($0.taskID) }
         while let run = commandRuns.first(where: { run in
@@ -270,6 +270,7 @@ extension AppModel {
             RequestRun.$current.withValue(run) { cancel() }
             await job.value
         }
+        guard permitsCardDeletion(ids) else { return }
         let records = trashRecords(for: ids)
         guard !records.isEmpty else { return }
         finishHistoryDeletion(Set(records.map(\.id)), recycling: records)

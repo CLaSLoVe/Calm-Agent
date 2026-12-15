@@ -446,6 +446,125 @@ enum CardAppCheck {
         }
     }
 
+    private static func pasteImages() async throws {
+        let trial = FreshExperiment(), model = trial.model
+        let launcher = GoalProtocolCheck.launcher(model), id = UUID()
+        let board = NSPasteboard.withUniqueName()
+        defer {
+            board.releaseGlobally()
+            model.removePresentation(id)
+            launcher.commandPanel?.orderOut(nil)
+            launcher.panel.orderOut(nil)
+            trial.finish()
+        }
+        let app = CardProgram(html:"""
+            <button>Paste image</button><output>Ready</output>
+            <canvas width="192" height="48" style="display:block;margin-top:8px"></canvas>
+            """,script:"""
+            const out=document.querySelector('output'), ctx=document.querySelector('canvas').getContext('2d');
+            let count=0;
+            async function add(file) {
+              if (file.type!=='image/png') throw Error();
+              const image=new Image();
+              image.src=URL.createObjectURL(file);
+              await image.decode();
+              URL.revokeObjectURL(image.src);
+              ctx.drawImage(image,96*count,0,96,48);
+              out.textContent=++count+' × '+image.width+'×'+image.height;
+            }
+            document.querySelector('button').onclick=async()=>{
+              try {
+                const [item]=await navigator.clipboard.read();
+                if (item.types.join()!=='image/png') throw Error();
+                await add(await item.getType('image/png'));
+              } catch(e) { out.textContent=e.name }
+            };
+            const paste=e=>{
+              const data=e.clipboardData;
+              if (!data.files.length) return;
+              e.preventDefault();
+              if (data.getData('text/plain') || data.items.length!==1 || data.items[0].kind!=='file') throw Error();
+              add(data.items[0].getAsFile());
+            };
+            document.addEventListener('paste',paste);
+            window.disablePaste=()=>document.removeEventListener('paste',paste);
+            """,checks:[.init(selector:"button",value:"data:image/png;base64," + (try sampleFrame().1.base64EncodedString()),
+                               text:"1 × 48×24",sampleFile:"colors.png")])
+        let surface = TaskSurface(title:"Swatches",markup:try app.markup(),fields:[],actions:[],state:[:])
+        try await CardAppProbe.verify(surface)
+        try model.commitTaskSurface(surface,id:id,ticket:nil)
+        model.hideCommandPanel(restoreFocus:false)
+        model.detachTask(id,at:NSPoint(x:-16000,y:-16000))
+        let web = try await GoalProtocolCheck.deliveredWeb(id,model:model,launcher:launcher,containing:["Ready"])
+        guard let panel = web.window, let session = web.uiDelegate as? CardAppSession, session.privateClipboard else {
+            throw PipelineFailure.presentation
+        }
+        session.testClipboard = board
+        var approvals = 0
+        session.testPasteMenu = { menu in
+            guard menu.items.count == 1, menu.items[0].isEnabled, !menu.items[0].title.isEmpty else { return false }
+            approvals += 1
+            return approvals == 2
+        }
+        let item = NSPasteboardItem(), png = try sampleFrame().1
+        item.setData(png,forType:.png)
+        item.setString("private source",forType:.string)
+        guard board.writeObjects([item]) else { throw PipelineFailure.execution }
+        func result() async throws -> String {
+            try await web.evaluateJavaScript("document.querySelector('output').innerText") as? String ?? ""
+        }
+        func paste() throws -> Bool {
+            guard panel.makeFirstResponder(web),
+                  let event = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:.command,timestamp:1,
+                    windowNumber:panel.windowNumber,context:nil,characters:"v",charactersIgnoringModifiers:"v",
+                    isARepeat:false,keyCode:9) else { throw PipelineFailure.execution }
+            return launcher.handleAttachmentKey(event,from:board)
+        }
+        _ = try await web.evaluateJavaScript("document.querySelector('button').click()")
+        try await GoalProtocolCheck.waitFor { try await result() == "NotAllowedError" }
+        guard approvals == 0 else { throw AppError.message("A synthetic click reached the paste menu") }
+        _ = try await web.evaluateJavaScript("document.querySelector('output').textContent='Ready'")
+        try await CardAppProbe.click(web,"button")
+        try await GoalProtocolCheck.waitFor { try await result() == "NotAllowedError" }
+        guard approvals == 1 else { throw AppError.message("Paste cancellation was not honored") }
+        _ = try await web.evaluateJavaScript("document.querySelector('output').textContent='Ready'")
+        try await CardAppProbe.click(web,"button")
+        try await GoalProtocolCheck.waitFor { try await result() != "Ready" }
+        let button = try await result()
+        board.clearContents()
+        guard let tiff = NSBitmapImageRep(data:png)?.tiffRepresentation, board.setData(tiff,forType:.tiff),
+              try paste() else { throw PipelineFailure.execution }
+        try await GoalProtocolCheck.waitFor { try await result() != button || !model.attachments(for:id).isEmpty }
+        let key = try await result(), attachments = model.attachments(for:id).count
+        guard button == "1 × 48×24", key == "2 × 48×24", attachments == 0 else {
+            throw AppError.message("Image paste failed. Button: \(button), Cmd+V: \(key), attachments: \(attachments)")
+        }
+        guard try await web.evaluateJavaScript("""
+            [8,104].every(x=>{const c=document.querySelector('canvas').getContext('2d');
+              return c.getImageData(x,10,1,1).data[0]>220 && c.getImageData(x+48,10,1,1).data[2]>220})
+            """) as? Bool == true else { throw AppError.message("Pasted pixels differ from the copied image") }
+        board.clearContents()
+        board.setString("text stays in WebKit",forType:.string)
+        guard try !paste() else { throw AppError.message("Image handoff swallowed text paste") }
+        let snapshot = try await web.takeSnapshot(configuration:nil)
+        guard let bytes = snapshot.tiffRepresentation,
+              let pixels = NSBitmapImageRep(data:bytes)?.representation(using:.png,properties:[:]) else {
+            throw PipelineFailure.presentation
+        }
+        try pixels.write(to:URL(fileURLWithPath:"/tmp/orvlet-card-paste.png"),options:.atomic)
+        _ = try await web.evaluateJavaScript("window.disablePaste()")
+        board.clearContents()
+        guard board.setData(png,forType:.png), try paste() else { throw PipelineFailure.execution }
+        board.clearContents()
+        board.setString("newer content",forType:.string)
+        try await GoalProtocolCheck.waitFor { !model.attachments(for:id).isEmpty }
+        let stored = model.attachments(for:id)
+        guard stored.count == 1, try Data(contentsOf:model.attachmentURL(stored[0])) == png,
+              board.string(forType:.string) == "newer content", try await result() == key else {
+            throw AppError.message("Unhandled paste must preserve the exact original as an attachment")
+        }
+    }
+
     private static func interleavedCopies(failures: inout [String]) async throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
@@ -837,6 +956,7 @@ enum CardAppCheck {
 
     static func run() async throws -> [String] {
         var results = [String]()
+        results += try await GeneratedToolCheck.run()
         func require(_ condition: Bool, _ label: String) throws {
             guard condition else { throw AppError.message(label) }
             results.append(label)
@@ -848,6 +968,8 @@ enum CardAppCheck {
         let panel = NSPanel(contentRect:NSRect(x:0,y:0,width:300,height:220),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
         panel.isReleasedWhenClosed = false
         defer { panel.contentView = nil; panel.close() }
+        try await pasteImages()
+        results.append("A real card button and Cmd+V draw PNG and TIFF pixels once each without duplicating attachments or consuming text")
         results += try await deviceAccess()
         try await fileControls(panel)
         results.append("Custom and native views are available together. Text and image files exercise real input handlers, stale and private choices stay out")
@@ -887,8 +1009,9 @@ enum CardAppCheck {
         try await authoredPresentation(panel, model:model, defaults:defaults)
         results.append("Author-defined actions, labels and independent layouts survive updates and reload")
         let id = UUID()
-        let initial = TaskSurface(title:"Seats",markup:try TaskForm(inputs:[],outputs:[.init(key:"seat",label:"Seat")],
+        var initial = TaskSurface(title:"Seats",markup:try TaskForm(inputs:[],outputs:[.init(key:"seat",label:"Seat")],
             buttons:[],compactSubject:"Seats",compactKey:"seat").markup(),fields:[],actions:[],state:["seat":"A","memo":"kept"])
+        initial.markup.usage = "The letter indicates the selected seat."
         try model.commitTaskSurface(initial,id:id,ticket:nil)
         guard let key = model.work.view(id)?.selected else { throw PipelineFailure.execution }
         let script = """
@@ -988,6 +1111,8 @@ enum CardAppCheck {
             return try await web.evaluateJavaScript("document.querySelector('output')?.textContent === 'B'") as? Bool == true
         }
         try require(restored.work.artifact(key)?.values["memo"] == "kept", "Clicking a canvas updates saved state and restores the selection after reopening")
+        try require(restored.work.view(id)?.markup?.usage == initial.markup.usage,
+                    "Upgrading a tool preserves its instructions on reopening when the edit omits them")
         try await RequestRun.$current.withValue(run) {
             let agent = run.agent
             agent.interfaceTicket = model.beginTaskRevision(id,.interface)
@@ -1004,7 +1129,9 @@ enum CardAppCheck {
             let candidate = try await call("present_ui",["title":"Seats","appEdit":["css":style],"preview":true])
             try require(candidate["published"] as? Bool == false && model.work.view(id)?.markup?.program == before,
                         "Previewing a section replacement leaves the existing app untouched")
-            _ = try await call("present_ui",["title":"Seats","appEdit":["edits":edits,"css":style] as [String:Any]])
+            let revisedHelp = "Select a seat and use Copy to copy its letter."
+            _ = try await call("present_ui",["title":"Seats","usage":revisedHelp,"appEdit":["edits":edits,"css":style] as [String:Any]])
+            try require(model.work.view(id)?.markup?.usage == revisedHelp, "An edit can update instructions alongside a control")
             try require(model.work.view(id)?.markup?.program?.css == style, "A whole stylesheet can change alongside a precise HTML edit")
             var stale = false
             do { _ = try await call("present_ui",["title":"Seats","appEdit":["edits":edits]]) }
@@ -1012,6 +1139,8 @@ enum CardAppCheck {
             try require(stale && model.work.artifact(key)?.values["seat"] == "B",
                         "A precise code edit preserves user state and a stale edit cannot overwrite it")
             _ = try await call("present_ui",["title":"Seats","restorePrevious":true])
+            try require(model.work.view(id)?.markup?.usage == initial.markup.usage,
+                        "Rolling back a control restores the instructions that match it")
             try require(model.work.artifact(key)?.values["seat"] == "B" &&
                         model.work.view(id)?.markup?.program?.html == proposal["html"] as? String,
                         "Restoring an earlier program runs its checks from the fixture without resetting a user's selection")
@@ -1367,8 +1496,8 @@ enum CardAppCheck {
                     document.querySelector('textarea')?.value==='next thought' &&
                     document.querySelector('output')?.textContent==='final' &&
                     document.querySelector('button[data-action]')?.getBoundingClientRect().width > 0 &&
-                    (innerHeight < 100 || Math.abs(document.querySelector('footer').getBoundingClientRect().bottom -
-                      (innerHeight - parseFloat(getComputedStyle(document.body).paddingBottom))) < 2)
+                    (innerHeight < 100 || Math.abs(innerHeight -
+                      document.querySelector('footer').getBoundingClientRect().bottom - 12) < 2)
                     """) as? Bool == true
             } } catch { throw AppError.message("Draft or history missing at \(size.width) points") }
         }

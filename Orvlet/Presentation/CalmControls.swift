@@ -214,9 +214,8 @@ struct TaskTrashUndoButton: View {
             .padding(.horizontal, 8)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
-            .animation(CalmMotion.response(reduced: model.motionReduced), value: countdown.deadline != nil)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CalmButtonStyle())
         .accessibilityLabel(model.userText("撤销移入回收站", "Undo Move to Trash") + " " + title)
     }
 }
@@ -372,6 +371,7 @@ struct CalmTaskControl: View {
                         scheme == .dark ? Color.white.opacity(0.06) : Color.white.opacity(0.95), lineWidth: 0.5)
                 )
                 .shadow(color: Color.black.opacity(scheme == .dark ? 0.08 : 0.035), radius: 2, y: 1)
+                .animation(CalmMotion.response(reduced: model.motionReduced), value: hovering)
             }
             .overlay {
                 if model.pendingCardTrash[task.id] == nil, let event = model.compactAttention(for: task) {
@@ -392,7 +392,6 @@ struct CalmTaskControl: View {
             .background { TaskDragSourceMarker(id: task.id) { model.reorderCapsule(task.id, dropPoint: $0) } }
             .opacity(model.draggingTaskID == task.id ? 0 : 1)
             .onHover { hovering = $0 }
-            .animation(CalmMotion.response(reduced: model.motionReduced), value: hovering)
             .contextMenu {
                 if model.pendingCardTrash[task.id] == nil {
                     CardCommands(model: model, id: task.id)
@@ -411,11 +410,11 @@ struct CalmStrip: View {
             compactToolbar
             tasks
         }
+        .animation(CalmMotion.layout(reduced: model.motionReduced), value: model.ambientTasks.map(\.id))
         .frame(width: model.fullCompactSize.width, height: model.fullCompactSize.height)
         .coordinateSpace(name: "compactStrip")
         .id(model.settings.compactLayout)
         .onPreferenceChange(StripSourceBounds.Frames.self) { model.compactSourceFrames = $0 }
-        .animation(CalmMotion.layout(reduced: model.motionReduced), value: model.ambientTasks.map(\.id))
         .background { WindowDragArea() }
         .contextMenu {
             Button("Settings…") { model.onSettings?() }
@@ -425,15 +424,14 @@ struct CalmStrip: View {
     private var tasks: some View {
         ForEach(model.ambientTasks) { task in
             CalmTaskControl(model: model, task: task).modifier(StripSourceBounds(task: task.id))
-                .transition(model.pendingCardTrash[task.id] == nil ? .opacity : .opacity.combined(with: .scale(scale: 0.86)))
+                .transition(.opacity)
         }
     }
 
     private var compactToolbar: some View {
         toolbar.frame(width: model.settings.compactLayout == .vertical ? 120 : 84, height: 28)
             .modifier(StripSourceBounds(task: nil, visible: !model.stackDimmed))
-            .opacity(model.stackDimmed ? 0 : 1)
-            .animation(CalmMotion.animation(reduced: model.motionReduced), value: model.stackDimmed)
+            .calmOpacity(model.stackDimmed ? 0 : 1, reduced: model.motionReduced)
             .allowsHitTesting(!model.stackDimmed)
             .accessibilityHidden(model.stackDimmed)
     }
@@ -444,9 +442,8 @@ struct CalmStrip: View {
                 .font(.system(size: 9, weight: .semibold, design: .rounded)).tracking(0.5)
                 .foregroundStyle(CalmVisualStyle.tint(model.accent, scheme: scheme).opacity(0.8))
                 .overlay { WindowDragArea() }
-                .opacity(model.showsRequestProgress ? 0 : 1)
+                .calmOpacity(model.showsRequestProgress ? 0 : 1, reduced: model.motionReduced)
                 .accessibilityHidden(model.showsRequestProgress)
-                .animation(model.motionReduced ? nil : .easeInOut(duration: 0.16), value: model.showsRequestProgress)
             HStack {
                 Button {
                     model.taskShelfVisible.toggle()

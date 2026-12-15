@@ -8,6 +8,8 @@
 
 **卡片何时调用模型？** 创建或修改带模型步骤的卡片时，宿主会用合成输入验证接口。点击卡片上标明发送给 AI 的按钮，才会把该步骤的文字、重新编码的图片或前一步结果发送给当前主模型。验证和运行都可能产生费用。发送前请移除敏感内容。详见[卡片模型接口](docs/card-model.zh-CN.md)。
 
+**WebKit 卡片如何粘贴图片？** 在卡片编辑区按 ⌘V 会把图片交给当前卡片。卡片未接收时，图片会保留为本机附件。使用卡片的粘贴按钮时，需在原生菜单中确认本次粘贴。卡片通过这个接口只收到重新编码的图片，剪贴板里的附带文字、来源链接和文件路径不会传入。
+
 **在 macOS 上打开应用或调用 Codex 时会发送什么？** 明确的应用名在本机匹配。需要判断意图时，选用的 Decision 服务可以收到经过筛选的请求和公共应用名称选项。已安装应用的清单和路径保存在本机。编程任务可交给已登录的 Codex CLI，使用其账户处理请求。同一任务的后续请求可带上经过筛选的近期对话。生成的文件保存在 Application Support/Orvlet/Codex 下各任务自己的目录中。
 
 **WebKit 版如何检查更新？** 默认每天向 GitHub 查询公开的正式版本。有更新清单时，Sparkle 会从 GitHub 获取签名清单，安装前校验下载包。请求会向网络服务暴露 IP 地址和常规客户端信息。更新检查不发送任务、对话、模型密钥或个人文件。可在通用设置中关闭自动检查，或随时手动检查。安装和重启由你决定。
@@ -53,6 +55,8 @@
 **What reaches the model?** Natural-language assistance and interface generation send relevant requests, conversation, task state, generated code, and necessary page content to the model provider you choose in Settings. This may include page titles, URLs, text, and controls. With visual input enabled, requested webpage screenshots may also be sent. On macOS, relevant custom prompt text goes to the selected main model. Clearing agent memory leaves your prompt files in place. Review your provider's privacy policy.
 
 **When do cards call a model?** The host checks AI workflows with synthetic inputs during creation or revision. Pressing a card’s AI send button sends that step’s text, re-encoded images or preceding result to the configured main model. Validation and use may incur charges. Remove sensitive content before sending.
+
+**How do images get pasted into WebKit cards?** Pressing ⌘V in a card’s editor offers the image to that card. If the card leaves the paste unhandled, Ferrila keeps the image as a local attachment. A card’s paste button requires confirmation in a native menu each time. The image paste interface provides only re-encoded pixels. Accompanying text, source links and file paths stay private.
 
 **What happens when I open an app or use Codex on macOS?** Ferrila matches explicit app names locally. For an ambiguous request, the selected Decision service can receive the screened request and public product-name choices. The installed app list and bundle paths stay on this Mac. Coding tasks can run through the signed-in Codex CLI using its account. Follow-ups can include screened recent conversation from the same task. Generated files remain in per-task folders under Application Support/Orvlet/Codex.
 

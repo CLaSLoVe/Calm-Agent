@@ -152,7 +152,6 @@ final class AppModel: ObservableObject {
     @Published var musicPlayback: [UUID: MusicPlayback] = [:]
     @Published var musicLoading: Set<UUID> = []
     @Published var musicQueueExpanded: Set<UUID> = []
-    @Published var timerHistoryExpanded = false
     @Published var musicErrors: [UUID: String] = [:]
     var musicJobs: [UUID: Task<Void, Never>] = [:]
     var musicRevisions: [UUID: UUID] = [:]
@@ -635,7 +634,8 @@ final class AppModel: ObservableObject {
             return NSSize(width: 426, height: short ? 216 : 366)
         }
         if card?.kind == .timer {
-            return NSSize(width: 328, height: TimerCard.contentHeight(attachedTimerEntries, historyExpanded: timerHistoryExpanded) + 30)
+            let history = timerTool.flatMap { timerDrafts[$0.id] }?.historyExpanded ?? false
+            return NSSize(width: 328, height: TimerCard.contentHeight(attachedTimerEntries, historyExpanded: history) + 30)
         }
         if let card, usesMusicCard(card) {
             return NSSize(width: 328, height: musicCardHeight(card) + 30)
@@ -727,7 +727,7 @@ final class AppModel: ObservableObject {
         if automatic && backgroundListening { next.components.removeAll { $0.kind == .web } }
         guard !next.components.isEmpty || next.markup != nil else { return }
         let previousSize = windowSize
-        withAnimation(CalmMotion.animation(reduced: motionReduced)) { surface = next.compacted() }
+        surface = next.compacted()
         if windowSize != previousSize { onResize?(windowSize) }
         saveSession(force: true)
         if !busy { upsertWebTask(next) }

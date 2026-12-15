@@ -125,8 +125,8 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             }
         }
     }
-    // Only the isolated observer can issue a write. A page may provide bytes
-    // for one live button click, but cannot mint a click or read the pasteboard.
+    // The observer spends a real click once. Clipboard reads additionally
+    // require native approval and return only re-encoded image pixels.
     private static let clipboardAPI = """
     (() => {
       const formats = new Set(\(JSONText.encode(ClipboardFormat.allCases.map(\.rawValue))));
@@ -134,6 +134,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
         constructor(entries) { this.entries=entries; this.types=Object.keys(entries) }
         static supports(type){ return formats.has(type) }
         async getType(type) {
+          if (!Object.hasOwn(this.entries,type)) throw new DOMException('Missing representation','NotFoundError');
           const data=await this.entries[type];
           return data instanceof Blob ? data : new Blob([data],{type});
         }
@@ -163,9 +164,23 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
           }).catch(()=>notify({failed:true}));
         });
       };
+      const read = () => new Promise((resolve,reject)=>{
+        const job=crypto.getRandomValues(new Uint32Array(4)).join('-');
+        const timeout=setTimeout(()=>reply({detail:job}),60000);
+        const reply=event=>{
+          if (event.detail!==job && event.detail?.job!==job) return;
+          clearTimeout(timeout);
+          removeEventListener('card-paste-reply',reply);
+          const files=event.detail.files;
+          if (!files) return reject(new DOMException('Paste unavailable','NotAllowedError'));
+          resolve(files.map(file=>new Item({[file.type]:file})));
+        };
+        addEventListener('card-paste-reply',reply);
+        dispatchEvent(new CustomEvent('card-paste',{detail:job}));
+      });
       Object.defineProperty(window,'ClipboardItem',{value:Item});
       Object.defineProperty(navigator,'clipboard',{value:Object.freeze({
-        write,writeText:text=>write([new Item({'text/plain':String(text)})])
+        read,write,writeText:text=>write([new Item({'text/plain':String(text)})])
       })});
     })();
     """
@@ -178,14 +193,22 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
       if (control?.isConnected) control.dispatchEvent(new CustomEvent('copyresult',{bubbles:true,detail:ok}));
     };
     const respond=(job,ok)=>dispatchEvent(new CustomEvent('card-copy-reply',{detail:JSON.stringify({job,ok})}));
+    const clipboardClick=()=>click && click.event.eventPhase!==Event.NONE && eligible(click.control) &&
+      !click.control.closest('[data-download],a[download],[data-device-preview]');
+    addEventListener('card-paste',event=>{
+      const job=event.detail;
+      if (typeof job!=='string' || !job || job.length>64) return;
+      if (!clipboardClick()) return dispatchEvent(new CustomEvent('card-paste-reply',{detail:job}));
+      click=null;
+      send({paste:job,step:window.fileProbeStep||''});
+    },true);
     addEventListener('click',e=>{ if(e.isTrusted)copyJob=null },true);
     addEventListener('card-copy',event=>{
       if(typeof event.detail!=='string')return;
       const {job,start,format,base64}=JSON.parse(event.detail);
       if(typeof job!=='string'||job.length>64)return;
       if(start){
-        if(!click || click.event.eventPhase===Event.NONE || !eligible(click.control) ||
-           click.control.closest('[data-download],a[download]')) {
+        if(!clipboardClick()) {
           if(isolated)send({clipboardRejected:true});
           return respond(job,false);
         }
@@ -199,6 +222,99 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
       }
     },true);
     """
+
+    private var pasteMenu: NSMenu?
+    #if DEBUG
+    var testPasteMenu: ((NSMenu) -> Bool)?
+    #endif
+
+    private var acceptsPaste: Bool {
+        ready && hasActiveProject && mount?.ready() == true && web?.window?.ignoresMouseEvents == false &&
+            preview?.superview == nil && capturePanel?.superview == nil && filePanel == nil
+    }
+
+    private func confirmPaste(in web: WKWebView) -> Bool {
+        guard pasteMenu == nil, let window = web.window else { return false }
+        // The web page controls its own labels. Only a native selection grants the read.
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(withTitle:interfaceLanguage.text("允许粘贴图片","Allow Image Paste"),action:nil,keyEquivalent:"")
+        #if DEBUG
+        if privateClipboard { return testPasteMenu?(menu) == true }
+        #endif
+        pasteMenu = menu
+        defer { pasteMenu = nil }
+        return menu.popUp(positioning:nil, at:web.convert(window.mouseLocationOutsideOfEventStream,from:nil), in:web)
+    }
+
+    private func requestImagePaste(_ job:String, step:String?, web:WKWebView) {
+        if isolated {
+            guard ready, step == probeStep, let sample = pendingSample else { return denyPaste(job,web:web) }
+            pendingSample = nil
+            deliverPaste([.file(sample)],job:job,web:web)
+            return
+        }
+        guard acceptsPaste, let model = projectModel, let mount, let window = web.window else {
+            return denyPaste(job,web:web)
+        }
+        let board = copyBoard, version = board.changeCount
+        guard confirmPaste(in:web), acceptsPaste, web.window === window, self.web === web,
+              board.changeCount == version, let inputs = try? model.pasteInputs(from:board,to:mount.id),
+              board.changeCount == version, inputs.allSatisfy(\.mayBeImage) else { return denyPaste(job,web:web) }
+        deliverPaste(inputs,job:job,web:web)
+    }
+
+    private func denyPaste(_ job:String, web:WKWebView) {
+        web.callAsyncJavaScript("dispatchEvent(new CustomEvent('card-paste-reply',{detail:job}))",
+                                arguments:["job":job],in:nil,in:.page) { _ in }
+    }
+
+    func offerImagePaste(_ inputs:[AttachmentStore.Input]) -> Bool {
+        guard acceptsPaste, let web, inputs.allSatisfy(\.mayBeImage) else { return false }
+        deliverPaste(inputs,job:nil,web:web)
+        return true
+    }
+
+    // Cmd+V and the approved button share a single conversion. Keep the original
+    // inputs for the tray if the focused document declines the paste.
+    private func deliverPaste(_ inputs:[AttachmentStore.Input], job:String?, web:WKWebView) {
+        Task { [weak self, weak web, weak window = web.window] in
+            let images = try? await WorkflowMedia.pasteImages(inputs)
+            guard let self, let web, let window, self.web === web, web.window === window,
+                  self.isolated || self.acceptsPaste else {
+                if let job, let web { self?.denyPaste(job,web:web) }
+                return
+            }
+            if let images {
+                do {
+                    let handled = try await web.callAsyncJavaScript("""
+                        const files=images.map((data,i)=>{
+                          const raw=atob(data), bytes=new Uint8Array(raw.length);
+                          for (let j=0;j<raw.length;j++) bytes[j]=raw.charCodeAt(j);
+                          return new File([bytes],'Image-'+(i+1)+'.png',{type:'image/png'});
+                        });
+                        if (job) {
+                          dispatchEvent(new CustomEvent('card-paste-reply',{detail:{job,files}}));
+                          return true;
+                        }
+                        const data=new DataTransfer();
+                        for (const file of files) data.items.add(file);
+                        const event=new ClipboardEvent('paste',{bubbles:true,cancelable:true,composed:true,clipboardData:data});
+                        return !(document.activeElement||document.body).dispatchEvent(event);
+                        """,arguments:["images":images,"job":job ?? ""],in:nil,contentWorld:.page)
+                    if handled as? Bool == true { return }
+                } catch {
+                    if let job { self.denyPaste(job,web:web) }
+                    self.onFileError?("未能确认图片已粘贴，请检查卡片。","Couldn’t confirm the paste. Check the card.")
+                    return
+                }
+            }
+            if let job { return self.denyPaste(job,web:web) }
+            guard self.acceptsPaste, let model = self.projectModel, let id = self.mount?.id else { return }
+            do { try model.storeAttachments(inputs,to:id) }
+            catch { model.attachmentIssue = (id,error.localizedDescription) }
+        }
+    }
 
     private func handleCopy(_ body:[String:Any], web:WKWebView) {
         let job = body["job"] as? String
@@ -332,6 +448,13 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
     var onLayout: ((Double, Double) -> Void)?
     var interaction: ((Bool) -> Void)?
     var accent = "#867bb4"
+    var reduceMotion = false {
+        didSet {
+            guard oldValue != reduceMotion, program != nil else { return }
+            web?.evaluateJavaScript("document.documentElement.dataset.reduceMotion='\(reduceMotion)'",
+                                    completionHandler: nil)
+        }
+    }
     var stop: (() -> Void)?
     var turns: [CardTurn] = []
     var drafts = [String:String]()
@@ -347,6 +470,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
       const body=document.body, root=document.documentElement;
       if (!body || !body.firstChild || innerWidth<1 || innerHeight<1) return null;
       const style=getComputedStyle(body);
+      const flowHeight=\(CalmVisualStyle.flowHeight);
       let bottom=0,right=0;
       for (const child of body.childNodes) {
         if (child.nodeType===3 && child.textContent.trim()) {
@@ -357,7 +481,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
           if (css.display==='none'||css.position==='fixed'||css.position==='absolute') continue;
           if (child.offsetHeight>0) {
             const origin=child.offsetParent===body ? body.getBoundingClientRect().top+scrollY : 0;
-            bottom=Math.max(bottom,origin+child.offsetTop+child.offsetHeight+(parseFloat(css.marginBottom)||0));
+            bottom=Math.max(bottom,origin+child.offsetTop+flowHeight(child,css)+(parseFloat(css.marginBottom)||0));
             right=Math.max(right,child.offsetLeft+child.offsetWidth+(parseFloat(css.marginRight)||0));
           } else if (child.getClientRects().length) {
             bottom=Math.max(bottom,child.getBoundingClientRect().bottom+scrollY);
@@ -600,16 +724,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             }
             send(size);
           };
-          const sizing = new ResizeObserver(reportSize);
-          sizing.observe(document.body);
-          for (const child of document.body.children) sizing.observe(child);
-          new MutationObserver(changes => {
-            for (const change of changes) {
-              for (const node of change.removedNodes) if (node.nodeType === 1) sizing.unobserve(node);
-              for (const node of change.addedNodes) if (node.nodeType === 1) sizing.observe(node);
-            }
-            reportSize();
-          }).observe(document.body, {childList:true});
+          (\(CalmVisualStyle.observeLayout))(document.body,reportSize);
         })();
         """
         config.userContentController.addUserScript(WKUserScript(source:observer,injectionTime:.atDocumentEnd,
@@ -629,7 +744,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
         program = app
         self.state = state
         web?.loadHTMLString("""
-        <!doctype html><html lang="\(interfaceLanguage.text("zh","en"))"><head>
+        <!doctype html><html lang="\(interfaceLanguage.text("zh","en"))" data-reduce-motion="\(reduceMotion)"><head>
         <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data: blob:; connect-src data: blob:; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; worker-src 'none'">
         <style>
         @layer orvlet {
@@ -639,6 +754,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
         button,input,textarea,select{font:inherit;color:inherit;accent-color:var(--accent);max-width:100%}
         \(CalmVisualStyle.controlCSS)
         \(CalmVisualStyle.programCSS)
+        \(CardSymbols.css(for: app.html))
         :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
         }
         </style></head><body></body></html>
@@ -687,10 +803,12 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
         window.addEventListener('error',report);
         window.addEventListener('unhandledrejection',report);
         document.documentElement.style.setProperty('--orvlet-accent',accent);
+        document.documentElement.dataset.reduceMotion=String(reduceMotion);
         const sheet = document.createElement('style');
         sheet.textContent = styles;
         document.head.append(sheet);
         document.body.innerHTML = fragment;
+        \(CardSymbols.titles)
         // Detached download links do not bubble clicks to the document.
         const fileEvent = detail => window.dispatchEvent(new CustomEvent('orvlet-download',{detail:JSON.stringify(detail)}));
         const exportFile = async (name,content) => {
@@ -758,7 +876,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             }
             guard self.web === webView else { return }
             do {
-                let listens = try await webView.callAsyncJavaScript(source,arguments:["probing":self.isolated,"resources":(program.resources ?? [:]).mapValues(\.dataURL),"fragment":program.html,"styles":program.css ?? "",
+                let listens = try await webView.callAsyncJavaScript(source,arguments:["probing":self.isolated,"reduceMotion":self.reduceMotion,"resources":(program.resources ?? [:]).mapValues(\.dataURL),"fragment":program.html,"styles":program.css ?? "",
                     "state":self.state,"watchKey":self.observeInputRead ?? "","protectedKeys":Array(self.readOnly),"drafts":self.drafts,"accent":self.accent,"initialTurns":self.turns.map { ["input":$0.input,"output":$0.output] }],in:nil,contentWorld:.page)
                 guard self.web === webView else { return }
                 if program.live == true && (listens as? Bool) != true {
@@ -909,6 +1027,10 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             handleProjectRead(body, web:web)
             return
         }
+        if let job = body["paste"] as? String {
+            requestImagePaste(job,step:body["step"] as? String,web:web)
+            return
+        }
         if isolated, body["clipboardRejected"] as? Bool == true {
             fail("Clipboard writes require a real click with a clipboard check.",kind:.clipboard)
             return
@@ -1010,6 +1132,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
     }
 
     func invalidate() {
+        pasteMenu?.cancelTracking()
         pendingSample = nil
         for file in probeFiles { try? FileManager.default.removeItem(at:file.deletingLastPathComponent()) }
         probeFiles.removeAll()
@@ -1125,6 +1248,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
         }
         session.readOnly = task.taskSurface?.hostOutputKeys ?? []
         session.accent = model.settings.theme.hex
+        session.reduceMotion = model.motionReduced
         if let selected {
             session.drafts = model.work.draftFields(for:selected)
             session.fieldChanged = { [weak model] field,value in

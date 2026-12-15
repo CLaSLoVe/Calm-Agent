@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="156" viewBox="0 0 200 156">
+<defs>
+<linearGradient id="color" x1="0" y1="0" x2="0.4" y2="1">
+<stop stop-color="#a9d9cd"/>
+<stop offset="1" stop-color="#5aaf9d"/>
+</linearGradient>
+<linearGradient id="pearl" x1="0" y1="0" x2="0.4" y2="1">
+<stop stop-color="#ffffff"/>
+<stop offset="1" stop-color="#efeef6"/>
+</linearGradient>
+<linearGradient id="ink" x1="0" y1="0" x2="0.4" y2="1">
+<stop stop-color="#575573"/>
+<stop offset="1" stop-color="#28293f"/>
+</linearGradient>
+<linearGradient id="gold" x1="0" y1="0" x2="0.4" y2="1">
+<stop stop-color="#ffe3a4"/>
+<stop offset="1" stop-color="#f59e49"/>
+</linearGradient>
+</defs>
+<g stroke-linejoin="round" stroke-linecap="round">
+<g transform="rotate(-8 90 78)">
+<path d="M42 20H134V139L124 132L114 139L104 132L94 139L84 132L74 139L64 132L54 139L42 132Z" fill="#a5afbf" stroke="none" stroke-width="0"/>
+<path d="M42 16H134V135L124 128L114 135L104 128L94 135L84 128L74 135L64 128L54 135L42 128Z" fill="url(#pearl)" stroke="none" stroke-width="0"/>
+<rect x="54" y="29" width="48" height="9" rx="4" fill="url(#color)"/>
+<path d="M56 53h30M106 53h13" fill="none" stroke="#8c94ac" stroke-width="3"/>
+<path d="M56 65h22M106 65h13" fill="none" stroke="#8c94ac" stroke-width="3"/>
+<path d="M56 77h30M106 77h13" fill="none" stroke="#8c94ac" stroke-width="3"/>
+<path d="M56 89h22M106 89h13" fill="none" stroke="#8c94ac" stroke-width="3"/>
+<path d="M54 100h66" fill="none" stroke="#cfd4dc" stroke-width="2"/>
+<rect x="54" y="108" width="26" height="6" rx="3" fill="#35354f"/>
+<rect x="95" y="108" width="26" height="6" rx="3" fill="#35354f"/>
+</g>
+<g transform="rotate(8 140 91)">
+<circle cx="140" cy="96" r="34" fill="#418879"/>
+<circle cx="140" cy="92" r="34" fill="url(#color)"/>
+<path d="M140 92V58A34 34 0 0 1 169.45 109Z" fill="url(#gold)" stroke="none" stroke-width="0"/>
+<path d="M140 59v33l28 16M140 92l-28 16" fill="none" stroke="#fffefa" stroke-width="3"/>
+</g>
+<g transform="translate(157 35) scale(0.92)">
+<path d="M0 -10 Q1 -1 9 0 Q1 1 0 10 Q-1 1 -9 0 Q-1 -1 0 -10" fill="#52bd9a" stroke="none" stroke-width="0"/>
+</g>
+</g>
+</svg>

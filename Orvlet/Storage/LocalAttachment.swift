@@ -18,7 +18,7 @@ struct AttachmentStore {
     typealias Index = [UUID: [LocalAttachment]]
     let directory: URL
     private var manifest: URL { directory.appendingPathComponent("index.json") }
-    private let maximumBytes = 32 * 1_024 * 1_024
+    private nonisolated static let maximumBytes = 32 * 1_024 * 1_024
 
     init(defaults: UserDefaults, desktop: Bool) {
         if desktop {
@@ -78,10 +78,33 @@ struct AttachmentStore {
         try? removeIfPresent(item)
     }
 
-    enum Input {
+    nonisolated enum Input: Sendable {
         case file(URL)
         case image(Data)
         case clipboardText(String)
+
+        var mayBeImage: Bool {
+            switch self {
+            case .image: return true
+            case .file(let url): return UTType(filenameExtension:url.pathExtension)?.conforms(to:.image) == true
+            case .clipboardText: return false
+            }
+        }
+    }
+
+    nonisolated static func fileBytes(_ url: URL, invalidFile: String) throws -> Data {
+        guard url.isFileURL else { throw AppError.message(invalidFile) }
+        let granted = url.startAccessingSecurityScopedResource()
+        defer { if granted { url.stopAccessingSecurityScopedResource() } }
+        let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard info.isRegularFile == true, info.isSymbolicLink != true, let size = info.fileSize, size <= maximumBytes else {
+            throw AppError.message(invalidFile)
+        }
+        let stream = try FileHandle(forReadingFrom: url)
+        defer { try? stream.close() }
+        let bytes = try stream.read(upToCount: maximumBytes + 1) ?? Data()
+        guard bytes.count == size else { throw AppError.message(invalidFile) }
+        return bytes
     }
 
     func store(_ input: Input, invalidImage: String, invalidFile: String) throws -> LocalAttachment {
@@ -89,24 +112,14 @@ struct AttachmentStore {
         let bytes: Data
         switch input {
         case .file(let url):
-            guard url.isFileURL else { throw AppError.message(invalidFile) }
-            let granted = url.startAccessingSecurityScopedResource()
-            defer { if granted { url.stopAccessingSecurityScopedResource() } }
-            let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-            guard info.isRegularFile == true, info.isSymbolicLink != true, let size = info.fileSize, size <= maximumBytes else {
-                throw AppError.message(invalidFile)
-            }
-            let stream = try FileHandle(forReadingFrom: url)
-            defer { try? stream.close() }
-            bytes = try stream.read(upToCount: maximumBytes + 1) ?? Data()
-            guard bytes.count == size else { throw AppError.message(invalidFile) }
+            bytes = try Self.fileBytes(url, invalidFile: invalidFile)
             name = url.lastPathComponent
         case .clipboardText(let text):
             guard text.utf8.count <= 65_536 else { throw AppError.message(invalidFile) }
             bytes = Data(text.utf8)
             name = "Text.txt"
         case .image(let data):
-            guard data.count <= maximumBytes else { throw AppError.message(invalidFile) }
+            guard data.count <= Self.maximumBytes else { throw AppError.message(invalidFile) }
             bytes = data
             name = nil
         }
@@ -204,8 +217,8 @@ extension AppModel {
         try storeAttachments(urls.map(AttachmentStore.Input.file), to: target)
     }
 
-    @discardableResult func pasteAttachments(from board: NSPasteboard, to target: UUID?) throws -> Bool {
-        let inputs: [AttachmentStore.Input] = try (board.pasteboardItems ?? []).compactMap { item in
+    func pasteInputs(from board: NSPasteboard, to target: UUID?) throws -> [AttachmentStore.Input] {
+        try (board.pasteboardItems ?? []).compactMap { item in
             if let raw = item.string(forType: .fileURL), let url = URL(string: raw), url.isFileURL { return .file(url) }
             let imageTypes = item.types.filter { UTType($0.rawValue)?.conforms(to: .image) == true }
             guard !imageTypes.isEmpty else { return nil }
@@ -215,8 +228,14 @@ extension AppModel {
             if let target { recordToolInteraction(target, success: false) }
             throw AppError.message(userText("无法读取剪贴板中的图片，请重新复制。", "Could not read the image. Copy it again."))
         }
-        try storeAttachments(inputs, to: target)
-        return !inputs.isEmpty
+    }
+
+    @discardableResult func pasteAttachments(from board: NSPasteboard, to target: UUID?,
+                                              offer: (([AttachmentStore.Input]) -> Bool)? = nil) throws -> Bool {
+        let inputs = try pasteInputs(from: board, to: target)
+        guard !inputs.isEmpty else { return false }
+        if offer?(inputs) != true { try storeAttachments(inputs, to: target) }
+        return true
     }
 
     func copyAttachments(_ items: [LocalAttachment], from source: UUID, to target: UUID) throws {
@@ -329,7 +348,7 @@ extension AppModel {
 
 extension AttachmentStore {
     func stage(_ output: WorkflowOutput) throws -> LocalAttachment {
-        guard !output.data.isEmpty, output.data.count <= maximumBytes else { throw CocoaError(.fileWriteOutOfSpace) }
+        guard !output.data.isEmpty, output.data.count <= Self.maximumBytes else { throw CocoaError(.fileWriteOutOfSpace) }
         try prepare()
         let item = LocalAttachment(id:UUID(), name:output.filename,
             isImage:["svg","png","jpeg"].contains((output.filename as NSString).pathExtension),textHandle:nil)

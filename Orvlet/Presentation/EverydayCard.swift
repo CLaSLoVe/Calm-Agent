@@ -1,7 +1,7 @@
 import Foundation
 
 enum EverydayCard: String, CaseIterable {
-    case note, checklist, calculator, units, percent, split, dates, pace, counter, water, stopwatch, clock
+    case note, checklist, units, percent, split, dates, pace, counter, water, stopwatch, clock
 
     var names: (zh: String, en: String, symbol: String) {
         guard let definition = InstalledProject.catalog.first(where: { $0.key == rawValue }) else {

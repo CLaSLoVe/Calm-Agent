@@ -211,35 +211,24 @@ struct WorkflowDisclosure: View, Equatable {
     }
 }
 
-struct WorkflowOriginalButton: View {
+struct WorkflowOriginalContent: View {
     @ObservedObject var model: AppModel
     let task: SideTask
-    @State private var visible = false
+    let output: WorkflowOutput
     @State private var selected: LocalAttachment?
 
     var body: some View {
-        if task.rendersWorkflowText, let output = model.workflowOutput(for: task.id) {
-            let label = model.settings.commandBarLanguage.text("查看原文", "View original")
-            Button { visible.toggle() } label: {
-                Image(systemName: "doc.text.magnifyingglass")
-                    .font(.system(size: 11)).frame(width: 20, height: 23)
+        VStack(spacing: 0) {
+            if let selected, model.attachments(for: task.id).contains(selected) {
+                AttachmentPreview(model: model, item: selected, target: task.id) { self.selected = nil }
+                    .frame(height: 220)
+            } else {
+                WorkflowOutputPanel(model: model, id: task.id, output: output, height: 220)
+                if task.presentation.showsImages && task.presentation.hasOutput {
+                    AttachmentStrip(model: model, target: task.id) { selected = $0 }
+                }
             }
-            .buttonStyle(.plain).foregroundStyle(.secondary)
-            .help(label).accessibilityLabel(label).accessibilityIdentifier("workflow-original")
-            .popover(isPresented: $visible) {
-                VStack(spacing: 0) {
-                    if let selected, model.attachments(for: task.id).contains(selected) {
-                        AttachmentPreview(model: model, item: selected, target: task.id) { self.selected = nil }
-                            .frame(height: 220)
-                    } else {
-                        WorkflowOutputPanel(model: model, id: task.id, output: output, height: 220)
-                        if task.presentation.showsImages && task.presentation.hasOutput {
-                            AttachmentStrip(model: model, target: task.id) { selected = $0 }
-                        }
-                    }
-                }.frame(width: 320)
-            }
-        }
+        }.frame(width: 320)
     }
 }
 

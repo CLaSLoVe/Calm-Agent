@@ -12,12 +12,13 @@ struct CardEditFeedback: View {
         HStack(spacing:0) {
             if !pending || showProgress { feedback }
         }
+        .animation(CalmMotion.response(reduced: model.motionReduced), value: showProgress)
         .allowsHitTesting(false)
         .task(id:pending) {
             showProgress = false
             guard pending else { return }
             do { try await Task.sleep(for:.milliseconds(500)) } catch { return }
-            withAnimation(model.motionReduced ? nil : .easeOut(duration:0.12)) { showProgress = true }
+            showProgress = true
         }
     }
 
@@ -30,12 +31,59 @@ struct CardEditFeedback: View {
             } else {
                 ProgressLights(tint: accent, reduced: model.motionReduced)
             }
-            Text(label).font(.system(size: 11, weight: .medium)).lineLimit(1)
+            if status != .updated {
+                Text(label).font(.system(size: 11, weight: .medium)).lineLimit(1)
+            }
         }
         .foregroundStyle(status == .failed ? Color.primary : accent)
         .fixedSize()
-        .accessibilityElement(children: .ignore).accessibilityLabel(label)
+        .help(label).accessibilityElement(children: .ignore).accessibilityLabel(label)
         .accessibilityIdentifier("card-edit-status")
+        .transition(.opacity)
+    }
+}
+
+struct CardUsageButton: View {
+    let model: AppModel
+    @Binding var visible: Bool
+
+    var body: some View {
+        let label = visible ? model.userText("收起使用方法", "Hide instructions") : model.userText("使用方法", "How to use")
+        Button {
+            withAnimation(CalmMotion.response(reduced: model.motionReduced)) { visible.toggle() }
+        } label: {
+            Image(systemName: visible ? "exclamationmark.circle.fill" : "exclamationmark.circle")
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: 23, height: 23).contentShape(Rectangle())
+        }
+        .buttonStyle(CalmButtonStyle()).help(label).accessibilityLabel(label)
+        .accessibilityIdentifier("card-usage-toggle")
+        .onDisappear { visible = false }
+    }
+}
+
+// Present help inside the existing window. Its content size never participates
+// in measuring the document and the web view stays mounted underneath.
+struct CardUsageOverlay: View {
+    let text: String
+    @Binding var visible: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let copy = Text(verbatim: text).font(.system(size: 13)).lineSpacing(4)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: 380, alignment: .leading)
+            .accessibilityIdentifier("card-usage-text")
+        ViewThatFits(in: .vertical) {
+            copy
+            ScrollView { copy }
+        }
+        .padding(.horizontal, 18).padding(.vertical, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(CalmVisualStyle.windowFill(scheme))
+        .contentShape(Rectangle())
+        .onTapGesture { visible = false }
+        .accessibilityAction(.escape) { visible = false }
         .transition(.opacity)
     }
 }
@@ -45,9 +93,10 @@ struct FloatingTaskCard: View {
     let id: UUID
     @State var pinned: Bool
     var minimumSize = NSSize.zero
-    @State private var pointerOverCard = false
+    @State private var title = CardTitleState()
     @State private var sourceError: String?
     @State private var handoff: HandoffSource?
+    @State private var usageVisible = false
     @Environment(\.colorScheme) private var systemScheme
 
     private var scheme: ColorScheme { model.settings.appearance.scheme ?? systemScheme }
@@ -58,13 +107,18 @@ struct FloatingTaskCard: View {
     }
 
     var body: some View {
-        let outline = RoundedRectangle(cornerRadius: 16, style: .continuous)
         let folding = model.pendingCardTrash[id]?.presentation == .floating && model.pendingCardTrash[id]?.deadline == nil
+        // Trim only the painted window. Moving the WebKit viewport on hover
+        // would change responsive output and feed a new size into the panel.
+        let outline = ShellOutline(topTrim: title.visible || folding ? 0 : 34)
         GeometryReader { space in
             if let task = model.sideTasks.first(where: { $0.id == id }) {
                 let size = model.floatingWindows.foldingSize(for: id) ?? space.size
                 VStack(spacing: 0) {
                     titlebar(task)
+                        .calmOpacity(title.visible ? 1 : 0, reduced: model.motionReduced)
+                        .allowsHitTesting(title.visible)
+                        .accessibilityHidden(!title.visible)
                     if let handoff {
                         HandoffSourceView(source: handoff).id(ObjectIdentifier(handoff))
                     } else {
@@ -89,6 +143,12 @@ struct FloatingTaskCard: View {
                     }
                 }
                 .frame(width: size.width, height: size.height, alignment: .top)
+                .overlay {
+                    if usageVisible, handoff == nil, !task.opensSourceByDefault, let usage = task.taskSurface?.markup.usage {
+                        CardUsageOverlay(text: usage, visible: $usageVisible)
+                            .padding(.top, 34).onExitCommand { usageVisible = false }
+                    }
+                }
                 .background {
                     if handoff == nil { ProjectSurface(model:model, id:id) }
                 }
@@ -106,13 +166,15 @@ struct FloatingTaskCard: View {
                         startPoint: .topLeading, endPoint: .bottomTrailing)
                 }
         }
-        .overlay { outline.strokeBorder(scheme == .dark ? .white.opacity(0.13) : .white.opacity(0.9), lineWidth: 1).allowsHitTesting(false) }
-        .clipShape(outline)
+        .animation(CalmMotion.response(reduced: model.motionReduced || folding)) { content in
+            content.overlay { outline.strokeBorder(scheme == .dark ? .white.opacity(0.13) : .white.opacity(0.9), lineWidth: 1).allowsHitTesting(false) }
+                .clipShape(outline)
+        }
         .frame(minWidth: folding ? 1 : minimumSize.width, minHeight: folding ? 1 : minimumSize.height)
         .environment(\.calmReducedMotion, model.motionReduced)
         .environment(\.colorScheme, scheme)
         .preferredColorScheme(model.settings.appearance.scheme)
-        .onHover { pointerOverCard = $0 }
+        .background(CardModifierTracker(bars: model.floatingWindows.titleBars, state: $title))
         .onDisappear { handoff?.close() }
     }
 
@@ -126,7 +188,7 @@ struct FloatingTaskCard: View {
     private func titlebar(_ task: SideTask) -> some View {
         let edit = model.cardEditStatus(id)
         return HStack(spacing: 4) {
-            CardCornerButton(model: model, task: task, floating: true, pointerOverCard: pointerOverCard)
+            CardCornerButton(model: model, task: task, floating: true, modifier: title.modifier)
             if task.kind != .timer && (!model.usesMusicCard(task) || task.opensSourceByDefault) {
                 Text(task.title)
                     .font(.system(size: 11, weight: .medium, design: .rounded))
@@ -134,31 +196,26 @@ struct FloatingTaskCard: View {
             }
             Spacer(minLength: 4)
             if let edit { CardEditFeedback(model: model, status: edit).padding(.trailing, 6) }
-            if handoff == nil && !task.opensSourceByDefault {
-                WorkflowOriginalButton(model: model, task: task).id(task.id)
+            let showing = task.opensSourceByDefault || handoff != nil
+            CardQuickActions(model: model, owner: model.capsuleOwner(id), floating: true,
+                             pinned: pinned, pin: pinAction, revealed: title.shortcuts)
+            if !showing, task.taskSurface?.markup.usage != nil {
+                CardUsageButton(model: model, visible: $usageVisible)
             }
-            if task.kind == .web || hasOriginal(task) {
-                let showing = task.opensSourceByDefault || handoff != nil
-                icon(showing ? "rectangle.on.rectangle" : "doc.text.magnifyingglass",
-                    showing ? label("显示卡片", "Show card") : label("打开原件", "Show source"), "source") {
-                    if let handoff { handoff.close(); self.handoff = nil }
-                    else if showing { model.setContentPreference(id, source: false) }
-                    else { openOriginal(task) }
+            CardMoreMenu(model: model, task: task, pin: pinAction, showingCard: !showing) {
+                if task.kind == .web || hasOriginal(task) {
+                    Button(showing ? label("显示卡片", "Show card") : label("打开原件", "Show source")) {
+                        if let handoff { handoff.close(); self.handoff = nil }
+                        else if showing { model.setContentPreference(id, source: false) }
+                        else { openOriginal(task) }
+                    }
                 }
             }
-            Menu {
-                CardCommands(model: model, id: id, includeOriginal: false)
-            } label: {
-                Image(systemName: "ellipsis").frame(width: 20, height: 24)
-            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .accessibilityLabel(label("更多操作", "More actions"))
-            icon(pinned ? "pin.fill" : "pin", pinAction.id, "pin", action: pinAction.perform)
         }
         .foregroundStyle(.secondary)
         .padding(.horizontal, 9).frame(height: 34)
-        .animation(model.motionReduced ? nil : .easeInOut(duration: 0.16), value: edit)
         .background {
-            WindowDragArea(cardCommands: CardCommands(model: model, id: id))
+            WindowDragArea(cardCommands: CardCommands(model: model, id: id, pinAction: pinAction))
         }
         .alert(label("原件不可用", "Source unavailable"),
             isPresented: Binding(get: { sourceError != nil }, set: { if !$0 { sourceError = nil } })) {
@@ -166,13 +223,6 @@ struct FloatingTaskCard: View {
         } message: { Text(sourceError ?? "") }
     }
 
-    private func icon(_ symbol: String, _ name: String, _ identifier: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 11, weight: .medium))
-                .frame(width: 24, height: 26).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).help(name).accessibilityLabel(name).accessibilityIdentifier("floating-" + identifier)
-    }
 
     @ViewBuilder private func web(_ task: SideTask) -> some View {
         let visible = task.opensSourceByDefault
@@ -266,7 +316,7 @@ struct ExpandedTaskCard: View {
             build(nil)
         } else {
             GeometryReader { space in
-                ScrollView { build(space.size).frame(minHeight: space.size.height) }
+                ScrollView { build(space.size).frame(minHeight: space.size.height, alignment: .top) }
             }
         }
     }
@@ -274,6 +324,7 @@ struct ExpandedTaskCard: View {
 
 struct CardDocumentHost: NSViewRepresentable {
     let document: CardDocument
+    @Environment(\.calmReducedMotion) private var reducedMotion
 
     @MainActor final class Page {
         enum Content {
@@ -340,7 +391,9 @@ struct CardDocumentHost: NSViewRepresentable {
         let page = context.coordinator
         guard page.view.superview === container else { return }
         switch page.content {
-        case .program(_, let coordinator): document.app.update(page.view, coordinator: coordinator)
+        case .program(_, let coordinator):
+            coordinator.session.reduceMotion = reducedMotion || document.model.motionReduced
+            document.app.update(page.view, coordinator: coordinator)
         case .html(let web, let coordinator): document.html.update(web, coordinator)
         }
     }

@@ -63,10 +63,12 @@ private extension View {
 struct CardLibraryView: View {
     static let minimumSize = NSSize(width: 628, height: 394)
     @ObservedObject var model: AppModel
+    let commands: PassthroughSubject<String, Never>
 
     var body: some View {
-        CardLibraryContent(model: model, items: model.libraryItems)
+        CardLibraryContent(model: model, items: model.libraryItems, commands: commands)
             .frame(minWidth: Self.minimumSize.width, minHeight: Self.minimumSize.height)
+            .environment(\.calmReducedMotion, model.motionReduced)
             .preferredColorScheme(model.settings.appearance.scheme)
     }
 }
@@ -74,10 +76,15 @@ struct CardLibraryView: View {
 private struct CardLibraryContent: View {
     let model: AppModel
     let items: [LibraryItem]
+    let commands: PassthroughSubject<String, Never>
     @Environment(\.colorScheme) private var scheme
     @State private var section = LibrarySection.all
     @State private var grid = true
     @State private var byName = false
+    // A quick action records usage immediately. Only a fresh visit or an
+    // explicit sort should move existing tiles because of that timestamp.
+    @State private var usageDates: [UUID: Date] = [:]
+    @State private var openOrder: [UUID: Int] = [:]
     @State private var search = ""
     @FocusState private var searching: Bool
     @State private var selection = CardLibrarySelection()
@@ -92,32 +99,32 @@ private struct CardLibraryContent: View {
     @State private var purge = [UUID: Date]()
     @State private var emptyTrashRequest: [UUID: Date]?
     @State private var pendingDeletion = Set<UUID>()
+    @State private var protectedNotice: UUID?
     @State private var toastID: UUID?
     @State private var countdown = 3
+
+    private func refreshUsageOrder() {
+        usageDates = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.updated) })
+        openOrder = Dictionary(uniqueKeysWithValues: model.orderedTasks.enumerated().map { ($0.element.id, $0.offset) })
+    }
 
     private var visible: [LibraryItem] {
         var matches = items.filter(section.includes)
         matches.sort {
-            if $0.updated == .distantPast && $1.updated == .distantPast {
+            let lhs = usageDates[$0.id] ?? $0.updated
+            let rhs = usageDates[$1.id] ?? $1.updated
+            if lhs == .distantPast && rhs == .distantPast {
                 return $0.title.localizedStandardCompare($1.title) == .orderedAscending
             }
-            return $0.updated == $1.updated ? $0.id.uuidString < $1.id.uuidString : $0.updated > $1.updated
+            return lhs == rhs ? $0.id.uuidString < $1.id.uuidString : lhs > rhs
         }
         if section == .recent { matches = Array(matches.prefix(20)) }
         if section == .open && !byName {
-            let ranks = Dictionary(uniqueKeysWithValues: model.orderedTasks.enumerated().map { ($0.element.id, $0.offset) })
-            matches.sort { ranks[$0.id, default: .max] < ranks[$1.id, default: .max] }
+            matches.sort { openOrder[$0.id, default: .max] < openOrder[$1.id, default: .max] }
         }
         if !search.isEmpty { matches.removeAll { !$0.title.localizedStandardContains(search) } }
         if byName { matches.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending } }
         return matches
-    }
-
-    private var windowCommands: AnyPublisher<String, Never> {
-        if let window = model.cardLibraryWindow as? CardLibraryWindow {
-            return window.commands.eraseToAnyPublisher()
-        }
-        return Empty().eraseToAnyPublisher()
     }
 
     var body: some View {
@@ -149,7 +156,13 @@ private struct CardLibraryContent: View {
             .background(CalmVisualStyle.windowFill(scheme))
             .overlay(alignment: .bottom) {
                 if emptyTrashRequest == nil {
-                    if toastID != nil, let last = undoStack.last { toast(count: last.count) }
+                    if protectedNotice != nil {
+                        Label(model.favoriteProtectionLabel, systemImage: "lock.fill")
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 16).padding(.vertical, 10)
+                            .background(.regularMaterial, in: Capsule()).padding(.bottom, 15)
+                            .accessibilityIdentifier("library-protected")
+                    } else if toastID != nil, let last = undoStack.last { toast(count: last.count) }
                     else if selected.count > 1 { batch(selected) }
                 }
             }
@@ -163,11 +176,26 @@ private struct CardLibraryContent: View {
                     .offset(x: marquee.minX, y: marquee.minY).allowsHitTesting(false)
             }
         }
-        .onChange(of: order) { _, ids in selection.ids.formIntersection(ids) }
-        .onReceive(windowCommands) { key in
-            guard emptyTrashRequest == nil else { return }
+        .onChange(of: order, initial: true) { _, ids in
+            selection.ids.formIntersection(ids)
+            for item in cards where usageDates[item.id] == nil { usageDates[item.id] = item.updated }
+        }
+        .onChange(of: byName) { _, _ in refreshUsageOrder() }
+        .onChange(of: model.taskOrder) { _, _ in
+            if section == .open { refreshUsageOrder() }
+        }
+        .onReceive(commands) { key in
+            guard emptyTrashRequest == nil, pendingDeletion.isEmpty, purge.isEmpty else { return }
             if key == "a" { selection = CardLibrarySelection(ids: Set(order), anchor: order.first) }
             if key == "z" { undo() }
+            if key == "delete", !searching, section != .trash, !selected.isEmpty, moving.isEmpty, marquee == nil {
+                trash(Set(selected.map(\.id)))
+            }
+        }
+        .task(id: protectedNotice) {
+            guard protectedNotice != nil else { return }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            protectedNotice = nil
         }
         .onReceive(model.$libraryDeletion.dropFirst()) { ids in
             guard model.cardLibraryWindow?.isVisible == true || model.isLiveTest || model.preferences !== UserDefaults.standard else { return }
@@ -186,12 +214,12 @@ private struct CardLibraryContent: View {
             toastID = nil
         }
         .onDisappear { endDrag() }
-        .alert("Delete the selected cards?", isPresented: Binding(get: { !pendingDeletion.isEmpty },
+        .alert(model.userText("删除所选卡片？", "Delete the selected cards?"), isPresented: Binding(get: { !pendingDeletion.isEmpty },
             set: { if !$0 { pendingDeletion.removeAll() } }), presenting: pendingDeletion) { ids in
-            Button("Cancel", role: .cancel) {}
-            Button("Delete", role: .destructive) { Task { _ = await model.trashLibraryCards(ids) } }
+            Button(model.userText("取消", "Cancel"), role: .cancel) {}
+            Button(model.userText("删除", "Delete"), role: .destructive) { Task { _ = await model.trashLibraryCards(ids) } }
         } message: { _ in
-            Text("Built-in cards skip Trash. Only Reset App restores their defaults.")
+            Text(model.builtInRemovalWarning)
         }
         .alert(model.userText("永久删除所选卡片？", "Permanently delete the selected cards?"),
                isPresented: Binding(get: { !purge.isEmpty }, set: { if !$0 { purge = [:] } }),
@@ -221,6 +249,7 @@ private struct CardLibraryContent: View {
         let target = tab == .trash && overTrash
         return Button {
             emptyTrashRequest = nil
+            refreshUsageOrder()
             section = tab
             selection = CardLibrarySelection()
             search = ""
@@ -232,13 +261,16 @@ private struct CardLibraryContent: View {
                 Text(tab.title(model)).lineLimit(1)
                 Spacer(minLength: 0)
             }
-            .font(.system(size: 13, weight: active ? .medium : .regular))
+            .font(.system(size: 13, weight: .medium))
             .padding(.horizontal, 10).frame(height: 33)
-            .background(target ? Color.red.opacity(0.11) : .primary.opacity(active ? 0.075 : 0),
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(target ? Color.red.opacity(0.11) : model.accent.opacity(active ? 0.16 : 0))
+                    .animation(CalmMotion.response(reduced: model.motionReduced), value: active)
+            }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CalmButtonStyle())
         .accessibilityAddTraits(active ? .isSelected : [])
         .accessibilityIdentifier("library-" + tab.rawValue)
     }
@@ -322,7 +354,7 @@ private struct CardLibraryContent: View {
                 .background(.background.opacity(grid == useGrid ? 1 : 0), in: RoundedRectangle(cornerRadius: 6))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).help(name).accessibilityLabel(name)
+        .buttonStyle(CalmButtonStyle()).help(name).accessibilityLabel(name)
         .accessibilityIdentifier(useGrid ? "library-grid" : "library-list")
         .accessibilityAddTraits(grid == useGrid ? .isSelected : [])
     }
@@ -345,7 +377,7 @@ private struct CardLibraryContent: View {
                 LazyVGrid(columns: columns, spacing: grid ? 17 : 4) {
                     ForEach(cards) { item in
                         let chosen = selection.ids.contains(item.id)
-                        CardLibraryTile(model: model, item: item, grid: grid, selected: chosen) {
+                        CardLibraryTile(model: model, item: item, grid: grid, selected: chosen, catalog: section == .builtIn) {
                             searching = false
                             selection = CardLibrarySelection(ids: [item.id], anchor: item.id)
                             if item.trashed { model.restoreLibraryCards([item.id]) }
@@ -353,6 +385,8 @@ private struct CardLibraryContent: View {
                         } select: {
                             searching = false
                             selection.click(item.id, ordered: order, modifiers: NSEvent.modifierFlags)
+                        } remove: {
+                            trash([item.id])
                         }
                         .overlay {
                             if let insertion, insertion.id == item.id {
@@ -372,7 +406,8 @@ private struct CardLibraryContent: View {
                     }
                 }
                 .padding(.horizontal, 22).padding(.top, 4)
-                .padding(.bottom, selected.count > 1 || toastID != nil ? 72 : 22)
+                // A transient overlay must not change the scroll range under the pointer.
+                .padding(.bottom, 72)
                 .frame(minHeight: viewport.size.height, alignment: .top)
                 .background {
                     Color.clear.contentShape(Rectangle()).onTapGesture {
@@ -469,18 +504,23 @@ private struct CardLibraryContent: View {
                 }
                 Button(model.userText("重命名…", "Rename…")) { model.promptLibraryRename(item.id) }
             }
-            favoriteButton(targets)
+            if targets.count > 1 { favoriteButton(targets) }
             Divider()
             if targets.contains(where: \.isOpen) {
                 Button(model.userText("关闭", "Close")) { close(targets) }
             }
-            Button(targets.contains(where: \.builtIn) ? "Delete…" : model.deleteTaskLabel, role: .destructive) { trash(ids) }
+            if targets.contains(where: \.favorite) {
+                Label(model.favoriteProtectionLabel, systemImage: "lock.fill")
+            } else {
+                Button(targets.contains(where: \.builtIn) ? model.userText("删除…", "Delete…") : model.deleteTaskLabel,
+                       role: .destructive) { trash(ids) }
+            }
         }
     }
 
     private func favoriteButton(_ targets: [LibraryItem]) -> some View {
         let undo = targets.allSatisfy(\.favorite)
-        return Button(undo ? model.userText("取消收藏", "Remove from Favorites") : model.userText("收藏", "Favorite")) {
+        return Button(model.favoriteActionLabel(removing: undo)) {
             model.favoriteLibraryCards(Set(targets.map(\.id)), !undo)
         }
     }
@@ -497,12 +537,14 @@ private struct CardLibraryContent: View {
                 if targets.contains(where: \.isOpen) {
                     Button(model.userText("关闭", "Close")) { close(targets) }
                 }
+                let protected = targets.contains(where: \.favorite)
+                let label = protected ? model.favoriteProtectionHint : model.userText("删除", "Delete")
                 Button { trash(ids) } label: {
-                    Image(systemName: "trash").frame(width: 24, height: 26)
-                }.help("Delete").accessibilityLabel("Delete").accessibilityIdentifier("library-batch-delete")
+                    Image(systemName: protected ? "lock.fill" : "trash").frame(width: 24, height: 26)
+                }.disabled(protected).help(label).accessibilityLabel(label).accessibilityIdentifier("library-batch-delete")
             }
         }
-        .buttonStyle(.plain).font(.system(size: 12, weight: .medium))
+        .buttonStyle(CalmButtonStyle()).font(.system(size: 12, weight: .medium))
         .padding(.horizontal, 17).frame(height: 44)
         .background(.regularMaterial, in: Capsule()).shadow(color: .black.opacity(0.12), radius: 8, y: 3)
         .padding(.bottom, 15)
@@ -517,6 +559,7 @@ private struct CardLibraryContent: View {
     }
 
     private func trash(_ ids: Set<UUID>) {
+        guard model.permitsCardDeletion(ids) else { protectedNotice = UUID(); return }
         if !ids.isDisjoint(with: InstalledProject.ids) { pendingDeletion = ids; return }
         Task { _ = await model.trashLibraryCards(ids) }
     }

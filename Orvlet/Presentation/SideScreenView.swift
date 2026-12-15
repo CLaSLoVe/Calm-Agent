@@ -20,9 +20,15 @@ struct StripSourceBounds: ViewModifier {
 }
 
 struct ShellOutline: InsettableShape {
-    let layout: ShellLayout
+    var layout: ShellLayout?
     var fullscreen = false
+    var topTrim: CGFloat = 0
     var insetAmount: CGFloat = 0
+
+    nonisolated var animatableData: CGFloat {
+        get { topTrim }
+        set { topTrim = newValue }
+    }
 
     func inset(by amount: CGFloat) -> Self {
         var result = self
@@ -31,9 +37,10 @@ struct ShellOutline: InsettableShape {
     }
 
     func path(in bounds: CGRect) -> Path {
-        let box = bounds.insetBy(dx: insetAmount, dy: insetAmount)
-        let resting = RoundedRectangle(cornerRadius: max(0, 16 - insetAmount))
-        guard !fullscreen, let reveal = layout.reveal, let edge = layout.edge,
+        let box = bounds.divided(atDistance: topTrim, from: .minYEdge).remainder
+            .insetBy(dx: insetAmount, dy: insetAmount)
+        let resting = RoundedRectangle(cornerRadius: max(0, 16 - insetAmount), style: .continuous)
+        guard !fullscreen, let layout, let reveal = layout.reveal, let edge = layout.edge,
               reveal.fraction > 0, reveal.fraction < 1, !box.isEmpty else { return resting.path(in: box) }
         let rail = layout.localCompact
         let sideways = edge == .left || edge == .right
@@ -112,6 +119,7 @@ struct ShellOutline: InsettableShape {
 struct ContentView: View {
     @Environment(\.colorScheme) private var systemScheme
     @ObservedObject var model: AppModel
+    @State private var cardTitle = CardTitleState()
     private var scheme: ColorScheme { model.settings.appearance.scheme ?? systemScheme }
     private var playerFrame: NSRect { NSRect(origin: .zero, size: model.shellLayout.frame.size) }
     private var content: NSRect { model.sourceIsFullscreen ? playerFrame : model.shellLayout.localContent }
@@ -121,7 +129,11 @@ struct ContentView: View {
     private var stripOpacity: Double {
         min(1, compact.width / max(1, model.fullCompactSize.width), compact.height / max(1, model.fullCompactSize.height))
     }
-    private var outline: ShellOutline { ShellOutline(layout: model.shellLayout, fullscreen: model.sourceIsFullscreen) }
+    private var outline: ShellOutline {
+        let trim = model.compactRailTucked && model.usesCardTitle && !cardTitle.visible &&
+            !model.taskShelfVisible && !folding && model.shellLayout.reveal == nil
+        return ShellOutline(layout: model.shellLayout, fullscreen: model.sourceIsFullscreen, topTrim: trim ? 30 : 0)
+    }
     private var detailOpacity: Double {
         if folding {
             let progress = model.shellLayout.reveal.map { 1 - $0.fraction } ?? stripOpacity
@@ -147,7 +159,8 @@ struct ContentView: View {
                         x: verticalRail ? compact.minX : 0,
                         y: verticalRail ? 0 : compact.minY)
             }
-            DetailContentView(model: model)
+            DetailContentView(model: model, cardTitle: cardTitle)
+                .background(CardModifierTracker(bars: model.floatingWindows.titleBars, state: $cardTitle))
                 .background {
                     if !model.collapsed, !model.taskShelfVisible, model.visibleHandoff == nil, let task = model.selectedSideTask {
                         ProjectSurface(model:model, id:task.id)
@@ -160,11 +173,8 @@ struct ContentView: View {
                         : model.preferredWebSize.height
                 )
                 .scaleEffect(folding ? CalmMotion.cardScale(from: content.size, into: viewport.size) : 1)
-                .opacity(folding || (!model.collapsed && !model.taskShelfVisible) ? 1 : 0)
-                .animation(
-                    CalmMotion.animation(reduced: model.motionReduced || folding),
-                    value: !model.collapsed && !model.taskShelfVisible
-                )
+                .calmOpacity(folding || (!model.collapsed && !model.taskShelfVisible) ? 1 : 0,
+                             reduced: model.motionReduced || folding)
                 .opacity(detailOpacity)
                 .offset(x: folding ? (viewport.width - content.width) / 2 : content.minX - viewport.minX,
                         y: folding ? (viewport.height - content.height) / 2 : content.minY - viewport.minY)
@@ -220,8 +230,7 @@ struct ContentView: View {
                 outline.strokeBorder(scheme == .dark ? Color.white.opacity(0.13) : Color.white.opacity(0.9), lineWidth: 1)
                 outline.strokeBorder(model.accent.opacity(0.12), lineWidth: 0.5)
             }
-            .opacity(model.stackDimmed && !model.ambientTasks.isEmpty ? 0 : 1)
-            .animation(CalmMotion.animation(reduced: model.motionReduced), value: model.stackDimmed)
+            .calmOpacity(model.stackDimmed && !model.ambientTasks.isEmpty ? 0 : 1, reduced: model.motionReduced)
             .allowsHitTesting(false)
         }
         .clipShape(outline)
@@ -237,19 +246,31 @@ struct ContentView: View {
     }
 }
 
+private extension AppModel {
+    var usesCardTitle: Bool {
+        !collapsed && selectedSideTask != nil && !showingWeb && visibleHandoff == nil && !sourceIsFullscreen
+    }
+}
+
 struct DetailContentView: View {
     @ObservedObject var model: AppModel
+    var cardTitle = CardTitleState(visible: true)
+    @State private var usageVisible = false
     @State private var showingExitHint = false
-    @State private var pointerOverCard = false
 
     private var toolbarHeight: CGFloat { model.hasWebAddressBar ? 52 : 30 }
+    private var toolbarVisible: Bool { model.usesCardTitle ? cardTitle.visible : model.detailControlsVisible }
     private var reservedHeight: CGFloat {
-        model.detailControlsVisible && !model.floatingSourceControls ? toolbarHeight : 0
+        model.usesCardTitle || (model.detailControlsVisible && !model.floatingSourceControls) ? toolbarHeight : 0
     }
     var body: some View {
         ZStack(alignment: .top) {
             interactionCard
             sourceHosts
+            if usageVisible, !model.collapsed, !model.showingWeb, model.visibleHandoff == nil,
+               let usage = model.selectedSideTask?.taskSurface?.markup.usage {
+                CardUsageOverlay(text: usage, visible: $usageVisible).padding(.top, toolbarHeight)
+            }
             toolbar
                 .background {
                     if model.floatingSourceControls {
@@ -261,7 +282,8 @@ struct DetailContentView: View {
                 }
                 .padding(.horizontal, model.floatingSourceControls ? 4 : 0)
                 .padding(.top, model.floatingSourceControls ? 3 : 0)
-                .modifier(RevealingControls(visible: model.detailControlsVisible,
+                .accessibilityElement(children: toolbarVisible ? .contain : .ignore)
+                .modifier(RevealingControls(visible: toolbarVisible,
                                             height: toolbarHeight + (model.floatingSourceControls ? 3 : 0),
                                             reduced: model.motionReduced))
             if model.sourceIsFullscreen {
@@ -284,10 +306,8 @@ struct DetailContentView: View {
         .onContinuousHover { phase in
             switch phase {
             case let .active(point):
-                if !pointerOverCard { pointerOverCard = true }
                 model.trackSourcePointer(y: point.y)
             case .ended:
-                pointerOverCard = false
                 model.trackSourcePointer(y: nil)
             }
         }
@@ -299,7 +319,13 @@ struct DetailContentView: View {
             }
         }
         .preferredColorScheme(model.settings.appearance.scheme)
-        .onExitCommand { if model.sourceIsFullscreen { model.activeWindowPlayer?.exit() } else { model.collapse() } }
+        .onChange(of: model.selectedSideTask?.id) { _, _ in usageVisible = false }
+        .onChange(of: model.collapsed) { _, collapsed in if collapsed { usageVisible = false } }
+        .onExitCommand {
+            if usageVisible { usageVisible = false }
+            else if model.sourceIsFullscreen { model.activeWindowPlayer?.exit() }
+            else { model.collapse() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in model.refreshDailyJournals() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in model.refreshDailyJournals() }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in model.refreshDailyJournals() }
@@ -312,9 +338,9 @@ struct DetailContentView: View {
     }
     private var toolbar: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 7) {
+            HStack(spacing: 4) {
                 if let task = model.selectedSideTask {
-                    CardCornerButton(model: model, task: task, floating: false, pointerOverCard: pointerOverCard)
+                    CardCornerButton(model: model, task: task, floating: false, modifier: cardTitle.modifier)
                 } else {
                     Button { model.collapse() } label: {
                         Image(systemName: "chevron.down").font(.system(size: 10)).frame(width: 24, height: 26)
@@ -335,34 +361,32 @@ struct DetailContentView: View {
                 Spacer(minLength: 4)
 
                 if let card = model.selectedSideTask {
-                    if !model.showingWeb && model.visibleHandoff == nil {
-                        WorkflowOriginalButton(model: model, task: card).id(card.id)
+                    let showing = model.showingWeb || model.visibleHandoff != nil
+                    let pin = CardCommands.Action(id: model.pinned ? model.userText("取消固定", "Unpin card") :
+                        model.userText("保持展开", "Keep open")) { model.pinned.toggle() }
+                    if !model.collapsed {
+                        CardQuickActions(model: model, owner: model.capsuleOwner(card.id), floating: false,
+                                         pinned: model.pinned, pin: pin, revealed: cardTitle.shortcuts)
+                        if !showing, card.taskSurface?.markup.usage != nil {
+                            CardUsageButton(model: model, visible: $usageVisible)
+                        }
                     }
-                    Menu {
-                        CardCommands(model: model, id: card.id, includeOriginal: false)
-                        if card.kind == .web || model.visibleHandoff != nil {
-                            Button(model.showingWeb ? "Show card" : "Open source page") {
-                                if model.showingWeb { model.setContentPreference(card.id, source: false); model.selectTask(card.id, expanded: true, preferSource: false) }
-                                else { model.openTaskFromDoubleClick(card.id) }
+                    CardMoreMenu(model: model, task: card, pin: pin, showingCard: !showing) {
+                        if model.compactRailTucked && !model.taskShelfVisible {
+                            Button(model.userText("任务", "Tasks")) { model.taskShelfVisible = true }
+                        }
+                        if card.kind == .web || model.visibleHandoff != nil || model.libraryHasOriginal(card.id) {
+                            Button(showing ? model.userText("显示卡片", "Show card") : model.userText("打开原件", "Show source")) {
+                                if showing {
+                                    model.setContentPreference(card.id, source: false)
+                                    model.selectTask(card.id, expanded: true, preferSource: false)
+                                } else { model.openTaskFromDoubleClick(card.id) }
                             }
                         }
-                    } label: {
-                        Image(systemName: "ellipsis").font(.system(size: 11)).frame(width: 20, height: 23)
-                    }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    }.id(card.id)
+                } else if model.compactRailTucked && !model.taskShelfVisible {
+                    PinnedTasksButton(model: model)
                 }
-                if !model.collapsed {
-                    Button {
-                        model.pinned.toggle()
-                    } label: {
-                        Image(systemName: model.pinned ? "pin.fill" : "pin").font(.system(size: 10)).frame(
-                            width: 20, height: 23)
-                    }
-                    .buttonStyle(.plain).help(model.pinned ? "Unpin card" : "Keep open")
-                    .accessibilityLabel(model.pinned ? "Unpin card" : "Keep open")
-                    .accessibilityIdentifier("keep-card-open")
-                }
-                if model.compactRailTucked && !model.taskShelfVisible { PinnedTasksButton(model: model) }
             }.padding(.horizontal, 10).frame(height: 30).background {
                 WindowDragArea(
                     cardCommands: model.selectedSideTask.map { CardCommands(model: model, id: $0.id) },
@@ -441,14 +465,11 @@ private struct RevealingControls: ViewModifier {
     func body(content: Content) -> some View {
         content
             .frame(height: height, alignment: .top)
-            .scaleEffect(visible || reduced ? 1 : 0.985, anchor: .top)
-            .offset(y: visible || reduced ? 0 : -9)
-            .opacity(visible ? 1 : 0)
+            .calmOpacity(visible ? 1 : 0, reduced: reduced)
             .frame(height: visible ? height : 0, alignment: .top)
             .clipped()
             .allowsHitTesting(visible)
             .accessibilityHidden(!visible)
-            .animation(reduced ? nil : .smooth(duration: visible ? 0.24 : 0.18), value: visible)
     }
 }
 
@@ -701,29 +722,33 @@ struct CommandPanelView: View {
                                 Text(verbatim: suggestion).lineLimit(1).truncationMode(.tail)
                                     .foregroundStyle(highlighted ? .primary : .secondary)
                                 Spacer(minLength: 0)
-                                if selected { Image(systemName: "return").font(.system(size: 11)).foregroundStyle(.secondary) }
+                                Image(systemName: "return").font(.system(size: 11)).foregroundStyle(.secondary)
+                                    .calmOpacity(selected ? 1 : 0, reduced: model.motionReduced).accessibilityHidden(true)
                             }
                             .padding(.leading, 11).frame(height: CommandBarLayout.rowHeight)
                             .contentShape(Rectangle())
                         }
                         .accessibilityLabel(suggestion)
-                        if hovered || selected {
-                            Button {
-                                hoveredSuggestion = nil
-                                model.deleteCommandSuggestion(suggestion)
-                            } label: {
-                                Image(systemName: "xmark").font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 34, height: CommandBarLayout.rowHeight)
-                                    .contentShape(Rectangle())
-                            }
-                            .help(label("删除建议", "Delete suggestion"))
-                            .accessibilityLabel(label("删除建议", "Delete suggestion") + " " + suggestion)
-                            .accessibilityIdentifier("delete-command-suggestion-\(index)")
+                        Button {
+                            hoveredSuggestion = nil
+                            model.deleteCommandSuggestion(suggestion)
+                        } label: {
+                            Image(systemName: "xmark").font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 34, height: CommandBarLayout.rowHeight)
+                                .contentShape(Rectangle())
                         }
+                        .calmOpacity(hovered || selected ? 1 : 0, reduced: model.motionReduced)
+                        .allowsHitTesting(hovered || selected).accessibilityHidden(!hovered && !selected)
+                        .help(label("删除建议", "Delete suggestion"))
+                        .accessibilityLabel(label("删除建议", "Delete suggestion") + " " + suggestion)
+                        .accessibilityIdentifier("delete-command-suggestion-\(index)")
                     }
-                    .buttonStyle(.plain)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(.primary.opacity(highlighted ? 0.07 : 0)))
+                    .buttonStyle(CalmButtonStyle())
+                    .background {
+                        RoundedRectangle(cornerRadius: 8).fill(.primary)
+                            .calmOpacity(highlighted ? 0.07 : 0, reduced: model.motionReduced)
+                    }
                     .contentShape(Rectangle())
                     .onHover { inside in
                         if inside { hoveredSuggestion = suggestion; model.predictionEngine.freezeSuggestions() }
@@ -866,10 +891,8 @@ struct CommandPanelView: View {
             suggestions
                 .allowsHitTesting(!model.updatingSuggestions)
                 .accessibilityHidden(model.updatingSuggestions)
-                .opacity(model.updatingSuggestions ? 0.44 : 1)
-                .animation(CalmMotion.animation(reduced: model.motionReduced), value: model.updatingSuggestions)
-                .transition(.opacity.combined(with: .offset(y: -3)))
-                .animation(CalmMotion.animation(reduced: model.motionReduced), value: model.commandSuggestions)
+                .calmOpacity(model.updatingSuggestions ? 0.44 : 1, reduced: model.motionReduced)
+                .transition(.opacity)
         }
         if model.conversationHistoryVisible { historyFooter.disabled(model.commandThinking) }
     }
@@ -889,9 +912,11 @@ struct CommandPanelView: View {
                         requestDeletion(item)
                     }
                 } label: {
-                    Image(systemName: "trash").frame(width: 24, height: 24).contentShape(Rectangle())
+                    Image(systemName: model.isFavoriteCard(id) ? "lock.fill" : "trash").frame(width: 24, height: 24).contentShape(Rectangle())
                 }
-                .accessibilityLabel(label("移入回收站", "Move to Trash"))
+                .disabled(model.isFavoriteCard(id))
+                .help(model.isFavoriteCard(id) ? model.favoriteProtectionHint : model.deleteTaskLabel)
+                .accessibilityLabel(model.isFavoriteCard(id) ? model.favoriteProtectionHint : model.deleteTaskLabel)
                 .accessibilityIdentifier("delete-history-tasks")
             } else {
                 Button(label("清空聊天记录…", "Clear All Chats…")) {
@@ -923,6 +948,7 @@ struct CommandPanelView: View {
         return true
     }
     private func requestDeletion(_ item: TaskHistoryItem) {
+        guard model.permitsCardDeletion([item.id]) else { return }
         deletion = HistoryDeletion(title: label("将“" + item.title + "”移入回收站？", "Move “" + item.title + "” to Trash?"),
             detail: label("可在任务历史的回收站中恢复。", "You can restore these items from Trash in Task history."),
             button: label("移入回收站", "Move to Trash"), action: .trashTask(item.id))

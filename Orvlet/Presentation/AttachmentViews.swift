@@ -2,6 +2,7 @@ import ImageIO
 import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
+import WebKit
 
 @MainActor
 enum AttachmentDrag {
@@ -60,8 +61,17 @@ extension AppModel {
         return (preview ? 220 : items.isEmpty ? 0 : 60) + (error ? 38 : 0)
     }
 
-    func handleAttachmentPaste(from board: NSPasteboard, to target: UUID?) -> Bool {
-        do { return try pasteAttachments(from: board, to: target) }
+    func handleAttachmentPaste(from board: NSPasteboard, to target: UUID?, in window: NSWindow? = nil) -> Bool {
+        do {
+            return try pasteAttachments(from: board, to: target) { [self] inputs in
+                guard let target, let window, let focus = window.firstResponder as? NSView,
+                      let mount = projectMounts.allObjects.first(where: { mount in
+                          guard mount.id == target, let view = mount.view, view.window === window else { return false }
+                          return focus === view || focus.isDescendant(of:view)
+                      }), let web = mount.view as? WKWebView, let session = web.uiDelegate as? CardAppSession else { return false }
+                return session.offerImagePaste(inputs)
+            }
+        }
         catch {
             attachmentIssue = (target, error.localizedDescription)
             return true
@@ -159,7 +169,7 @@ extension AppDelegate {
             guard let task, task.acceptsAttachments else { return false }
             target = task.id
         }
-        return !event.isARepeat && model.handleAttachmentPaste(from: board, to: target)
+        return !event.isARepeat && model.handleAttachmentPaste(from:board, to:target, in:window === commandPanel ? nil : window)
     }
 }
 

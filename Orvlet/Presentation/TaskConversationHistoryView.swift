@@ -77,7 +77,9 @@ struct TaskConversationHistoryView: View {
                         }
                         .buttonStyle(.plain).accessibilityLabel(model.settings.commandBarLanguage.text("任务对话：", "Conversation: ") + title)
                         .contextMenu {
-                            if let requestDeletion {
+                            if model.isFavoriteCard(item.id) {
+                                Label(model.favoriteProtectionLabel, systemImage: "lock.fill")
+                            } else if let requestDeletion {
                                 Button(model.settings.commandBarLanguage.text("移入回收站…", "Move to Trash…"), role: .destructive) { requestDeletion(item) }
                             }
                         }

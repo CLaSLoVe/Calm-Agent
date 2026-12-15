@@ -51,15 +51,13 @@ enum MemorySettingsCheck {
                     guard view.bounds.contains(view.convert(point, from: nil)) else {
                         throw AppError.message("Settings control fell outside the viewport: " + identifier + " " + NSStringFromRect(frame))
                     }
-                    let uptime = ProcessInfo.processInfo.systemUptime
-                    func event(_ type: NSEvent.EventType) -> NSEvent {
-                        NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: uptime,
-                            windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1,
-                            pressure: type == .leftMouseDown ? 1 : 0)!
+                    // Address the rendered control directly, independent of pointer events
+                    // arriving while the user works in a foreground application.
+                    let press = #selector(NSAccessibilityProtocol.accessibilityPerformPress)
+                    guard button.responds(to: press) else {
+                        throw AppError.message("Settings control cannot be pressed: " + identifier)
                     }
-                    // AppKit buttons can track synchronously inside mouseDown. Keep both events local to this panel.
-                    NSApp.postEvent(event(.leftMouseUp), atStart: true)
-                    panel.sendEvent(event(.leftMouseDown))
+                    _ = button.perform(press)
                     try await Task.sleep(for: .milliseconds(200))
                     return
                 }

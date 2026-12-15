@@ -476,6 +476,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if event.window === self.commandPanel, let editor = event.window?.firstResponder as? NSTextView,
                     editor.hasMarkedText() { return event }
                 if self.handleAttachmentKey(event, from: .general) { return nil }
+                if let window = event.window, window.isKeyWindow, CardDeleteKey.matches(event, in: window),
+                   self.model.handleCardDelete(in: window, shell: self.panel) { return nil }
                 if event.window === self.commandPanel && event.keyCode == 53 {
                     if self.model.inspectedDraftAttachment != nil {
                         self.model.inspectedDraftAttachment = nil

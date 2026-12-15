@@ -60,6 +60,7 @@ enum CardAppProbe {
                     if try await web.evaluateJavaScript("window.__boundInputRead") as? Bool == true { break }
                     step.expect = nil
                     step.text = nil
+                    step.resultSelector = nil
                     step.copied = nil
                     step.copiedFrom = nil
                     step.copiedAs = nil
@@ -383,6 +384,12 @@ enum CardAppProbe {
 
     private static func perform(_ step: CardProgram.Check, on web: WKWebView, session: CardAppSession,
                                 mode: Mode, surface: TaskSurface, label: String) async throws -> Outcome {
+        if let selector = step.resultSelector {
+            guard !selector.isEmpty, step.text?.isEmpty == false || step.visual == true,
+                  step.visibleText == nil, step.visibleResource == nil, step.waitForChange == nil else {
+                throw failure("\(label) use resultSelector with text or visual on an interaction.")
+            }
+        }
         // Capture the independent reference before the click. The handler must not
         // be able to replace the expected result with the text it just copied.
         guard step.copiedAs == nil || step.copiedFrom != nil else {
@@ -495,13 +502,16 @@ enum CardAppProbe {
         let initial = session.state
         let expected = step.expect ?? [:]
         let text = step.text.flatMap { $0.isEmpty ? nil : $0 }
-        let priorText = text == nil ? "" : try await visibleText(web)
+        let priorText = text == nil ? "" : try await visibleText(web, result:step.resultSelector)
+        func matches(_ output: String, _ expected: String) -> Bool {
+            step.resultSelector == nil ? output.contains(expected) : output == expected
+        }
         if step.visual == true {
             _ = try await web.callAsyncJavaScript("""
                 document.querySelector(selector)?.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
                 """, arguments:["selector":step.selector], in:nil, contentWorld:world)
         }
-        let priorImage = step.visual == true ? try await snapshot(web) : nil
+        let priorImage = step.visual == true ? try await snapshot(web, result:step.resultSelector) : nil
         let format = step.copiedType ?? .text
         guard step.copiedType == nil || clipboardReference != nil else {
             throw failure("A typed copy needs copied or copiedFrom.",.clipboard)
@@ -586,7 +596,7 @@ enum CardAppProbe {
         if let sample = step.sampleProgress {
             let process = (mode == .verify ? activated.first?.action : bound) == "process"
             guard mode != .edit, kind == "host", surface.markup.program?.live == true, process,
-                  !sample.isEmpty, sample.count <= 1024, let text, !priorText.contains(text),
+                  !sample.isEmpty, sample.count <= 1024, let text, !matches(priorText, text),
                   surface.actions.contains(where: { $0.workflow?.streamsText == true })
             else { throw failure("Use sampleProgress on a live text workflow button and assert new visible text.") }
             let run = UUID().uuidString
@@ -601,15 +611,16 @@ enum CardAppProbe {
             if let issue = session.issue { throw failure("\(label) \(issue)",session.issueKind) }
             let error: String
             if kind == "import" && session.pendingSample != nil {
-                error = "did not open the file picker"
+                error = "did not request the sample through the picker or image paste button"
             } else if !expected.allSatisfy({ session.state[$0.key] == $0.value }) {
                 error = "did not produce the expected saved values"
-            } else if let text, try await visibleText(web).contains(text) == false {
-                error = "did not display the expected text"
+            } else if let text, !matches(try await visibleText(web, result:step.resultSelector),text) {
+                error = step.resultSelector == nil ? "did not display the expected text" :
+                    "did not display the exact result at \(step.resultSelector ?? ""). Check that output after this interaction."
             } else if let expectedBytes, session.clipboardReceipt?.bytes != expectedBytes || session.clipboardReceipt?.format != format {
                 error = session.clipboardReceipt == nil ? "did not copy anything" : "copied a different value or format"
-            } else if let priorImage, try await snapshot(web) == priorImage {
-                error = "did not visibly change the rendered card"
+            } else if let priorImage, try await snapshot(web, result:step.resultSelector) == priorImage {
+                error = "did not visibly change " + (step.resultSelector ?? "the rendered card")
             } else if kind == "download" && session.exported == nil {
                 error = "did not generate a local file from this control"
             } else if let filename = step.download, session.exported?.filename != filename {
@@ -623,7 +634,7 @@ enum CardAppProbe {
             } else {
                 // The chooser itself changes pixels when it shows the selected name.
                 let changed = (priorImage != nil && step.sampleFile == nil) || expected.contains { initial[$0.key] != $0.value } ||
-                    text.map { !priorText.contains($0) } == true
+                    text.map { !matches(priorText,$0) } == true
                 if kind == "host" {
                     if !changed && (text != nil || !expected.isEmpty) {
                         throw failure("\(label) only matched the state before dispatch. Assert a new result or check the binding alone.")
@@ -647,8 +658,23 @@ enum CardAppProbe {
     private static let world = WKContentWorld.world(name: "orvlet.observer")
 
     fileprivate static func snapshot(_ web: WKWebView, backing: NSColor? = nil,
-                                     disclosure: WorkflowDisclosure? = nil, scheme: ColorScheme = .light) async throws -> Data {
-        let pixels = try await web.takeSnapshot(configuration: nil)
+                                     disclosure: WorkflowDisclosure? = nil, scheme: ColorScheme = .light,
+                                     result: String? = nil) async throws -> Data {
+        var region: WKSnapshotConfiguration?
+        if let result {
+            let bounds = try await web.callAsyncJavaScript("""
+                const nodes = document.querySelectorAll(selector);
+                if(nodes.length !== 1 || !cardVisible(nodes[0])) return null;
+                const r = nodes[0].getBoundingClientRect();
+                return [r.x, r.y, r.width, r.height];
+                """, arguments:["selector":result], in:nil, contentWorld:world) as? [Double]
+            guard let bounds, bounds.count == 4 else { throw failure("Select one visible output for the visual check.") }
+            let config = WKSnapshotConfiguration()
+            config.rect = CGRect(x:bounds[0],y:bounds[1],width:bounds[2],height:bounds[3]).intersection(web.bounds).integral
+            guard !config.rect.isEmpty else { throw failure("Keep the checked output in view during the interaction.") }
+            region = config
+        }
+        let pixels = try await web.takeSnapshot(configuration: region)
         let footer = disclosure.flatMap { notice in
             ImageRenderer(content: notice
                 .frame(width:pixels.size.width).environment(\.colorScheme,scheme)).nsImage
@@ -670,8 +696,15 @@ enum CardAppProbe {
         return jpeg
     }
 
-    fileprivate static func visibleText(_ web: WKWebView) async throws -> String {
+    fileprivate static func visibleText(_ web: WKWebView, result:String? = nil) async throws -> String {
         let script = """
+        if(selector) {
+          const nodes=document.querySelectorAll(selector);
+          if(nodes.length!==1 || !cardVisible(nodes[0])) return '';
+          const el=nodes[0];
+          if(!el.getClientRects().length) return '';
+          return (el.matches('input:not([type=password]),textarea') ? el.value : el.innerText || '').trim().slice(0,64000);
+        }
         const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
         const text = [];
         while (walker.nextNode()) {
@@ -683,7 +716,7 @@ enum CardAppProbe {
         }
         return text.join(' ').slice(0,64000);
         """
-        guard let text = try await web.callAsyncJavaScript(script, arguments: [:], in: nil, contentWorld: world) as? String
+        guard let text = try await web.callAsyncJavaScript(script, arguments: ["selector":result ?? ""], in: nil, contentWorld: world) as? String
         else { throw failure("Could not read the rendered app.") }
         return text
     }

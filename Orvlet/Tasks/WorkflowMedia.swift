@@ -73,6 +73,28 @@ nonisolated enum WorkflowMedia {
         return output as Data
     }
 
+    // Pass pixels to the document, without file paths, original metadata or other pasteboard representations.
+    @concurrent static func pasteImages(_ inputs: [AttachmentStore.Input]) async throws -> [String] {
+        var remaining = maxBytes
+        return try inputs.map { input in
+            try Task.checkCancellation()
+            let data: Data
+            switch input {
+            case .file(let url) where input.mayBeImage:
+                data = try AttachmentStore.fileBytes(url, invalidFile:invalidImage.localizedDescription)
+            case .image(let bytes): data = bytes
+            default: throw invalidImage
+            }
+            let source = try Source(data)
+            let png = try render(width:source.width, height:source.height, jpeg:false) { context, rect in
+                try source.draw(in:context, at:rect)
+            }
+            remaining -= png.count
+            guard remaining >= 0 else { throw tooLarge }
+            return png.base64EncodedString()
+        }
+    }
+
     @concurrent static func transformedJPEG(_ data: Data, transform: CGAffineTransform, viewport: CGSize) async throws -> Data {
         let source = try Source(data)
         return try render(width: source.width, height: source.height, jpeg: true) { canvas, rect in

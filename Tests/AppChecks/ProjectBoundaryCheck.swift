@@ -387,15 +387,15 @@ enum ProjectBoundaryCheck {
         func reuse(_ initialize:String?) async throws -> String {
             let trial = FreshExperiment(), model = trial.model
             defer { trial.finish() }
-            var surface = try EverydayCard.calculator.surface(title:"Arithmetic",chinese:false)
-            surface.checks = [.init(action:"calculate",input:["formula":"9*3"],expected:["answer":"27"])]
+            var surface = try EverydayCard.percent.surface(title:"Arithmetic",chinese:false)
+            surface.checks = [.init(action:"calculate",input:["base":"54","value":"50","mode":"off"],expected:["answer":"27"])]
             surface.markup.interfaceLanguage = model.settings.preferredInterfaceLanguage
             let task = FastCardReuseCheck.saved(surface)
             model.interfaceMemory.remember(task,purpose:"Arithmetic")
             let agent = model.agent
             agent.nativeRequestActive = true
             agent.currentRequest = "Open the form"
-            var input:[String:Any] = ["id":task.id.uuidString,"state":["formula":"6*7","answer":"Pending","context":""],"complete":true]
+            var input:[String:Any] = ["id":task.id.uuidString,"state":["base":"84","value":"50","mode":"off","answer":"Pending","context":""],"complete":true]
             input["initialize"] = initialize
             _ = try await agent.execute("run_code",["code":"return {state:{answer:'Unrelated'}}"])
             let receipt = try await agent.execute("reuse_saved_ui",input)
@@ -414,7 +414,12 @@ enum ProjectBoundaryCheck {
         let entries = try InstalledProject.load()
         let verification = FreshExperiment()
         defer { verification.finish() }
-        guard entries.count >= 15, let clock = entries.first(where: { $0.key == "clock" }) else { throw PipelineFailure.targetUnavailable }
+        let included = Set(entries.map(\.key))
+        guard included.isSuperset(of: EverydayCard.allCases.map(\.rawValue) + ["countdown", "currency", "weather"]),
+              !included.contains("calculator"), let clock = entries.first(where: { $0.key == "clock" }),
+              LaunchableApp.installed().contains(where: { $0.bundleID == "com.apple.calculator" })
+        else { throw AppError.message("Missing installed card or system Calculator") }
+        results.append("The built-in library leaves Calculator to the macOS application catalog")
         try await editControls(clock)
         results.append("A built-in and its independent copy retain the same custom input and prior time zone across reopen")
         for entry in entries {

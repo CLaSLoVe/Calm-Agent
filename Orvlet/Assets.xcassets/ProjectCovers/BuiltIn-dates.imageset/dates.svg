@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="156" viewBox="0 0 200 156">
+<defs>
+<linearGradient id="color" x1="0" y1="0" x2="0.4" y2="1">
+<stop stop-color="#ffad98"/>
+<stop offset="1" stop-color="#e67465"/>
+</linearGradient>
+<linearGradient id="pearl" x1="0" y1="0" x2="0.4" y2="1">
+<stop stop-color="#ffffff"/>
+<stop offset="1" stop-color="#efeef6"/>
+</linearGradient>
+<linearGradient id="ink" x1="0" y1="0" x2="0.4" y2="1">
+<stop stop-color="#575573"/>
+<stop offset="1" stop-color="#28293f"/>
+</linearGradient>
+<linearGradient id="gold" x1="0" y1="0" x2="0.4" y2="1">
+<stop stop-color="#ffe3a4"/>
+<stop offset="1" stop-color="#f59e49"/>
+</linearGradient>
+</defs>
+<g stroke-linejoin="round" stroke-linecap="round">
+<g transform="rotate(-7 100 78)">
+<rect x="44" y="31" width="112" height="105" rx="16" fill="#bbb7ca"/>
+<rect x="44" y="27" width="112" height="105" rx="16" fill="#e3e1ef"/>
+<rect x="44" y="23" width="112" height="105" rx="16" fill="url(#pearl)"/>
+<path d="M44 55V39Q44 23 60 23H140Q156 23 156 39V55Z" fill="url(#color)" stroke="none" stroke-width="0"/>
+<rect x="69" y="14" width="9" height="24" rx="4" fill="url(#ink)"/>
+<rect x="123" y="14" width="9" height="24" rx="4" fill="url(#ink)"/>
+<rect x="59" y="86" width="82" height="14" rx="7" fill="#ffd6c7"/>
+<circle cx="66" cy="72" r="3.4" fill="#c6c6d9"/>
+<circle cx="66" cy="93" r="7" fill="#e66e5e"/>
+<circle cx="66" cy="114" r="3.4" fill="#c6c6d9"/>
+<circle cx="83" cy="72" r="3.4" fill="#c6c6d9"/>
+<circle cx="83" cy="93" r="3.4" fill="#f29e82"/>
+<circle cx="83" cy="114" r="3.4" fill="#c6c6d9"/>
+<circle cx="100" cy="72" r="3.4" fill="#c6c6d9"/>
+<circle cx="100" cy="93" r="3.4" fill="#f29e82"/>
+<circle cx="100" cy="114" r="3.4" fill="#c6c6d9"/>
+<circle cx="117" cy="72" r="3.4" fill="#c6c6d9"/>
+<circle cx="117" cy="93" r="3.4" fill="#f29e82"/>
+<circle cx="117" cy="114" r="3.4" fill="#c6c6d9"/>
+<circle cx="134" cy="72" r="3.4" fill="#c6c6d9"/>
+<circle cx="134" cy="93" r="7" fill="#e66e5e"/>
+<circle cx="134" cy="114" r="3.4" fill="#c6c6d9"/>
+</g>
+<g transform="translate(163 37) scale(0.94)">
+<path d="M0 -10 Q1 -1 9 0 Q1 1 0 10 Q-1 1 -9 0 Q-1 -1 0 -10" fill="#ee947d" stroke="none" stroke-width="0"/>
+</g>
+<g transform="translate(36 109) scale(0.66)">
+<path d="M0 -10 Q1 -1 9 0 Q1 1 0 10 Q-1 1 -9 0 Q-1 -1 0 -10" fill="#f6b16a" stroke="none" stroke-width="0"/>
+</g>
+</g>
+</svg>

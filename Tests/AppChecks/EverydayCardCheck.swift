@@ -71,11 +71,6 @@ enum EverydayCardCheck {
                 let stored = WorkRepository(defaults:defaults).artifact(view.selected)
                 try StateMachineCheck.require(card == .note ? stored?.values["body"] == "Draft" :
                     stored?.values["summary"] == "1 / 1", "WebKit edits persist in the shared project store", &checks)
-            case .calculator:
-                await act("calculate", ["formula":"1/0"])
-                try expect("—")
-                await act("calculate", ["formula":"(18+6)×1.5"])
-                try expect("36")
             case .units:
                 await act("calculate", ["amount":"20","pair":"°C|°F"])
                 try expect("68 °F")
@@ -143,9 +138,10 @@ enum EverydayCardCheck {
                 }
                 checks.append("\(card) controls fit \(width)pt window (viewport \(viewport), overflow \(overflow))")
             }
-            if card == .calculator {
+            if card == .percent {
                 _ = try await web(host)?.evaluateJavaScript("""
-                    document.querySelector('[data-field=formula]').value='42 × 25%';
+                    document.querySelector('[data-field=base]').value='42';
+                    document.querySelector('[data-field=value]').value='75';
                     document.querySelector('[data-action=calculate]').click()
                     """)
                 for _ in 0..<50 {

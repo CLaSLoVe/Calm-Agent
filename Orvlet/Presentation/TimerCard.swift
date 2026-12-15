@@ -14,6 +14,7 @@ struct TimerCard: View {
         @Published var unit = Unit.minutes
         @Published var clockTime = Date.now.addingTimeInterval(300)
         @Published var name = ""
+        @Published var historyExpanded = false
     }
 
     init(model: AppModel, windowSize: CGSize? = nil, windowID: UUID? = nil) {
@@ -92,11 +93,10 @@ struct TimerCard: View {
 
     var body: some View {
         let entries = model.timerEntries(in: windowID)
+        // Keep the list in creation order when pausing and resuming. A ringing
+        // alarm still comes first, including when the list is scrolled.
         let current = entries.filter { Self.isCurrent($0) }.sorted {
-            if ($0.pendingTimerReminderID != nil) != ($1.pendingTimerReminderID != nil) {
-                return $0.pendingTimerReminderID != nil
-            }
-            return ($0.deadline ?? .distantFuture) < ($1.deadline ?? .distantFuture)
+            $0.pendingTimerReminderID != nil && $1.pendingTimerReminderID == nil
         }
         let past = entries.filter { !Self.isCurrent($0) }.sorted {
             ($0.completedAt ?? $0.created) > ($1.completedAt ?? $1.created)
@@ -117,7 +117,7 @@ struct TimerCard: View {
         }
         .padding(.horizontal, wide ? 24 : 16).padding(.vertical, 14)
         .frame(maxWidth: windowSize == nil ? .infinity : wide ? 960 : 480)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: windowSize == nil ? .topLeading : .center)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: windowSize == nil ? .topLeading : .top)
         .windowDraggableSurface()
     }
 
@@ -135,24 +135,24 @@ struct TimerCard: View {
     @ViewBuilder private func history(_ past: [SideTask]) -> some View {
         if !past.isEmpty {
             Button {
-                model.timerHistoryExpanded.toggle()
-                model.onResize?(model.windowSize)
+                draft.historyExpanded.toggle()
+                if windowID == nil { model.onResize?(model.windowSize) }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "clock.arrow.circlepath")
                     Text(label("历史记录", "History"))
                     Text(past.count, format: .number).foregroundStyle(.tertiary)
                     Spacer()
-                    Image(systemName: model.timerHistoryExpanded ? "chevron.up" : "chevron.down")
+                    Image(systemName: draft.historyExpanded ? "chevron.up" : "chevron.down")
                         .font(.system(size: 9))
                 }
                 .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                 .frame(height: 25).contentShape(Rectangle())
             }
-            .buttonStyle(.plain).padding(.top, 8).windowDragControl()
+            .buttonStyle(CalmButtonStyle()).padding(.top, 8).windowDragControl()
             .accessibilityIdentifier("timer-history")
-            .accessibilityValue(model.timerHistoryExpanded ? "Expanded" : "Collapsed")
-            if model.timerHistoryExpanded {
+            .accessibilityValue(draft.historyExpanded ? "Expanded" : "Collapsed")
+            if draft.historyExpanded {
                 rows(past, height: 34, content: historyRow)
             }
         }
@@ -194,7 +194,7 @@ struct TimerCard: View {
                         .padding(.horizontal, 13).frame(height: 39)
                         .background(model.accent.opacity(0.19), in: RoundedRectangle(cornerRadius: 10))
                 }
-                .buttonStyle(.plain).disabled(seconds == nil).windowDragControl()
+                .buttonStyle(CalmButtonStyle()).disabled(seconds == nil).windowDragControl()
                 .accessibilityLabel("Start timer").accessibilityIdentifier("timer-start")
             }
             if let issue = startError ?? (draft.unit != .clock && seconds == nil && !draft.amount.isEmpty ? "Choose 1 second to 7 days." : nil) {
@@ -223,7 +223,7 @@ struct TimerCard: View {
                                     model.accent.opacity(seconds == Double(minutes * 60) ? 0.12 : 0.04),
                                     in: Capsule())
                         }
-                        .buttonStyle(.plain).windowDragControl()
+                        .buttonStyle(CalmButtonStyle()).windowDragControl()
                         .accessibilityLabel("Set duration to \(minutes) minutes")
                         .accessibilityIdentifier("timer-preset-\(minutes)")
                     }
@@ -257,7 +257,7 @@ struct TimerCard: View {
                         .padding(.horizontal, 9).frame(height: 28)
                         .background(model.accent.opacity(0.16), in: Capsule())
                 }
-                .buttonStyle(.plain).accessibilityLabel("Acknowledge " + entry.timerSubject)
+                .buttonStyle(CalmButtonStyle()).accessibilityLabel("Acknowledge " + entry.timerSubject)
                 .accessibilityIdentifier("timer-acknowledge-" + entry.id.uuidString)
             } else {
                 if let total = entry.duration, total > 0 {
@@ -312,7 +312,7 @@ struct TimerCard: View {
             Image(systemName: symbol)
                 .font(.system(size: 11, weight: .medium)).foregroundStyle(tint)
                 .frame(width: 26, height: 26).background(model.accent.opacity(0.10), in: Circle())
-        }.buttonStyle(.plain).help(title).accessibilityLabel(title + " " + entry.timerSubject)
+        }.buttonStyle(CalmButtonStyle()).help(title).accessibilityLabel(title + " " + entry.timerSubject)
     }
 
     private func start() {

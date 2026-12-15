@@ -23,6 +23,13 @@ enum CalmVisualStyle {
     static let firstUse = """
         Design for the first two real uses. After the first action, show enough evidence to tell what changed. On returning, the person should be able to continue, check the result, or correct the last action as appropriate. Choose the smallest interaction that supports that use with the available data. If a single reading answers the request, keep it simple.
         """
+    // Both the initial compact tool and the expanded tool need the same design brief.
+    static let toolDesign = """
+        Use one main element for the whole tool. Its background fills the card edge to edge. Keep text and controls inset. For a drawing, game or editor, set main padding to zero and inset the controls inside. Let new results grow in normal flow. Reserve internal scrolling for long lists and editors.
+        Make the card a working tool. Let the object or activity determine the layout. Make the frequent gesture direct and its result prominent. Use spacing, alignment, type and one purposeful accent. The host supplies frame and title. Omit decorative outlines, nested panels, repeated headings, badges and tutorial copy. Keep units, input labels, consequences and actionable errors visible. Supply concise top-level usage for the host's ! button. Update it when gestures change.
+        For familiar actions declare an empty button in the HTML, e.g. <button data-symbol="arrow.uturn.backward" aria-label="Undo"></button>. Choose a relevant SF Symbol and localized name. The host supplies icon, tooltip and text fallback. For ambiguous actions use a short visible verb. Use --ink, --muted, --tint, --soft and --line in both themes. Keep the native background or give the whole surface a purposeful color that supports both themes. Keep feedback local and neighboring controls still.
+        Before committing, walk through each requested outcome from launch to the next use. Wire real gestures, keyboard handling and persistence as applicable. In app.checks give each distinct behavior a goal. Exercise a changed input and a follow-up or correction. Calculate expected results independently. Prefer resultSelector with exact text on the affected output, plus expect for saved data. Preview intricate spatial interactions with fictional data if needed. Keep simple tools on the direct path.
+        """
     static let taskHierarchy = """
         \(firstUse)
         Design only a capsule and one responsive card for the same work. The same card opens in place and in a window. Start compact, let the content set the height, and reflow at widths from 300px up. Reserve a fixed height for layouts that need a stable viewport. Keep state and controls reachable as space changes. Use scrolling for long content. Start the capsule with a short recognizable subject, then its primary value with units or current state and at most one useful direct action. Identical readings must still be distinguishable by subject. Keep supporting detail, inputs and secondary actions in the expanded view. Preserve the usual controls on recoverable failure and explain any stale or unavailable value where the person can act on it.
@@ -30,9 +37,59 @@ enum CalmVisualStyle {
     static let generationGuidance = """
         \(taskHierarchy)
 
-        The native shell supplies the background, outline, title, glyph and window controls. Respect reduced motion and support both themes. Use local CSS to fit the available space. Optional defaults include --ink, --muted, --tint, --soft, --line and .calm-surface, .calm-row, .calm-stack, .calm-label, .calm-value and .calm-actions. Check long content, input labels and control reachability. The read-only capsule has 82×28px beside its glyph. The host renders any native quick action separately.
+        The native shell supplies the background, outline, title, glyph and window controls. Respect reduced motion and support both themes. Keep feedback local to the control or result that changed. Reserve room for changing labels and readings so other controls stay in place. Use local CSS to fit the available space. Optional defaults include --ink, --muted, --tint, --soft, --line and .calm-surface, .calm-row, .calm-stack, .calm-label, .calm-value and .calm-actions. Check long content, input labels and control reachability. The read-only capsule has 82×28px beside its glyph. The host renders any native quick action separately.
         """
+    // Results can appear inside a fixed wrapper without resizing the wrapper.
+    // Observe layout boxes once per WebKit layout, ignoring paint-only changes.
+    static let observeLayout = """
+        (root,report) => {
+          const sizes = new ResizeObserver(report);
+          const track = (node,added) => {
+            if (!(node instanceof HTMLElement || node instanceof SVGSVGElement)) return;
+            if (added) sizes.observe(node); else sizes.unobserve(node);
+            if (node instanceof HTMLElement) for (const child of node.children) track(child,added);
+          };
+          track(root,true);
+          new MutationObserver(changes => {
+            let removed=false;
+            for (const change of changes) {
+              for (const node of change.removedNodes) if (node.nodeType===1) { track(node,false); removed=true; }
+              for (const node of change.addedNodes) track(node,true);
+            }
+            if (removed) report();
+          }).observe(root,{childList:true,subtree:true});
+        }
+        """
+
+    // Measure layout rather than the current viewport. A fixed wrapper can
+    // overflow, and a surface stretched by the host must still be able to shrink.
+    static let flowHeight = """
+        (box,css) => {
+          const extent=(el,style)=>style.overflowY==='visible' && el.scrollHeight>el.clientHeight+1
+            ? Math.max(el.offsetHeight, el.clientTop+el.scrollHeight) : el.offsetHeight;
+          const height=extent(box,css);
+          if (css.getPropertyValue('--ferrila-surface').trim()!=='1' || css.overflowY!=='visible' ||
+              Math.abs(box.offsetHeight-innerHeight)>1 || css.minHeight!=='100%') return height;
+          let bottom=0;
+          for (const el of box.childNodes) {
+            if (el.nodeType===3 && el.textContent.trim()) return height;
+            if (el.nodeType!==1 || !el.offsetHeight) continue;
+            const style=getComputedStyle(el);
+            if (style.position==='absolute'||style.position==='fixed') continue;
+            const y=el.offsetTop-(el.offsetParent===box ? 0 : box.offsetTop);
+            bottom=Math.max(bottom,y+extent(el,style)+(parseFloat(style.marginBottom)||0));
+          }
+          return bottom ? bottom+(parseFloat(css.paddingBottom)||0) : height;
+        }
+        """
+
+    // Keep the familiar content inset inside the outer surface. Its paint
+    // reaches the window edges, while individual controls retain their size.
     static let programCSS = """
+        body:has(> :is(main,article,section,form,div):only-child){padding:0}
+        :where(body > :is(main,article,section,form,div):only-child){
+          padding:12px 14px;min-height:100%;--ferrila-surface:1
+        }
         body{line-height:1.42;-webkit-font-smoothing:antialiased;--tint:light-dark(color-mix(in srgb,var(--accent) 68%,black),color-mix(in srgb,var(--accent) 65%,white))}
         :where(img,video,canvas,svg){max-width:100%}
         button{font-weight:500;min-height:30px;padding:6px 11px}
@@ -45,7 +102,7 @@ enum CalmVisualStyle {
         .calm-surface,.calm-stack{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;align-content:start}
         .calm-row>*,.calm-actions>*,.calm-stack>*,.calm-surface>*{min-width:0}
         .calm-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
-        .calm-actions button{flex:1 1 auto}
+        .calm-actions>button{flex:1 1 5.5em;min-width:min-content}
         :where(h1,h2,h3,p,figure,fieldset,dl){margin:0}
         :where(h1,h2,h3){line-height:1.22;letter-spacing:-.016em;font-weight:600;text-wrap:balance}
         :where(h1){font-size:20px}
@@ -75,10 +132,20 @@ enum CalmVisualStyle {
         input[type=file][data-ferrila-filename]::before{
           content:attr(data-ferrila-filename);white-space:nowrap;text-overflow:ellipsis;overflow:hidden;padding:0 10px
         }
-        @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
         """
     static let controlCSS = """
         button{cursor:pointer;background:var(--soft);border:1px solid transparent;border-radius:var(--radius,9px)}
+        :where(button,input,select,textarea){transition:background-color .14s ease-out,border-color .14s ease-out,opacity .14s ease-out}
+        button:enabled:active{opacity:.68;transition-duration:.06s}
+        html:is([data-reduce-motion=true],[data-compact=true]),
+        html:is([data-reduce-motion=true],[data-compact=true]) *,
+        html:is([data-reduce-motion=true],[data-compact=true]) *::before,
+        html:is([data-reduce-motion=true],[data-compact=true]) *::after {
+          transition:none!important;scroll-behavior:auto!important
+        }
+        @media(prefers-reduced-motion:reduce){
+          *,*::before,*::after{transition:none!important;scroll-behavior:auto!important}
+        }
         :is(textarea,select,input:not([type]),input:is([type=text],[type=search],[type=number],[type=date],[type=email],[type=url],[type=tel],[type=password],[type=time])){
           background:light-dark(#34304a0d,#f2eeff12);border:1px solid transparent;border-radius:var(--radius,9px);padding:7px 10px
         }

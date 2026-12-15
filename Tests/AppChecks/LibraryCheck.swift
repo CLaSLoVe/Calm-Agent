@@ -27,6 +27,7 @@ enum LibraryCheck {
             defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: model.libraryPreviewRoot)
         }
+        checks += try await InstalledAppearanceCheck.run(folder: folder, runtime: model.taskCode)
         let tea = try model.startTimer(seconds: 900, title: "Tea")
         let focus = try model.startTimer(seconds: 900, title: "Focus")
         var calendar = SideTask(kind: .calendar, title: "Design review")
@@ -111,6 +112,7 @@ enum LibraryCheck {
         try check(model.taskShelfVisible && model.timerEntries.first?.deadline == nil && model.cardLibraryWindow == nil,
                   "Pause works inside the quick list")
         try pressControl("shelf-toggle-" + focus.uuidString, in: strip)
+        model.libraryUsed(tea)
         try pressControl("shelf-all-cards", in: strip)
         try await Task.sleep(for: .milliseconds(120))
         try check(!model.taskShelfVisible && model.timerEntries.first?.deadline != nil, "All Cards leaves the quick list and preserves running tasks")
@@ -133,22 +135,68 @@ enum LibraryCheck {
         let rendered = await renderer.image(frozen, dark: false, accent: model.settings.theme.hex)
         try check(rendered?.size.width == 340 && rendered?.size.height == 206 && (rendered?.representations.first?.pixelsWide ?? 0) >= 680 && model.libraryQuickTask(tea) == nil,
                   "A closed card renders its saved layout at tile size without opening a task")
+        func cardFrame(_ id: UUID) throws -> NSRect {
+            guard let node = DebugHarness.accessibleElement("library-card-" + id.uuidString, in: host),
+                  let frame = (node.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue,
+                  !frame.isEmpty else { throw AppError.message("Missing library tile frame") }
+            return frame
+        }
+        model.settings.reduceMotion = false
+        // Library usage timestamps coalesce repeated signals for one second.
+        try await Task.sleep(for: .milliseconds(1000))
         try await render("grid")
+        let before = try [cardFrame(tea), cardFrame(focus)]
+        try press("library-favorite-" + focus.uuidString)
+        try await render("grid-star")
+        let starred = try [cardFrame(tea), cardFrame(focus)]
+        try check(LibraryRecord.load(defaults)[focus]?.favorite == true && before == starred &&
+                  DebugHarness.accessibleElement("library-delete-" + focus.uuidString, in: host) != nil,
+                  "Starring a tile protects it without opening, resizing or reordering it")
+        try press("library-favorite-" + focus.uuidString)
+        try await Task.sleep(for: .milliseconds(160))
+        try check(!model.isFavoriteCard(focus) && model.isFavoriteCard(tea), "A second tap unprotects only the chosen tile")
+        try press("library-toggle-" + focus.uuidString)
+        try await render("grid-paused")
+        let paused = try [cardFrame(tea), cardFrame(focus)]
+        try check(model.timerEntries.first?.deadline == nil && paused == before && before[0] != before[1],
+                  "Pausing in Cards keeps both buttons and neighbors in place \(before) -> \(paused)")
+        model.settings.reduceMotion = true
+        try press("library-toggle-" + focus.uuidString)
+        try await render("grid-resumed")
+        let resumed = try [cardFrame(tea), cardFrame(focus)]
+        try check(model.timerEntries.first?.deadline != nil && resumed == before,
+                  "Resume with reduced motion keeps the same tile positions")
+        try press("library-recent")
+        try await render("recent")
+        let recent = try cardFrame(focus)
+        try check(recent.origin == before[0].origin && recent.origin != before[1].origin,
+                  "Recent reflects real use when visited")
         try press("library-builtIn")
         try await Task.sleep(for:.milliseconds(1050))
         try await render("built-in")
+        let gallerySize = host.bounds.size
+        window.setContentSize(NSSize(width: 1440, height: 1060))
+        try await render("built-in-all")
+        window.setContentSize(gallerySize)
+        host.layoutSubtreeIfNeeded()
         try check(InstalledProject.catalog.contains {
             DebugHarness.accessibleElement("library-card-" + $0.id.uuidString, in: host) != nil
         } && DebugHarness.accessibleElement("library-card-" + focus.uuidString, in: host) == nil,
             "Built-in shows preinstalled projects separately")
         (window as? CardLibraryWindow)?.commands.send("a")
+        try await GoalProtocolCheck.waitFor {
+            DebugHarness.accessibleElement("library-batch-delete", in: host) != nil
+        }
         try await render("built-in-selection")
         try check(DebugHarness.accessibleElement("library-batch-delete", in:host) != nil,
                   "The built-in section exposes deletion through the normal batch control")
         try press("library-all")
         try await render("back-to-all")
+        let plain = try cardFrame(tea)
         (window as? CardLibraryWindow)?.commands.send("a")
         try await render("selection")
+        let chosen = try cardFrame(tea)
+        try check(plain == chosen, "Revealing selection controls preserves tile geometry")
         try check(DebugHarness.accessibleElement("library-rename-" + tea.uuidString, in: host) != nil,
                   "Selected cards expose the rename pencil")
         try check(LibraryRecord.load(defaults)[loom]?.name == "Fabric samples", "Rename survives metadata reload")
@@ -169,6 +217,22 @@ enum LibraryCheck {
         selected.click(calendar.id, ordered: ids, modifiers: .shift)
         selected.click(focus, ordered: ids, modifiers: .command)
         try check(selected.ids == [tea, calendar.id], "Shift extends and Command toggles the selected range")
+        (window as? CardLibraryWindow)?.commands.send("a")
+        try await Task.sleep(for: .milliseconds(150))
+        (window as? CardLibraryWindow)?.commands.send("delete")
+        try await render("favorites-protected")
+        try check(DebugHarness.accessibleElement("library-protected", in: host) != nil && model.trashedTasks.isEmpty,
+                  "Delete in Favorites explains the lock and leaves the selected cards intact")
+        let mixed = await model.trashLibraryCards([tea, focus])
+        await model.deleteHistoryTasks([loom])
+        try check(mixed.isEmpty && model.work.view(loom) != nil && model.trashedTasks.isEmpty,
+                  "History and mixed batch deletion cannot remove a favorite or partially apply the batch")
+        for id in [tea, loom] {
+            try press("library-favorite-" + id.uuidString)
+            try await Task.sleep(for: .milliseconds(170))
+        }
+        try check(!model.isFavoriteCard(tea) && !model.isFavoriteCard(loom) && model.work.view(loom)?.closed == true,
+                  "Unstarring in list mode leaves a closed card closed")
         let deleted = await model.trashLibraryCards([tea, loom])
         try await render("undo")
         try check(deleted == [tea, loom] && model.work.view(loom) == nil && model.work.artifact(notes) == nil,
@@ -216,6 +280,10 @@ enum LibraryCheck {
         try check(targets.count == 2 && folded["confirmed"] as? Int == 2 && folded["verified"] as? Bool == true,
             "A batch confirms both rendered capsules with independent identities")
         CardCommands(model: model, id: focus).delete.perform()
+        try check(model.pendingCardTrash[focus] == nil && model.isFavoriteCard(focus),
+                  "A stale menu cannot schedule a favorite for deletion")
+        model.favoriteLibraryCards([focus], false)
+        CardCommands(model: model, id: focus).delete.perform()
         try await Task.sleep(for: .milliseconds(200))
         try await SideScreenCheck.snapshot(shell, path: folder.appendingPathComponent("capsule-undo.png").path)
         try pressControl("capsule-trash-undo-" + focus.uuidString, in: strip)
@@ -223,6 +291,11 @@ enum LibraryCheck {
         try check(model.pendingCardTrash[focus] == nil && model.timerEntries.first?.deadline == timerDeadline
             && model.compactSourceFrames == frames, "Undo keeps the running timer and its original position")
         let previousDeletion = model.libraryDeletion
+        CardCommands(model: model, id: loom).delete.perform()
+        try check(model.pendingCardTrash[loom] != nil, "The project can be scheduled before it is starred")
+        model.favoriteLibraryCards([loom], true)
+        try check(model.pendingCardTrash[loom] == nil && model.work.view(loom) != nil, "Starring a pending project cancels deletion")
+        model.favoriteLibraryCards([loom], false)
         CardCommands(model: model, id: loom).delete.perform()
         model.pointerInside = false
         model.refreshStackAttention()

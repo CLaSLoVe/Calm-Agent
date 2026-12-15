@@ -81,7 +81,7 @@ struct CalmTaskShelf: View {
             .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
             .padding(.trailing, 6)
         }
-        .buttonStyle(.plain).padding(12)
+        .buttonStyle(CalmButtonStyle()).padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onExitCommand { model.taskShelfVisible = false }
     }
@@ -96,11 +96,13 @@ struct CalmTaskShelf: View {
         let commands = CardCommands(model: model, id: task.id)
         return HStack(spacing: 6) {
             HStack(spacing: 7) {
-                Group {
-                    if hovered == task.id {
-                        Image(systemName: "line.3.horizontal").font(.system(size: 11)).foregroundStyle(.secondary)
-                    } else { TaskActivityGlyph(model: model, task: task) }
-                }.frame(width: 22)
+                ZStack {
+                    TaskActivityGlyph(model: model, task: task)
+                        .calmOpacity(hovered == task.id ? 0 : 1, reduced: model.motionReduced)
+                    Image(systemName: "line.3.horizontal").font(.system(size: 11)).foregroundStyle(.secondary)
+                        .calmOpacity(hovered == task.id ? 1 : 0, reduced: model.motionReduced)
+                        .accessibilityHidden(true)
+                }.frame(width: 22, height: 22)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(verbatim: name).font(.system(size: 12)).lineLimit(1)
                     if !status.isEmpty {
@@ -141,7 +143,10 @@ struct CalmTaskShelf: View {
             }
         }
         .padding(.horizontal, 9).frame(height: 42)
-        .background(.primary.opacity(hovered == task.id ? 0.055 : 0.026), in: RoundedRectangle(cornerRadius: 10))
+        .background {
+            RoundedRectangle(cornerRadius: 10).fill(.primary)
+                .calmOpacity(hovered == task.id ? 0.055 : 0.026, reduced: model.motionReduced)
+        }
         .background {
             TaskDragSourceMarker(id: task.id) { point in
                 guard let target = target(task.id, at: point) else { return false }

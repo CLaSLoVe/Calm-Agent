@@ -17,14 +17,12 @@ struct MusicCard: View {
     private var loading: Bool { model.musicLoading.contains(task.id) }
     private var title: String { loading ? queue.current?.title ?? task.title : task.title }
     private var expanded: Bool {
-        model.musicQueueExpanded.contains(task.id) || (roomForQueue && !queueCollapsed)
+        model.musicQueueExpanded.contains(task.id) || (wide && !queue.upcoming.isEmpty && !queueCollapsed)
     }
     private var tint: Color { CalmVisualStyle.tint(model.accent, scheme: scheme) }
 
-    private var roomForQueue: Bool {
-        (windowSize?.width ?? 0) >= 620 && !queue.upcoming.isEmpty
-    }
-    private var wide: Bool { roomForQueue && expanded }
+    // Disclosure changes the contents of the queue, not the player's column.
+    private var wide: Bool { (windowSize?.width ?? 0) >= 620 && task.musicQueue != nil }
     private var jumpControls: Bool {
         guard let size = windowSize else { return false }
         let width = wide ? (min(size.width, 960) - 80) / 2 : min(size.width, 540) - 32
@@ -48,18 +46,18 @@ struct MusicCard: View {
     }
 
     var body: some View {
-        let layout = wide ? AnyLayout(HStackLayout(alignment: .center, spacing: 28))
+        let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 28))
                           : AnyLayout(VStackLayout(alignment: .leading, spacing: 14))
         layout {
-            player
+            player.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             if task.musicQueue != nil {
                 queueList
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(.horizontal, wide ? 26 : 16).padding(.vertical, short ? 6 : 12)
         .frame(maxWidth: windowSize == nil ? .infinity : wide ? 960 : 540)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: windowSize == nil ? .topLeading : .center)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: windowSize == nil ? .topLeading : .top)
         .windowDraggableSurface()
         .onDisappear {
             showVolume = false
@@ -86,7 +84,7 @@ struct MusicCard: View {
                 .background(model.accent.opacity(0.16),
                             in: RoundedRectangle(cornerRadius: 13, style: .continuous))
         }
-        .buttonStyle(.plain).disabled(!state.ready && !loading && task.sourceURL == nil)
+        .buttonStyle(CalmButtonStyle()).disabled(!state.ready && !loading && task.sourceURL == nil)
         .accessibilityLabel(name).help(name)
         .accessibilityIdentifier("music-playback")
         .windowDragControl()
@@ -126,7 +124,7 @@ struct MusicCard: View {
                             Text(state.endTimeLabel(showRemaining: showRemainingTime, position: seeking ? seekPosition : state.position))
                                 .padding(.leading, 8).frame(minHeight: 18).contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain).windowDragControl()
+                        .buttonStyle(CalmButtonStyle()).windowDragControl()
                         .help(showRemainingTime ? "Show total duration" : "Show time remaining")
                         .accessibilityLabel(showRemainingTime ? "Time remaining" : "Total duration")
                         .accessibilityValue(state.endTimeLabel(showRemaining: showRemainingTime, position: seeking ? seekPosition : state.position))
@@ -179,7 +177,7 @@ struct MusicCard: View {
                             } label: {
                                 Image(systemName: state.muted ? "speaker.slash" : "speaker.wave.2")
                             }
-                            .buttonStyle(.plain).accessibilityLabel(state.muted ? "Unmute" : "Mute")
+                            .buttonStyle(CalmButtonStyle()).accessibilityLabel(state.muted ? "Unmute" : "Mute")
                             Slider(
                                 value: Binding(get: { editingVolume ? volume : state.volume }, set: { volume = $0 }),
                                 in: 0...1,
@@ -199,7 +197,7 @@ struct MusicCard: View {
                         .accessibilityIdentifier("music-error")
                     Spacer(minLength:0)
                     Button("Open page") { model.openTaskFromDoubleClick(task.id) }
-                        .buttonStyle(.plain).font(.system(size:11)).foregroundStyle(tint)
+                        .buttonStyle(CalmButtonStyle()).font(.system(size:11)).foregroundStyle(tint)
                         .windowDragControl()
                 }
             }
@@ -223,7 +221,7 @@ struct MusicCard: View {
                     Spacer()
                     Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: 9))
                 }.frame(height: 24).contentShape(Rectangle())
-            }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.secondary)
+            }.buttonStyle(CalmButtonStyle()).font(.system(size: 11)).foregroundStyle(.secondary)
                 .accessibilityIdentifier("music-queue")
                 .windowDragControl()
             if expanded {
@@ -245,7 +243,7 @@ struct MusicCard: View {
                                                 ).lineLimit(1)
                                             }
                                         }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                                    }.buttonStyle(.plain).disabled(loading)
+                                    }.buttonStyle(CalmButtonStyle()).disabled(loading)
                                     if wide && !track.durationLabel.isEmpty {
                                         Text(track.durationLabel).monospacedDigit().font(.system(size: 11)).foregroundStyle(.secondary)
                                     }
@@ -254,7 +252,7 @@ struct MusicCard: View {
                                     } label: {
                                         Image(systemName: "xmark").font(.system(size: 9)).frame(
                                             width: 24, height: 30)
-                                    }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel(
+                                    }.buttonStyle(CalmButtonStyle()).foregroundStyle(.secondary).accessibilityLabel(
                                         "Remove " + track.title)
                                 }.frame(height: 42)
                                     .draggable(task.id.uuidString + ":" + track.id)
@@ -289,7 +287,7 @@ struct MusicCard: View {
             Image(systemName: symbol).font(.system(size: 13, weight: .medium)).frame(width: 28, height: 32)
                 .foregroundStyle(active ? tint : .secondary)
                 .background(active ? model.accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 8))
-        }.buttonStyle(.plain).help(label).accessibilityLabel(label).accessibilityValue(active ? "On" : "")
+        }.buttonStyle(CalmButtonStyle()).help(label).accessibilityLabel(label).accessibilityValue(active ? "On" : "")
             .windowDragControl()
     }
 }

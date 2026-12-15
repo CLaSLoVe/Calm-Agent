@@ -40,7 +40,7 @@ struct InstalledProject: Decodable, Identifiable {
             var state = spec.inputs ?? [:]
             for key in spec.fields.map(\.key) + (spec.outputs ?? []).map(\.key) { state[key] = "—" }
             state["sourceHost"] = URL(string: spec.url)?.host
-            state["resultStatus"] = "Refresh"
+            state["resultStatus"] = ""
             return try spec.surface(title: title, state: state)
         }
         guard var result = surface else { throw PipelineFailure.targetUnavailable }

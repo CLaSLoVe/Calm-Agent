@@ -431,7 +431,7 @@ struct LocalCardPatch {
             guard let previous = originalDesign.previousLocalVersion, previous.viewID == id else {
                 throw ToolArgumentError(path: "$.restorePrevious", issue: "No previous local version is available for this card.")
             }
-            let editKeys = ["app", "appEdit", "state", "fields", "markup", "form", "scene", "runtime", "workflow", "initialize", "onCreate", "fileView", "journal", "reminder", "preset", "checks", "attachmentTray", "run_id"]
+            let editKeys = ["app", "appEdit", "state", "fields", "markup", "usage", "form", "scene", "runtime", "workflow", "initialize", "onCreate", "fileView", "journal", "reminder", "preset", "checks", "attachmentTray", "run_id"]
             guard editKeys.allSatisfy({ input[$0] == nil }), (input["actions"] as? [Any] ?? []).isEmpty else {
                 throw ToolArgumentError(path: "$.restorePrevious", issue: "Restore separately from other changes.")
             }
@@ -534,6 +534,9 @@ struct LocalCardPatch {
         if changesLayout || changedActions.contains("process") {
             target.markup = surface.markup
             target.height = nil
+        } else if surface.markup.usage != checkpoint.markup.usage {
+            target.markup?.usage = surface.markup.usage
+            design.markup?.usage = surface.markup.usage
         }
         target.reminder = restoring ? surface.reminder : surface.reminder ?? target.reminder
         target.title = surface.title

@@ -79,6 +79,7 @@ struct CardMarkup: Codable, Equatable {
     var reminder: CardReminderRule?
     var html: String
     var compactHTML: String = ""
+    var usage: String?
     var interfaceLanguage: String?
     func matchesLanguage(_ language: String) -> Bool {
         interfaceLanguage?.caseInsensitiveCompare(language) == .orderedSame
@@ -109,7 +110,7 @@ struct CardMarkup: Codable, Equatable {
     }
 
     func hasSameDesign(as other: CardMarkup) -> Bool {
-        html == other.html && compactHTML == other.compactHTML && css == other.css && scene == other.scene && program == other.program
+        html == other.html && compactHTML == other.compactHTML && css == other.css && scene == other.scene && program == other.program && usage == other.usage
     }
     func validateBindings(available: Set<String>, requiredLive: Set<String> = []) throws {
         try reminder?.validate(available: available)
@@ -127,7 +128,7 @@ struct CardMarkup: Codable, Equatable {
             throw AppError.message("Bind live readings to the presentation: " + missing.sorted().joined(separator: ", "))
         }
     }
-    enum CodingKeys: String, CodingKey { case html, compactHTML, css, height, interfaceLanguage, reminder, scene, program }
+    enum CodingKeys: String, CodingKey { case html, compactHTML, css, height, usage, interfaceLanguage, reminder, scene, program }
     init(html: String, compactHTML: String = "", css: String, height: Double = 170) {
         self.html = html
         self.compactHTML = compactHTML
@@ -142,6 +143,7 @@ struct CardMarkup: Codable, Equatable {
         interfaceLanguage = try c.decodeIfPresent(String.self, forKey: .interfaceLanguage)
         html = try c.decode(String.self, forKey: .html)
         compactHTML = try c.decodeIfPresent(String.self, forKey: .compactHTML) ?? ""
+        usage = try c.decodeIfPresent(String.self, forKey: .usage)
         enum GeneratedKey: String, CodingKey { case glance }
         struct Glance: Decodable { let subject: String; let valueKey: String; var unit: String? }
         let generated = try decoder.container(keyedBy: GeneratedKey.self)
@@ -174,6 +176,9 @@ struct CardMarkup: Codable, Equatable {
             throw AppError.message("Cards support HTML and local CSS only, without scripts or external resources.")
         }
         var value = self
+        if let text = usage?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            value.usage = text.isEmpty ? nil : text
+        }
         value.height = max(100, height)
         return value
     }
@@ -600,11 +605,11 @@ struct HTMLCardView: NSViewRepresentable {
             <style>
             @layer orvlet {
             :root{color-scheme:light dark;--accent:#a49bdf;--muted:#88858e;--line:#8882;--soft:#8881}
-            *{box-sizing:border-box}html,body{margin:0;background:transparent;font:12px -apple-system,BlinkMacSystemFont,sans-serif;color:light-dark(#292832,#eeedf3);overflow:hidden;height:100%}body{padding:6px 8px}h1,h2,h3,p{margin:0}h1{font-size:24px}h2{font-size:16px}h3{font-size:13px}small{color:var(--muted);font-size:10px}button,input{font:inherit;color:inherit}#surface{overflow:auto;height:100%;max-height:100%}button:disabled{opacity:.45}:is(button,input,textarea,select){transition:background-color .14s ease,border-color .14s ease}
+            *{box-sizing:border-box}html,body{margin:0;background:transparent;font:12px -apple-system,BlinkMacSystemFont,sans-serif;color:light-dark(#292832,#eeedf3);overflow:hidden;height:100%}body{padding:6px 8px}h1,h2,h3,p{margin:0}h1{font-size:24px}h2{font-size:16px}h3{font-size:13px}small{color:var(--muted);font-size:10px}button,input{font:inherit;color:inherit}#surface{overflow:auto;height:100%;max-height:100%}button:disabled{opacity:.45}
             html:is([data-reduce-motion=true],[data-compact=true]),
             html:is([data-reduce-motion=true],[data-compact=true]) *,
             html:is([data-reduce-motion=true],[data-compact=true]) *::before,
-            html:is([data-reduce-motion=true],[data-compact=true]) *::after {animation:none!important;transition:none!important}
+            html:is([data-reduce-motion=true],[data-compact=true]) *::after {animation:none!important}
             html[data-compact="true"] body{padding:0;font-size:11px}html[data-compact="true"] #surface{overflow:hidden}html[data-compact="true"] h1,html[data-compact="true"] h2{font-size:14px}
             [hidden],dialog:not([open]){display:none!important}.clock-zone .choice-trigger{grid-area:1/1/2/3}.data-input .choice-trigger{grid-area:2/1/3/3}.choice-trigger{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.choice-dialog{padding:8px;width:min(240px,92vw);max-height:92vh;background:Canvas;color:CanvasText;border:1px solid var(--line);border-radius:10px}.choice-dialog[open]{display:flex;flex-direction:column;gap:6px}.choice-dialog::backdrop{background:#5552}.choice-dialog div{overflow:auto}.choice-dialog input{flex:none;width:100%}.choice-dialog button{display:block;width:100%;text-align:start;background:transparent;border:0}.choice-dialog button:hover,.choice-dialog button:focus-visible{background:var(--soft)}
             [data-images]:empty{display:none}[data-images] img{width:100%;max-width:100%;max-height:124px;object-fit:contain;border-radius:8px}
@@ -614,6 +619,13 @@ struct HTMLCardView: NSViewRepresentable {
             .output-key{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
             .output-value{font-size:14px;font-weight:500}
             \(CalmVisualStyle.css)
+            html[data-compact=false] body{padding:0}
+            html[data-compact=false] #surface{padding:12px 14px}
+            html[data-compact=false] #surface:has(> :is(main,article,section,form,div):only-child){padding:0}
+            html[data-compact=false] #surface > :is(main,article,section,form,div):only-child{
+              padding:12px 14px;min-height:100%;--ferrila-surface:1
+            }
+            \(CardSymbols.css(for: fragment))
             }
             </style></head><body><main id="surface"></main><script nonce="\(nonce)">
             \(CardVisibility.source)
@@ -643,7 +655,7 @@ struct HTMLCardView: NSViewRepresentable {
               for(const a of node.attributes){
                 if(a.name==='id' && !reservedIDs.has(a.value) && !(a.value in window) && !(a.value in document))el.id=a.value;
                 if(a.name==='name' && el.matches('input,textarea,select,button'))el.name=a.value;
-                if(attributes.has(a.name) && (a.name!=='style'||safeCSS(a.value)))el.setAttribute(a.name,a.value);
+                if((attributes.has(a.name)||a.name==='data-symbol') && (a.name!=='style'||safeCSS(a.value)))el.setAttribute(a.name,a.value);
               }
               if(el.type==='radio' && !el.name && el.dataset.field)el.name=el.dataset.field;
               for(const name of Array.from(el.style)){
@@ -654,6 +666,7 @@ struct HTMLCardView: NSViewRepresentable {
               for(const ch of node.childNodes)el.appendChild(clean(ch));return el;
             }
             for(const ch of template.content.childNodes)document.querySelector('#surface').appendChild(clean(ch));
+            \(CardSymbols.titles)
             for (const select of document.querySelectorAll('select[data-field]')) {
                 const rows = payload.catalogs[select.dataset.catalog];
                 if (Array.isArray(rows)) {
@@ -832,7 +845,22 @@ struct HTMLCardView: NSViewRepresentable {
               renderOutput(s.$output || '');
               document.documentElement.dataset.runtime=s.runtimeStatus||'';
               document.documentElement.dataset.reduceMotion=view.reduceMotion||'false';window.measureContent=view.measureContent==='true';window.formMode=view.formMode==='true';if(window.formMode)restoreFields(s,dirtyFields);
-              document.documentElement.style.setProperty('--glance-inset',view.compactHasGlyph==='false'?'0px':'26px');window.isCompact=view.compact==='true';document.documentElement.dataset.compact=String(window.isCompact);for(const el of document.querySelectorAll('[data-bind]')){el.textContent=Object.hasOwn(s,el.dataset.bind)?(window.isCompact?(s[el.dataset.bind]||(el.classList.contains('calm-value')?'—':'')):s[el.dataset.bind]):'—';el.dataset.longValue=String(el.textContent.length>48)};updateUnitSuffixes();updateSupportingReadings();updateVisuals(s);updateJournal(s.journalRecent);
+              document.documentElement.style.setProperty('--glance-inset',view.compactHasGlyph==='false'?'0px':'26px');
+              window.isCompact=view.compact==='true';
+              document.documentElement.dataset.compact=String(window.isCompact);
+              for(const el of document.querySelectorAll('[data-bind]')){
+                const key=el.dataset.bind;
+                el.textContent=Object.hasOwn(s,key)?(window.isCompact?(s[key]||(el.classList.contains('calm-value')?'—':'')):s[key]):'—';
+                el.dataset.longValue=String(el.textContent.length>48);
+                // Numeric outputs can drive local CSS gauges without embedding arbitrary state in CSS.
+                if(el.tagName==='OUTPUT'){
+                  el.style.setProperty('--characters',String(Math.max(1,el.textContent.length)));
+                  const reading=Number(el.textContent);
+                  if(el.textContent.trim() && Number.isFinite(reading)) el.style.setProperty('--reading',String(reading));
+                  else el.style.removeProperty('--reading');
+                }
+              }
+              updateUnitSuffixes();updateSupportingReadings();updateVisuals(s);updateJournal(s.journalRecent);
               const playing = s.mediaPlaying === 'true', muted = s.mediaMuted === 'true';
               for (const [id, op] of Object.entries(JSON.parse(view.mediaActions || '{}'))) {
                 const sound = ['mute','unmute','toggleMute'].includes(op);
@@ -852,16 +880,21 @@ struct HTMLCardView: NSViewRepresentable {
               }
               document.documentElement.style.colorScheme=view.appearance==='system'?'light dark':view.appearance;document.documentElement.style.setProperty('--accent',view.accent||'#a49bdf');reportHeight();requestAnimationFrame(reportHeight);};
             let lastHeight=0,lastWidth=0;
+            const flowHeight=\(CalmVisualStyle.flowHeight);
             function reportHeight(){
               const surface=document.querySelector('#surface');
               if(!window.measureContent||window.isCompact||!surface.clientWidth)return;
-              const top=surface.getBoundingClientRect().top-surface.scrollTop,style=getComputedStyle(document.body);
+              const top=surface.getBoundingClientRect().top-surface.scrollTop,style=getComputedStyle(surface);
               let bottom=0;
               for(const child of surface.children){
-                const box=child.getBoundingClientRect();
-                if(box.height)bottom=Math.max(bottom,box.bottom-top+(parseFloat(getComputedStyle(child).marginBottom)||0));
+                const css=getComputedStyle(child);
+                if(css.position==='fixed'||css.position==='absolute'||css.display==='none')continue;
+                // Transforms affect painting, not the height of the host window.
+                const base=child.offsetParent===surface?0:surface.offsetTop;
+                const edge=child.offsetHeight ? child.offsetTop-base+flowHeight(child,css) : child.getBoundingClientRect().bottom-top;
+                if(edge>0)bottom=Math.max(bottom,edge+(parseFloat(css.marginBottom)||0));
               }
-              const height=Math.ceil(bottom+parseFloat(style.paddingTop)+parseFloat(style.paddingBottom));
+              const height=Math.ceil(bottom+parseFloat(style.paddingBottom));
               const overflow=surface.scrollWidth-surface.clientWidth;
               const requiredWidth=overflow>2?innerWidth+overflow:0;
               if(Math.abs(height-lastHeight)>1||requiredWidth!==lastWidth){
@@ -869,7 +902,9 @@ struct HTMLCardView: NSViewRepresentable {
                 window.webkit.messageHandlers.card.postMessage({height,requiredWidth});
               }
             }
-            const sizeObserver=new ResizeObserver(reportHeight);sizeObserver.observe(document.querySelector('#surface'));for(const child of document.querySelector('#surface').children)sizeObserver.observe(child);
+            if (payload.initialState.view?.compact!=='true') {
+              (\(CalmVisualStyle.observeLayout))(document.querySelector('#surface'),reportHeight);
+            }
             function submitAction(id,automatic=false,trusted=false,control=null){
               if(id==='process' && window.protectedProcess && (automatic || !trusted))return;
               if(!automatic) cancelPendingInput();

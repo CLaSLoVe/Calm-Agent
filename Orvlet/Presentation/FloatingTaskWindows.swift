@@ -4,6 +4,7 @@ import SwiftUI
 @MainActor
 final class FloatingTaskWindows: NSObject, NSWindowDelegate {
     private unowned let model: AppModel
+    let titleBars = CardTitleBars()
     let documents = NSHashTable<CardDocumentHost.Page>.weakObjects()
     var movingDocuments: [UUID: CardDocumentHost.Page] = [:]
     private var positions: [UUID: CardAppSession.EditPosition] = [:]
@@ -180,7 +181,8 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
         if task.reading != nil {
             return proposed.height <= 230 ? NSSize(width: 450, height: proposed.height + 16) : NSSize(width: 510, height: 420)
         } else if task.kind == .timer {
-            let height = TimerCard.contentHeight(model.timerEntries(in: task.id), historyExpanded: model.timerHistoryExpanded)
+            let history = model.timerDrafts[task.id]?.historyExpanded ?? false
+            let height = TimerCard.contentHeight(model.timerEntries(in: task.id), historyExpanded: history)
             return NSSize(width: proposed.width, height: max(222, height + 34))
         } else if task.opensSourceByDefault { return NSSize(width: 710, height: 510) }
         else if task.kind == .workspace {
@@ -371,6 +373,10 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
         // Widen only on actual horizontal overflow. Wrapping at the new width
         // must not immediately undo the adjustment and retrigger layout.
         let width = max(reset ? defaultSize(for: task).width : frame.width, min(520, measurement.width))
+        if panel.initialLayout == nil && !reset {
+            resizeInPlace(panel, to: NSSize(width: width, height: height), in: bounds)
+            return
+        }
         let x = frame.midX > bounds.midX ? frame.maxX - width : frame.minX
         let y = frame.minY <= bounds.minY + 9 ? frame.minY : frame.maxY - height
         let target = NSRect(x: x, y: y, width: width, height: height)
@@ -391,6 +397,51 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
         remember(panel)
     }
 
+    // Grow downward first. If the bottom edge is blocked, keep the clicked
+    // control under the pointer until it has left the card.
+    private func resizeInPlace(_ panel: FloatingPanel, to size: NSSize, in bounds: NSRect) {
+        let frame = panel.frame
+        let safe = bounds.insetBy(dx: 8, dy: 8)
+        let occupied = (panels.values.filter { $0 !== panel }.map(\.frame)
+            + [model.shellLayout.frame] + model.reservedWindowFrames())
+            .filter { !$0.isEmpty && !$0.intersects(frame) }
+        var next = frame
+        let right = min(frame.minX + size.width, safe.maxX)
+        next.size.width = max(frame.width, right - frame.minX)
+        for other in occupied where other.minX >= frame.maxX && other.intersects(next) {
+            next.size.width = min(next.width, other.minX - frame.minX)
+        }
+        var bottom = min(frame.minY, safe.minY)
+        for other in occupied where other.maxY <= frame.minY
+            && other.maxX > next.minX && other.minX < next.maxX {
+            bottom = max(bottom, other.maxY)
+        }
+        let target = max(size.height, panel.contentMinSize.height)
+        next.size.height = min(frame.maxY - bottom, target)
+        next.origin.y = frame.maxY - next.height
+        panel.deferredFit = false
+        if next.height + 2 < target {
+            if titleBars.pointerOver(panel) {
+                panel.deferredFit = true
+            } else {
+                let taller = NSRect(x: next.minX, y: next.minY, width: next.width, height: target)
+                if taller.maxY <= safe.maxY && !occupied.contains(where: { $0.intersects(taller) }) {
+                    next = taller
+                }
+            }
+        }
+        guard abs(next.height - frame.height) > 2 || abs(next.width - frame.width) > 2 else { return }
+        panel.setFrame(next, display: true)
+        remember(panel)
+    }
+
+    func finishDeferredFit(of window: NSWindow) {
+        guard let panel = window as? FloatingPanel, panels[panel.taskID] === panel, panel.deferredFit,
+              panel.foldOrigin == nil, panel.isVisible, !panel.inLiveResize else { return }
+        panel.deferredFit = false
+        fitWorkflowOutput(panel.taskID)
+    }
+
     func fitWorkflowOutput(_ id: UUID) {
         guard let panel = panels[id], model.pendingCardTrash[id] == nil, panel.automaticSize, !panel.inLiveResize,
               let task = model.sideTasks.first(where: { $0.id == id }) else { return }
@@ -401,10 +452,8 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
         let frame = panel.frame
         let height = defaultSize(for:task).height
         guard frame.height < height else { return }
-        let target = NSRect(x:frame.minX,y:frame.maxY-height,width:frame.width,height:height)
-        let bounds = panel.isProbe ? Self.probeBounds : (panel.screen ?? NSScreen.main)?.visibleFrame ?? target
-        panel.setFrame(Self.fit(target,minimum:panel.minSize,in:bounds),display:true)
-        remember(panel)
+        guard let bounds = panel.probeDisplay ?? panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame else { return }
+        resizeInPlace(panel, to: NSSize(width: frame.width, height: height), in: bounds)
     }
 
     func restoreDefaultSize(of window: NSWindow) {
@@ -527,6 +576,7 @@ private final class FloatingPanel: NSPanel {
     var isProbe = false
     var probeDisplay: NSRect?
     var automaticSize = true
+    var deferredFit = false
     var measurement: NSSize?
     var initialLayout: Task<Void, Never>?
     var pendingFit: Task<Void, Never>?

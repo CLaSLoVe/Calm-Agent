@@ -1,46 +1,5 @@
 [
   {
-    "key": "calculator",
-    "surface": {
-      "actions": [
-        {
-          "code": "const invalid={answer:'—',context:'Check the expression, brackets and divisor'};\nfunction number(s){if(!s.trim()||!Number.isFinite(Number(s)))throw Error();return Number(s)}\nfunction fmt(n,p=10){if(!Number.isFinite(n))throw Error();return String(Number(n.toPrecision(p)))}\ntry {\nconst source=input.formula.trim().replaceAll('×','*').replaceAll('÷','/').replaceAll('−','-');\nif(source.length>256)return invalid;\nlet i=0;\nfunction take(token){\n  while(i<source.length && /\\s/.test(source[i]))i++;\n  if(source[i]!==token)return false;\n  i++;return true;\n}\nfunction factor(){\n  if(take('+'))return factor();\n  if(take('-'))return -factor();\n  let n;\n  if(take('(')){n=sum();if(!take(')'))throw Error()}\n  else{\n    const match=source.slice(i).match(/^(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?/);\n    if(!match)throw Error();\n    i+=match[0].length;n=number(match[0]);\n  }\n  if(take('%'))n/=100;\n  if(take('^'))n=Math.pow(n,factor());\n  if(!Number.isFinite(n))throw Error();\n  return n;\n}\nfunction product(){\n  let n=factor();\n  while(true){if(take('*'))n*=factor();else if(take('/'))n/=factor();else return n}\n}\nfunction sum(){\n  let n=product();\n  while(true){if(take('+'))n+=product();else if(take('-'))n-=product();else return n}\n}\nconst answer=fmt(sum(),12);\nif(i!==source.length)return invalid;\nreturn {answer,context:input.formula};\n} catch { return invalid; }",
-          "id": "calculate",
-          "kind": "code"
-        }
-      ],
-      "fields": [
-        "formula"
-      ],
-      "markup": {
-        "compactHTML": "<div class='calm-glance'><small class='calm-label' data-bind='title'></small><span><strong class='calm-value' data-bind='answer'></strong></span></div>",
-        "css": ".calm-form .form-details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.form-details>:only-child{grid-column:1/-1}.calm-form .form-details:empty,.calm-form .calm-fields:empty,.calm-form figure:not(:has(svg)){display:none}.calm-form>.calm-result .form-value{font-size:26px}.form-details .form-value{font-size:14px}.calm-form .preset-unit-suffix{font-size:12px;margin-left:3px;color:var(--muted)}.form-wide{grid-column:1/-1}.form-value{font-size:18px;font-weight:600;white-space:pre-wrap;overflow-wrap:anywhere;max-height:110px;overflow:auto;font-variant-numeric:tabular-nums}.everyday .calm-description:empty{display:none}.everyday>.calm-result{gap:6px}\n.everyday>.calm-result .form-value{font-size:34px;line-height:1.12;letter-spacing:-.7px}\n.everyday .calm-field:has(+ .calm-field:last-child select):first-child,.everyday .calm-field:has(select),.everyday .calm-field:last-child:nth-child(odd){grid-column:1/-1}\n.everyday .calm-field input{font-size:15px;font-variant-numeric:tabular-nums;min-height:36px}\n.everyday .choice-trigger{text-align:start}.everyday .calm-primary{min-width:88px}",
-        "height": 218,
-        "html": "<section class='calm-surface calm-form everyday'><div class='calm-result'><small class='calm-label'>Result</small><div><strong class='form-value' data-bind='answer'></strong></div><small class='calm-description' data-bind='context'></small></div><div class='calm-fields'><label class='calm-field'>Expression<input placeholder='(18 + 6) × 1.5' type='text' data-field='formula' aria-label=\"Expression\"></label></div><div class='calm-actions'><button class='calm-primary' data-action='calculate'>Calculate</button></div><div class='form-details' data-fold-long></div></section>"
-      },
-      "state": {
-        "answer": "—",
-        "context": "",
-        "formula": ""
-      },
-      "title": "Calculator",
-      "checks": [
-        {
-          "action": "calculate",
-          "input": {
-            "formula": "(18+6)×1.5"
-          },
-          "expected": {
-            "answer": "36"
-          }
-        }
-      ]
-    },
-    "symbol": "plus.forwardslash.minus",
-    "title": "Calculator",
-    "id": "d98265c3-8f76-5a87-ab45-6e94e3a6a315"
-  },
-  {
     "key": "units",
     "surface": {
       "actions": [
@@ -61,9 +20,9 @@
       ],
       "markup": {
         "compactHTML": "<div class='calm-glance'><small class='calm-label' data-bind='title'></small><span><strong class='calm-value' data-bind='answer'></strong></span></div>",
-        "css": ".calm-form .form-details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.form-details>:only-child{grid-column:1/-1}.calm-form .form-details:empty,.calm-form .calm-fields:empty,.calm-form figure:not(:has(svg)){display:none}.calm-form>.calm-result .form-value{font-size:26px}.form-details .form-value{font-size:14px}.calm-form .preset-unit-suffix{font-size:12px;margin-left:3px;color:var(--muted)}.form-wide{grid-column:1/-1}.form-value{font-size:18px;font-weight:600;white-space:pre-wrap;overflow-wrap:anywhere;max-height:110px;overflow:auto;font-variant-numeric:tabular-nums}.everyday .calm-description:empty{display:none}.everyday>.calm-result{gap:6px}\n.everyday>.calm-result .form-value{font-size:34px;line-height:1.12;letter-spacing:-.7px}\n.everyday .calm-field:has(+ .calm-field:last-child select):first-child,.everyday .calm-field:has(select),.everyday .calm-field:last-child:nth-child(odd){grid-column:1/-1}\n.everyday .calm-field input{font-size:15px;font-variant-numeric:tabular-nums;min-height:36px}\n.everyday .choice-trigger{text-align:start}.everyday .calm-primary{min-width:88px}",
-        "height": 218,
-        "html": "<section class='calm-surface calm-form everyday'><div class='calm-result'><small class='calm-label'>Converted</small><div><strong class='form-value' data-bind='answer'></strong></div><small class='calm-description' data-bind='context'></small></div><div class='calm-fields'><label class='calm-field'>Value<input type='number' step='any' data-field='amount' aria-label=\"Value\"></label><label class='calm-field'>Units<select data-field='pair' aria-label=\"Units\"><option value=\"km|mi\">km → mi</option><option value=\"mi|km\">mi → km</option><option value=\"m|ft\">m → ft</option><option value=\"ft|m\">ft → m</option><option value=\"cm|in\">cm → in</option><option value=\"in|cm\">in → cm</option><option value=\"kg|lb\">kg → lb</option><option value=\"lb|kg\">lb → kg</option><option value=\"g|oz\">g → oz</option><option value=\"oz|g\">oz → g</option><option value=\"°C|°F\">°C → °F</option><option value=\"°F|°C\">°F → °C</option><option value=\"L|US gal\">L → US gal</option><option value=\"US gal|L\">US gal → L</option><option value=\"km/h|mph\">km/h → mph</option><option value=\"mph|km/h\">mph → km/h</option><option value=\"kJ|kcal\">kJ → kcal</option><option value=\"kcal|kJ\">kcal → kJ</option><option value=\"m²|ft²\">m² → ft²</option><option value=\"ft²|m²\">ft² → m²</option></select></label></div><div class='calm-actions'><button class='calm-primary' data-action='calculate'>Convert</button><button class='calm-secondary' data-action='reverse'>Reverse</button></div><div class='form-details' data-fold-long></div></section>"
+        "css": ".instrument{--dye:color-mix(in srgb,var(--color) 58%,var(--ink));--wash:color-mix(in srgb,var(--color) 13%,transparent);font-variant-numeric:tabular-nums;display:grid;gap:14px;align-content:start}\n.instrument header{display:grid;align-content:center;min-height:110px;gap:4px;container-type:inline-size;grid-template-columns:minmax(0,1fr) 56px;grid-template-rows:auto minmax(46px,auto) auto;position:relative;isolation:isolate;border-radius:15px;padding:13px 16px;background:linear-gradient(110deg,var(--wash),color-mix(in srgb,var(--color) 5%,transparent))}\n.instrument header>svg{position:absolute;z-index:-1;right:10px;top:12px;width:60px;height:60px;color:var(--dye)}\n.instrument header small{color:var(--dye);font:600 11px -apple-system}\n.instrument output{grid-area:2/1;align-self:center;font-size:clamp(16px,calc((100cqi - 60px) * 1.48 / var(--characters,1)),40px);font-weight:600;line-height:1.1;letter-spacing:-.035em;min-height:1.1em;overflow-wrap:anywhere}\n.instrument header span{grid-column:1/-1;overflow-wrap:anywhere;font-size:11px;color:color-mix(in srgb,var(--ink) 74%,transparent);line-height:15px;min-height:15px}\n.instrument .fields{display:grid;grid-template-columns:0.8fr 1.3fr;gap:10px}\n.instrument label{display:grid;gap:4px;color:var(--muted);font:500 11px -apple-system}\n.instrument :is(input,select){font-size:14px;font-weight:500;font-variant-numeric:tabular-nums;border-radius:10px;min-height:36px;background:light-dark(#ffffffb8,#ffffff0f);box-shadow:inset 0 0 0 1px var(--line)}\n.instrument input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none}\n.instrument footer{display:flex;gap:8px}.instrument button{border-radius:11px;font-weight:600;min-height:36px;flex:auto}\n.instrument button:first-child{color:light-dark(#fff,#191929);background:light-dark(color-mix(in srgb,var(--color) 58%,#262339),color-mix(in srgb,var(--color) 65%,white))}\n.instrument button:hover{box-shadow:inset 0 0 0 50px #83839833}\n@media(min-width:510px){.instrument{grid-template-columns:1fr 1.1fr;gap:12px 18px}.instrument header{grid-row:span 2}.instrument footer{grid-column:2}}\n.instrument button+button{flex:0 0 35%;background:var(--wash);color:var(--dye)}\n.instrument select{appearance:none;height:36px;padding:0 24px 0 11px}\n.instrument label:has(select){position:relative}\n.instrument label:has(select):after{content:'';pointer-events:none;position:absolute;right:12px;bottom:16px;width:5px;height:5px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}",
+        "height": 258,
+        "html": "<section class=\"instrument\" style=\"--color:#6994e7\"><header><svg viewBox=\"0 0 80 80\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><g transform=\"rotate(-32 44 36)\"><rect x=\"6\" y=\"26\" width=\"70\" height=\"26\" rx=\"5\" fill=\"currentColor\" opacity=\".17\"/><path d=\"M12 27v11m6-11v5m6-5v5m6-5v5m6-5v11m6-11v5m6-5v5m6-5v5m6-5v11m6-11v5\" /></g></svg><small>Converted</small><output data-bind=\"answer\" aria-live=\"polite\"></output><span data-bind=\"context\"></span></header><div class=\"fields\"><label>Value<input type='number' data-enter='calculate' step='any' data-field='amount' aria-label=\"Value\"></label><label>Units<select data-field='pair' aria-label=\"Units\"><option value=\"km|mi\">km → mi</option><option value=\"mi|km\">mi → km</option><option value=\"m|ft\">m → ft</option><option value=\"ft|m\">ft → m</option><option value=\"cm|in\">cm → in</option><option value=\"in|cm\">in → cm</option><option value=\"kg|lb\">kg → lb</option><option value=\"lb|kg\">lb → kg</option><option value=\"g|oz\">g → oz</option><option value=\"oz|g\">oz → g</option><option value=\"°C|°F\">°C → °F</option><option value=\"°F|°C\">°F → °C</option><option value=\"L|US gal\">L → US gal</option><option value=\"US gal|L\">US gal → L</option><option value=\"km/h|mph\">km/h → mph</option><option value=\"mph|km/h\">mph → km/h</option><option value=\"kJ|kcal\">kJ → kcal</option><option value=\"kcal|kJ\">kcal → kJ</option><option value=\"m²|ft²\">m² → ft²</option><option value=\"ft²|m²\">ft² → m²</option></select></label></div><footer><button data-action=\"calculate\">Convert</button><button data-action=\"reverse\">⇄ Reverse</button></footer></section>"
       },
       "state": {
         "amount": "1",
@@ -97,7 +56,8 @@
     },
     "symbol": "arrow.left.arrow.right",
     "title": "Unit converter",
-    "id": "2d253ef0-c9d7-56c1-8dcb-cdcd7fd739c8"
+    "id": "2d253ef0-c9d7-56c1-8dcb-cdcd7fd739c8",
+    "coverHue": 217
   },
   {
     "key": "percent",
@@ -116,9 +76,9 @@
       ],
       "markup": {
         "compactHTML": "<div class='calm-glance'><small class='calm-label' data-bind='title'></small><span><strong class='calm-value' data-bind='answer'></strong></span></div>",
-        "css": ".calm-form .form-details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.form-details>:only-child{grid-column:1/-1}.calm-form .form-details:empty,.calm-form .calm-fields:empty,.calm-form figure:not(:has(svg)){display:none}.calm-form>.calm-result .form-value{font-size:26px}.form-details .form-value{font-size:14px}.calm-form .preset-unit-suffix{font-size:12px;margin-left:3px;color:var(--muted)}.form-wide{grid-column:1/-1}.form-value{font-size:18px;font-weight:600;white-space:pre-wrap;overflow-wrap:anywhere;max-height:110px;overflow:auto;font-variant-numeric:tabular-nums}.everyday .calm-description:empty{display:none}.everyday>.calm-result{gap:6px}\n.everyday>.calm-result .form-value{font-size:34px;line-height:1.12;letter-spacing:-.7px}\n.everyday .calm-field:has(+ .calm-field:last-child select):first-child,.everyday .calm-field:has(select),.everyday .calm-field:last-child:nth-child(odd){grid-column:1/-1}\n.everyday .calm-field input{font-size:15px;font-variant-numeric:tabular-nums;min-height:36px}\n.everyday .choice-trigger{text-align:start}.everyday .calm-primary{min-width:88px}",
-        "height": 282,
-        "html": "<section class='calm-surface calm-form everyday'><div class='calm-result'><small class='calm-label'>Result</small><div><strong class='form-value' data-bind='answer'></strong></div><small class='calm-description' data-bind='context'></small></div><div class='calm-fields'><label class='calm-field'>Base<input type='number' step='any' data-field='base' aria-label=\"Base\"></label><label class='calm-field'>Value or %<input type='number' step='any' data-field='value' aria-label=\"Value or %\"></label><label class='calm-field'>Operation<select data-field='mode' aria-label=\"Operation\"><option value=\"off\">Discount by %</option><option value=\"add\">Increase by %</option><option value=\"part\">Find % of base</option><option value=\"change\">Change to new value</option></select></label></div><div class='calm-actions'><button class='calm-primary' data-action='calculate'>Calculate</button></div><div class='form-details' data-fold-long></div></section>"
+        "css": ".instrument{--dye:color-mix(in srgb,var(--color) 58%,var(--ink));--wash:color-mix(in srgb,var(--color) 13%,transparent);font-variant-numeric:tabular-nums;display:grid;gap:14px;align-content:start}\n.instrument header{display:grid;align-content:center;min-height:110px;gap:4px;container-type:inline-size;grid-template-columns:minmax(0,1fr) 56px;grid-template-rows:auto minmax(46px,auto) auto;position:relative;isolation:isolate;border-radius:15px;padding:13px 16px;background:linear-gradient(110deg,var(--wash),color-mix(in srgb,var(--color) 5%,transparent))}\n.instrument header>svg{position:absolute;z-index:-1;right:10px;top:12px;width:60px;height:60px;color:var(--dye)}\n.instrument header small{color:var(--dye);font:600 11px -apple-system}\n.instrument output{grid-area:2/1;align-self:center;font-size:clamp(16px,calc((100cqi - 60px) * 1.48 / var(--characters,1)),40px);font-weight:600;line-height:1.1;letter-spacing:-.035em;min-height:1.1em;overflow-wrap:anywhere}\n.instrument header span{grid-column:1/-1;overflow-wrap:anywhere;font-size:11px;color:color-mix(in srgb,var(--ink) 74%,transparent);line-height:15px;min-height:15px}\n.instrument .fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}\n.instrument label{display:grid;gap:4px;color:var(--muted);font:500 11px -apple-system}\n.instrument :is(input,select){font-size:14px;font-weight:500;font-variant-numeric:tabular-nums;border-radius:10px;min-height:36px;background:light-dark(#ffffffb8,#ffffff0f);box-shadow:inset 0 0 0 1px var(--line)}\n.instrument input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none}\n.instrument footer{display:flex;gap:8px}.instrument button{border-radius:11px;font-weight:600;min-height:36px;flex:auto}\n.instrument button:first-child{color:light-dark(#fff,#191929);background:light-dark(color-mix(in srgb,var(--color) 58%,#262339),color-mix(in srgb,var(--color) 65%,white))}\n.instrument button:hover{box-shadow:inset 0 0 0 50px #83839833}\n@media(min-width:510px){.instrument{grid-template-columns:1fr 1.1fr;gap:12px 18px}.instrument header{grid-row:span 2}.instrument footer{grid-column:2}}\n.instrument label:last-child{grid-column:1/-1;grid-row:1}\n.instrument select{appearance:none;height:36px;padding:0 24px 0 11px}\n.instrument label:has(select){position:relative}\n.instrument label:has(select):after{content:'';pointer-events:none;position:absolute;right:12px;bottom:16px;width:5px;height:5px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}",
+        "height": 320,
+        "html": "<section class=\"instrument\" style=\"--color:#c96f98\"><header><svg viewBox=\"0 0 80 80\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"40\" cy=\"40\" r=\"31\" fill=\"currentColor\" opacity=\".08\"/><g stroke-width=\"4\"><path d=\"M27 59L53 21\"/><circle cx=\"28\" cy=\"28\" r=\"7\"/><circle cx=\"52\" cy=\"52\" r=\"7\"/></g></svg><small>Result</small><output data-bind=\"answer\" aria-live=\"polite\"></output><span data-bind=\"context\"></span></header><div class=\"fields\"><label>Base<input type='number' data-enter='calculate' step='any' data-field='base' aria-label=\"Base\"></label><label>Value or %<input type='number' data-enter='calculate' step='any' data-field='value' aria-label=\"Value or %\"></label><label>Operation<select data-field='mode' aria-label=\"Operation\"><option value=\"off\">Discount by %</option><option value=\"add\">Increase by %</option><option value=\"part\">Find % of base</option><option value=\"change\">Change to new value</option></select></label></div><footer><button data-action=\"calculate\">Calculate</button></footer></section>"
       },
       "state": {
         "answer": "—",
@@ -144,7 +104,8 @@
     },
     "symbol": "percent",
     "title": "Percentage",
-    "id": "c24d8f41-52ee-591c-addc-691e3a34b067"
+    "id": "c24d8f41-52ee-591c-addc-691e3a34b067",
+    "coverHue": 335
   },
   {
     "key": "split",
@@ -163,9 +124,9 @@
       ],
       "markup": {
         "compactHTML": "<div class='calm-glance'><small class='calm-label' data-bind='title'></small><span><strong class='calm-value' data-bind='answer'></strong></span></div>",
-        "css": ".calm-form .form-details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.form-details>:only-child{grid-column:1/-1}.calm-form .form-details:empty,.calm-form .calm-fields:empty,.calm-form figure:not(:has(svg)){display:none}.calm-form>.calm-result .form-value{font-size:26px}.form-details .form-value{font-size:14px}.calm-form .preset-unit-suffix{font-size:12px;margin-left:3px;color:var(--muted)}.form-wide{grid-column:1/-1}.form-value{font-size:18px;font-weight:600;white-space:pre-wrap;overflow-wrap:anywhere;max-height:110px;overflow:auto;font-variant-numeric:tabular-nums}.everyday .calm-description:empty{display:none}.everyday>.calm-result{gap:6px}\n.everyday>.calm-result .form-value{font-size:34px;line-height:1.12;letter-spacing:-.7px}\n.everyday .calm-field:has(+ .calm-field:last-child select):first-child,.everyday .calm-field:has(select),.everyday .calm-field:last-child:nth-child(odd){grid-column:1/-1}\n.everyday .calm-field input{font-size:15px;font-variant-numeric:tabular-nums;min-height:36px}\n.everyday .choice-trigger{text-align:start}.everyday .calm-primary{min-width:88px}",
-        "height": 282,
-        "html": "<section class='calm-surface calm-form everyday'><div class='calm-result'><small class='calm-label'>Per person</small><div><strong class='form-value' data-bind='answer'></strong></div><small class='calm-description' data-bind='context'></small></div><div class='calm-fields'><label class='calm-field'>Bill<input type='number' step='any' data-field='bill' aria-label=\"Bill\"></label><label class='calm-field'>People<input type='number' step='any' data-field='people' aria-label=\"People\"></label><label class='calm-field'>Service %<input type='number' step='any' data-field='tip' aria-label=\"Service %\"></label></div><div class='calm-actions'><button class='calm-primary' data-action='calculate'>Split</button></div><div class='form-details' data-fold-long></div></section>"
+        "css": ".instrument{--dye:color-mix(in srgb,var(--color) 58%,var(--ink));--wash:color-mix(in srgb,var(--color) 13%,transparent);font-variant-numeric:tabular-nums;display:grid;gap:14px;align-content:start}\n.instrument header{display:grid;align-content:center;min-height:110px;gap:4px;container-type:inline-size;grid-template-columns:minmax(0,1fr) 56px;grid-template-rows:auto minmax(46px,auto) auto;position:relative;isolation:isolate;border-radius:15px;padding:13px 16px;background:linear-gradient(110deg,var(--wash),color-mix(in srgb,var(--color) 5%,transparent))}\n.instrument header>svg{position:absolute;z-index:-1;right:10px;top:12px;width:60px;height:60px;color:var(--dye)}\n.instrument header small{color:var(--dye);font:600 11px -apple-system}\n.instrument output{grid-area:2/1;align-self:center;font-size:clamp(16px,calc((100cqi - 60px) * 1.48 / var(--characters,1)),40px);font-weight:600;line-height:1.1;letter-spacing:-.035em;min-height:1.1em;overflow-wrap:anywhere}\n.instrument header span{grid-column:1/-1;overflow-wrap:anywhere;font-size:11px;color:color-mix(in srgb,var(--ink) 74%,transparent);line-height:15px;min-height:15px}\n.instrument .fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}\n.instrument label{display:grid;gap:4px;color:var(--muted);font:500 11px -apple-system}\n.instrument :is(input,select){font-size:14px;font-weight:500;font-variant-numeric:tabular-nums;border-radius:10px;min-height:36px;background:light-dark(#ffffffb8,#ffffff0f);box-shadow:inset 0 0 0 1px var(--line)}\n.instrument input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none}\n.instrument footer{display:flex;gap:8px}.instrument button{border-radius:11px;font-weight:600;min-height:36px;flex:auto}\n.instrument button:first-child{color:light-dark(#fff,#191929);background:light-dark(color-mix(in srgb,var(--color) 58%,#262339),color-mix(in srgb,var(--color) 65%,white))}\n.instrument button:hover{box-shadow:inset 0 0 0 50px #83839833}\n@media(min-width:510px){.instrument{grid-template-columns:1fr 1.1fr;gap:12px 18px}.instrument header{grid-row:span 2}.instrument footer{grid-column:2}}\n.instrument .fields{grid-template-columns:1.28fr 1fr 1fr}.instrument header{border-bottom:1px dashed color-mix(in srgb,var(--color) 50%,transparent);border-radius:15px 15px 5px 5px}",
+        "height": 258,
+        "html": "<section class=\"instrument\" style=\"--color:#399f85\"><header><svg viewBox=\"0 0 80 80\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"40\" cy=\"40\" r=\"27\" fill=\"currentColor\" opacity=\".1\"/><path d=\"M40 13v27l23 14A27 27 0 0 0 40 13Z\" fill=\"currentColor\" opacity=\".42\"/><path d=\"M40 13v27L17 54m23-14 23 14\"/><circle cx=\"40\" cy=\"40\" r=\"27\"/></svg><small>Per person</small><output data-bind=\"answer\" aria-live=\"polite\"></output><span data-bind=\"context\"></span></header><div class=\"fields\"><label>Bill<input type='number' data-enter='calculate' step='any' data-field='bill' aria-label=\"Bill\"></label><label>People<input type='number' data-enter='calculate' step='any' data-field='people' aria-label=\"People\"></label><label>Service %<input type='number' data-enter='calculate' step='any' data-field='tip' aria-label=\"Service %\"></label></div><footer><button data-action=\"calculate\">Split bill</button></footer></section>"
       },
       "state": {
         "answer": "—",
@@ -191,7 +152,8 @@
     },
     "symbol": "person.2",
     "title": "Split bill",
-    "id": "0ff8f0d5-013d-5a7a-9e18-b199204ed964"
+    "id": "0ff8f0d5-013d-5a7a-9e18-b199204ed964",
+    "coverHue": 164
   },
   {
     "key": "dates",
@@ -209,9 +171,9 @@
       ],
       "markup": {
         "compactHTML": "<div class='calm-glance'><small class='calm-label' data-bind='title'></small><span><strong class='calm-value' data-bind='answer'></strong></span></div>",
-        "css": ".calm-form .form-details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.form-details>:only-child{grid-column:1/-1}.calm-form .form-details:empty,.calm-form .calm-fields:empty,.calm-form figure:not(:has(svg)){display:none}.calm-form>.calm-result .form-value{font-size:26px}.form-details .form-value{font-size:14px}.calm-form .preset-unit-suffix{font-size:12px;margin-left:3px;color:var(--muted)}.form-wide{grid-column:1/-1}.form-value{font-size:18px;font-weight:600;white-space:pre-wrap;overflow-wrap:anywhere;max-height:110px;overflow:auto;font-variant-numeric:tabular-nums}.everyday .calm-description:empty{display:none}.everyday>.calm-result{gap:6px}\n.everyday>.calm-result .form-value{font-size:34px;line-height:1.12;letter-spacing:-.7px}\n.everyday .calm-field:has(+ .calm-field:last-child select):first-child,.everyday .calm-field:has(select),.everyday .calm-field:last-child:nth-child(odd){grid-column:1/-1}\n.everyday .calm-field input{font-size:15px;font-variant-numeric:tabular-nums;min-height:36px}\n.everyday .choice-trigger{text-align:start}.everyday .calm-primary{min-width:88px}",
-        "height": 218,
-        "html": "<section class='calm-surface calm-form everyday'><div class='calm-result'><small class='calm-label'>Time between dates</small><div><strong class='form-value' data-bind='answer'></strong></div><small class='calm-description' data-bind='context'></small></div><div class='calm-fields'><label class='calm-field'>Start date<input type='date' data-field='startDay' aria-label=\"Start date\"></label><label class='calm-field'>End date<input type='date' data-field='endDay' aria-label=\"End date\"></label></div><div class='calm-actions'><button class='calm-primary' data-action='calculate'>Calculate</button></div><div class='form-details' data-fold-long></div></section>"
+        "css": ".instrument{--dye:color-mix(in srgb,var(--color) 58%,var(--ink));--wash:color-mix(in srgb,var(--color) 13%,transparent);font-variant-numeric:tabular-nums;display:grid;gap:14px;align-content:start}\n.instrument header{display:grid;align-content:center;min-height:110px;gap:4px;container-type:inline-size;grid-template-columns:minmax(0,1fr) 56px;grid-template-rows:auto minmax(46px,auto) auto;position:relative;isolation:isolate;border-radius:15px;padding:13px 16px;background:linear-gradient(110deg,var(--wash),color-mix(in srgb,var(--color) 5%,transparent))}\n.instrument header>svg{position:absolute;z-index:-1;right:10px;top:12px;width:60px;height:60px;color:var(--dye)}\n.instrument header small{color:var(--dye);font:600 11px -apple-system}\n.instrument output{grid-area:2/1;align-self:center;font-size:clamp(16px,calc((100cqi - 60px) * 1.48 / var(--characters,1)),40px);font-weight:600;line-height:1.1;letter-spacing:-.035em;min-height:1.1em;overflow-wrap:anywhere}\n.instrument header span{grid-column:1/-1;overflow-wrap:anywhere;font-size:11px;color:color-mix(in srgb,var(--ink) 74%,transparent);line-height:15px;min-height:15px}\n.instrument .fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}\n.instrument label{display:grid;gap:4px;color:var(--muted);font:500 11px -apple-system}\n.instrument :is(input,select){font-size:14px;font-weight:500;font-variant-numeric:tabular-nums;border-radius:10px;min-height:36px;background:light-dark(#ffffffb8,#ffffff0f);box-shadow:inset 0 0 0 1px var(--line)}\n.instrument input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none}\n.instrument footer{display:flex;gap:8px}.instrument button{border-radius:11px;font-weight:600;min-height:36px;flex:auto}\n.instrument button:first-child{color:light-dark(#fff,#191929);background:light-dark(color-mix(in srgb,var(--color) 58%,#262339),color-mix(in srgb,var(--color) 65%,white))}\n.instrument button:hover{box-shadow:inset 0 0 0 50px #83839833}\n@media(min-width:510px){.instrument{grid-template-columns:1fr 1.1fr;gap:12px 18px}.instrument header{grid-row:span 2}.instrument footer{grid-column:2}}\n.instrument input{padding:6px 4px;font-size:12px}.instrument label{position:relative}.instrument label:before{content:'';position:absolute;right:2px;top:3px;border-radius:50%;width:6px;height:6px;background:var(--dye)}.instrument label:first-child:before{background:var(--color)}",
+        "height": 258,
+        "html": "<section class=\"instrument\" style=\"--color:#dd7c69\"><header><svg viewBox=\"0 0 80 80\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"9\" y=\"16\" width=\"62\" height=\"48\" rx=\"10\" fill=\"currentColor\" opacity=\".1\"/><path d=\"M9 31h62M25 11v12M55 11v12\"/><path d=\"M19 47h41\" stroke-dasharray=\"2 4\"/><circle cx=\"20\" cy=\"47\" r=\"4\" fill=\"currentColor\"/><circle cx=\"60\" cy=\"47\" r=\"4\" fill=\"currentColor\"/></svg><small>Time between dates</small><output data-bind=\"answer\" aria-live=\"polite\"></output><span data-bind=\"context\"></span></header><div class=\"fields\"><label>Start date<input type='date' data-enter='calculate' data-field='startDay' aria-label=\"Start date\"></label><label>End date<input type='date' data-enter='calculate' data-field='endDay' aria-label=\"End date\"></label></div><footer><button data-action=\"calculate\">Count days</button></footer></section>"
       },
       "state": {
         "answer": "—",
@@ -239,7 +201,8 @@
       "startDay",
       "endDay"
     ],
-    "id": "2cab7620-a00c-5820-8734-59e39b66ad25"
+    "id": "2cab7620-a00c-5820-8734-59e39b66ad25",
+    "coverHue": 8
   },
   {
     "key": "pace",
@@ -258,9 +221,9 @@
       ],
       "markup": {
         "compactHTML": "<div class='calm-glance'><small class='calm-label' data-bind='title'></small><span><strong class='calm-value' data-bind='answer'></strong></span></div>",
-        "css": ".calm-form .form-details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.form-details>:only-child{grid-column:1/-1}.calm-form .form-details:empty,.calm-form .calm-fields:empty,.calm-form figure:not(:has(svg)){display:none}.calm-form>.calm-result .form-value{font-size:26px}.form-details .form-value{font-size:14px}.calm-form .preset-unit-suffix{font-size:12px;margin-left:3px;color:var(--muted)}.form-wide{grid-column:1/-1}.form-value{font-size:18px;font-weight:600;white-space:pre-wrap;overflow-wrap:anywhere;max-height:110px;overflow:auto;font-variant-numeric:tabular-nums}.everyday .calm-description:empty{display:none}.everyday>.calm-result{gap:6px}\n.everyday>.calm-result .form-value{font-size:34px;line-height:1.12;letter-spacing:-.7px}\n.everyday .calm-field:has(+ .calm-field:last-child select):first-child,.everyday .calm-field:has(select),.everyday .calm-field:last-child:nth-child(odd){grid-column:1/-1}\n.everyday .calm-field input{font-size:15px;font-variant-numeric:tabular-nums;min-height:36px}\n.everyday .choice-trigger{text-align:start}.everyday .calm-primary{min-width:88px}",
-        "height": 282,
-        "html": "<section class='calm-surface calm-form everyday'><div class='calm-result'><small class='calm-label'>Pace per km</small><div><strong class='form-value' data-bind='answer'></strong></div><small class='calm-description' data-bind='context'></small></div><div class='calm-fields'><label class='calm-field'>Distance (km)<input type='number' step='any' data-field='distance' aria-label=\"Distance (km)\"></label><label class='calm-field'>Minutes<input type='number' step='any' data-field='minutes' aria-label=\"Minutes\"></label><label class='calm-field'>Seconds<input type='number' step='any' data-field='seconds' aria-label=\"Seconds\"></label></div><div class='calm-actions'><button class='calm-primary' data-action='calculate'>Calculate</button></div><div class='form-details' data-fold-long></div></section>"
+        "css": ".instrument{--dye:color-mix(in srgb,var(--color) 58%,var(--ink));--wash:color-mix(in srgb,var(--color) 13%,transparent);font-variant-numeric:tabular-nums;display:grid;gap:14px;align-content:start}\n.instrument header{display:grid;align-content:center;min-height:110px;gap:4px;container-type:inline-size;grid-template-columns:minmax(0,1fr) 56px;grid-template-rows:auto minmax(46px,auto) auto;position:relative;isolation:isolate;border-radius:15px;padding:13px 16px;background:linear-gradient(110deg,var(--wash),color-mix(in srgb,var(--color) 5%,transparent))}\n.instrument header>svg{position:absolute;z-index:-1;right:10px;top:12px;width:60px;height:60px;color:var(--dye)}\n.instrument header small{color:var(--dye);font:600 11px -apple-system}\n.instrument output{grid-area:2/1;align-self:center;font-size:clamp(16px,calc((100cqi - 60px) * 1.48 / var(--characters,1)),40px);font-weight:600;line-height:1.1;letter-spacing:-.035em;min-height:1.1em;overflow-wrap:anywhere}\n.instrument header span{grid-column:1/-1;overflow-wrap:anywhere;font-size:11px;color:color-mix(in srgb,var(--ink) 74%,transparent);line-height:15px;min-height:15px}\n.instrument .fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}\n.instrument label{display:grid;gap:4px;color:var(--muted);font:500 11px -apple-system}\n.instrument :is(input,select){font-size:14px;font-weight:500;font-variant-numeric:tabular-nums;border-radius:10px;min-height:36px;background:light-dark(#ffffffb8,#ffffff0f);box-shadow:inset 0 0 0 1px var(--line)}\n.instrument input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none}\n.instrument footer{display:flex;gap:8px}.instrument button{border-radius:11px;font-weight:600;min-height:36px;flex:auto}\n.instrument button:first-child{color:light-dark(#fff,#191929);background:light-dark(color-mix(in srgb,var(--color) 58%,#262339),color-mix(in srgb,var(--color) 65%,white))}\n.instrument button:hover{box-shadow:inset 0 0 0 50px #83839833}\n@media(min-width:510px){.instrument{grid-template-columns:1fr 1.1fr;gap:12px 18px}.instrument header{grid-row:span 2}.instrument footer{grid-column:2}}\n.instrument .fields{grid-template-columns:1.2fr 1fr 1fr}.instrument output{letter-spacing:-.02em}",
+        "height": 258,
+        "html": "<section class=\"instrument\" style=\"--color:#e48657\"><header><svg viewBox=\"0 0 80 80\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3 66L25 39 35 46 56 18 77 66Z\" fill=\"currentColor\" opacity=\".09\"/><path d=\"M4 64L25 39 35 46 56 18 77 64M56 19V6l14 5-14 4\"/><path d=\"M9 64Q56 61 41 52T54 31\" stroke-dasharray=\"2 4\"/></svg><small>Pace per km</small><output data-bind=\"answer\" aria-live=\"polite\"></output><span data-bind=\"context\"></span></header><div class=\"fields\"><label>Distance · km<input type='number' data-enter='calculate' step='any' data-field='distance' aria-label=\"Distance (km)\"></label><label>Minutes<input type='number' data-enter='calculate' step='any' data-field='minutes' aria-label=\"Minutes\"></label><label>Seconds<input type='number' data-enter='calculate' step='any' data-field='seconds' aria-label=\"Seconds\"></label></div><footer><button data-action=\"calculate\">Find pace</button></footer></section>"
       },
       "state": {
         "answer": "—",
@@ -286,7 +249,8 @@
     },
     "symbol": "figure.run",
     "title": "Running pace",
-    "id": "ec7a83ae-680b-54ff-8f4f-56327139707c"
+    "id": "ec7a83ae-680b-54ff-8f4f-56327139707c",
+    "coverHue": 17
   },
   {
     "key": "counter",
@@ -316,9 +280,9 @@
       },
       "markup": {
         "compactHTML": "<div class='calm-glance'><small class='calm-label' data-bind='title'></small><span><strong class='calm-value' data-bind='total'></strong></span></div>",
-        "css": ".tally .calm-value{font-size:42px}.tally-unit{font-size:16px;color:var(--muted)}.tally .calm-actions{gap:6px}",
-        "height": 156,
-        "html": "<section class='calm-surface tally'>\n  <div class='calm-result'><small class='calm-label'>Running total</small>\n    <div><strong class='calm-value' data-bind='total'></strong><span class='tally-unit raw-value-unit'></span></div></div>\n  <div class='calm-actions'><button class='calm-primary' data-action='add'>Add one</button>\n    <button class='calm-secondary' data-action='adjust'>Subtract one</button>\n    <button class='calm-secondary' data-action='zero'>Reset</button></div>\n</section>"
+        "css": ".counter{--dial:light-dark(#5d66a8,#a1adff);display:grid;gap:14px;justify-items:center;align-content:center;padding-block:4px}\n.counter header{width:200px;height:100px;display:grid;position:relative;justify-items:center;align-items:end;isolation:isolate}\n.counter svg{position:absolute;inset:0;width:100%;color:var(--dial);opacity:.52}\n.counter output{font:600 clamp(17px,calc(210px / var(--characters,1)),50px)/1.05 ui-rounded,-apple-system;letter-spacing:-.03em;font-variant-numeric:tabular-nums}\n.counter output:after{content:'';position:absolute;width:5px;height:13px;left:97.5px;top:8px;background:var(--dial);border-radius:4px;transform-origin:50% 88px;transform:rotate(calc(-90deg + mod(var(--reading,0),31) * 6deg));transition:transform .16s ease-out}\n.counter>div{display:grid;grid-template-columns:58px 86px 58px;gap:8px;align-items:center}\n.counter button{height:48px;background:light-dark(#e2e6fc,#3c415b);font:500 26px/1 ui-rounded,-apple-system;border-radius:16px}\n.counter button:last-child{color:white;background:#646fb5}.counter button:nth-child(2){font:500 12px -apple-system;color:var(--muted);background:transparent}\n.counter button:hover{box-shadow:inset 0 0 0 80px #8587c42c}",
+        "height": 194,
+        "html": "<section class=\"counter\"><header><svg viewBox=\"0 0 200 100\" stroke=\"currentColor\" stroke-linecap=\"round\" aria-hidden=\"true\"><path transform=\"rotate(-90 100 96)\" d=\"M100 10v11\" stroke-width=\"2.6\"/><path transform=\"rotate(-84 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(-78 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(-72 100 96)\" d=\"M100 10v11\" stroke-width=\"2.6\"/><path transform=\"rotate(-66 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(-60 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(-54 100 96)\" d=\"M100 10v11\" stroke-width=\"2.6\"/><path transform=\"rotate(-48 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(-42 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(-36 100 96)\" d=\"M100 10v11\" stroke-width=\"2.6\"/><path transform=\"rotate(-30 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(-24 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(-18 100 96)\" d=\"M100 10v11\" stroke-width=\"2.6\"/><path transform=\"rotate(-12 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(-6 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(0 100 96)\" d=\"M100 10v11\" stroke-width=\"2.6\"/><path transform=\"rotate(6 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(12 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(18 100 96)\" d=\"M100 10v11\" stroke-width=\"2.6\"/><path transform=\"rotate(24 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(30 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(36 100 96)\" d=\"M100 10v11\" stroke-width=\"2.6\"/><path transform=\"rotate(42 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(48 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(54 100 96)\" d=\"M100 10v11\" stroke-width=\"2.6\"/><path transform=\"rotate(60 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(66 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(72 100 96)\" d=\"M100 10v11\" stroke-width=\"2.6\"/><path transform=\"rotate(78 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(84 100 96)\" d=\"M100 10v5\" stroke-width=\"1.3\"/><path transform=\"rotate(90 100 96)\" d=\"M100 10v11\" stroke-width=\"2.6\"/></svg><output data-bind=\"total\" aria-live=\"polite\"></output></header><div><button data-action=\"adjust\" aria-label=\"Subtract one\">−</button><button data-action=\"zero\">Reset</button><button data-action=\"add\" aria-label=\"Add one\">+</button></div></section>"
       },
       "state": {
         "total": "0"
@@ -350,7 +314,8 @@
     },
     "symbol": "number",
     "title": "Counter",
-    "id": "0dec8fe8-980b-5fde-b44c-30a92342ad27"
+    "id": "0dec8fe8-980b-5fde-b44c-30a92342ad27",
+    "coverHue": 228
   },
   {
     "key": "water",
@@ -375,9 +340,9 @@
       },
       "markup": {
         "compactHTML": "<div class='calm-glance'><small class='calm-label' data-bind='title'></small><span><strong class='calm-value' data-bind='total'></strong> mL</span></div>",
-        "css": ".tally .calm-value{font-size:42px}.tally-unit{font-size:16px;color:var(--muted)}.tally .calm-actions{gap:6px}",
-        "height": 156,
-        "html": "<section class='calm-surface tally'>\n  <div class='calm-result'><small class='calm-label'>Water today</small>\n    <div><strong class='calm-value' data-bind='total'></strong><span class='tally-unit raw-value-unit'> mL</span></div></div>\n  <div class='calm-actions'><button class='calm-primary' data-action='add'>Add a glass +250</button>\n    <button class='calm-secondary' data-action='adjust'>Half glass +125</button>\n    </div>\n</section>"
+        "css": ".hydration{--aqua:light-dark(#1d728c,#8bdff5);display:grid;gap:12px}\n.hydration header{display:flex;justify-content:space-between;align-items:center;padding:14px 20px;border-radius:16px;background:linear-gradient(130deg,#73d8de20,#78bef536)}\n.hydration small{font-size:12px;color:var(--aqua);font-weight:550}\n.hydration strong{display:block;font:600 clamp(32px,11vw,44px)/1.3 ui-rounded,-apple-system;font-variant-numeric:tabular-nums;letter-spacing:-.04em}\n.hydration strong small{letter-spacing:0;font-size:16px}\n.glass{position:relative;flex:none;width:61px;height:86px;border:2px solid light-dark(#94cadf,#93d4eb);border-radius:5px 5px 21px 21px;background:#ffffff3a;overflow:hidden;box-shadow:inset 3px 0 0 #ffffff4a}\n.glass output{position:absolute;inset:auto 0 0;height:clamp(0%,calc(var(--reading,0) * .05%),100%);background:linear-gradient(#67d1e9,#518fde);font-size:0;transition:height .22s ease-out}\n.glass output{overflow:hidden}.glass output:before{content:'';position:absolute;inset:-2px 0 auto;height:6px;background:#a2edf3;border-radius:50%}\n.glass span{position:absolute;inset:2px 3px 11px auto;width:9px;background:repeating-linear-gradient(#2868847a 0 1.5px,transparent 1.5px 10px)}\n.glass:after{content:'2 L';position:absolute;top:3px;left:5px;color:light-dark(#276080,#e8faff);font-size:10px}\n.hydration footer{display:grid;grid-template-columns:1fr 1fr;gap:9px}\n.hydration button{font-weight:600;height:39px;background:#73cbe32b;color:var(--aqua);border-radius:12px}\n.hydration button:last-child{background:light-dark(#287f9e,#91def1);color:light-dark(white,#14394c)}\n.hydration button:hover{box-shadow:inset 0 0 0 50px #2c667433}",
+        "height": 192,
+        "html": "<section class=\"hydration\"><header><div><small>Water today</small><strong><span data-bind=\"total\"></span> <small class=\"raw-value-unit\">mL</small></strong></div><div class=\"glass\" aria-hidden=\"true\"><output data-bind=\"total\"></output><span></span></div></header><footer><button data-action=\"adjust\">+125 mL</button><button data-action=\"add\">+250 mL</button></footer></section>"
       },
       "state": {
         "total": "0"
@@ -402,7 +367,8 @@
     },
     "symbol": "drop",
     "title": "Water log",
-    "id": "e28b214f-1c0f-599e-9d3b-d171215fee34"
+    "id": "e28b214f-1c0f-599e-9d3b-d171215fee34",
+    "coverHue": 199
   },
   {
     "key": "stopwatch",
@@ -427,9 +393,9 @@
       "fields": [],
       "markup": {
         "compactHTML": "<div class='calm-glance'><small class='calm-label' data-bind='title'></small><strong class='calm-value' data-bind='elapsed'></strong></div>",
-        "css": ".stopwatch .timer-digits{font:600 40px/1.1 ui-rounded;font-variant-numeric:tabular-nums;letter-spacing:-1px}\n.stopwatch .calm-actions{justify-content:center}.stopwatch{text-align:center}\nhtml[data-runtime=paused] .stopwatch [data-action=hold],html[data-runtime=stopped] .stopwatch [data-action=hold],\nhtml:not([data-runtime=paused]):not([data-runtime=stopped]) .stopwatch [data-action=go]{display:none}",
-        "height": 138,
-        "html": "<section class='calm-surface timer-preset stopwatch'>\n  <div class='timer-heading'><strong class='timer-digits' data-bind='elapsed'></strong></div>\n  <div class='calm-actions'><button class='calm-primary' data-action='hold'>Pause</button>\n  <button class='calm-primary' data-action='go'>Resume</button>\n  <button class='calm-secondary' data-action='again'>Restart</button></div>\n</section>"
+        "css": ".stopwatch{--timing:light-dark(#167a81,#79d6d9);gap:19px;padding:7px 0 3px}\n.timer-heading{display:grid;gap:9px;justify-items:center}\n.time-track{position:relative;height:22px;width:240px;background:repeating-linear-gradient(90deg,var(--timing) 0 1.5px,transparent 1.5px 6px) center bottom/100% 7px no-repeat,repeating-linear-gradient(90deg,var(--timing) 0 1.5px,transparent 1.5px 30px) center bottom/100% 13px no-repeat;mask-image:linear-gradient(90deg,transparent,#000 30%,#000 70%,transparent)}\n.time-track:after{content:'';position:absolute;bottom:0;left:calc(50% - 1px);width:3px;height:21px;border-radius:2px;background:var(--timing)}\n.timer-digits{font:550 clamp(40px,14vw,56px)/1.14 ui-rounded,-apple-system;font-variant-numeric:tabular-nums;letter-spacing:-.04em}\n.stopwatch .calm-actions{display:grid;grid-template-columns:1fr 1fr;gap:9px}\n.stopwatch button{border-radius:18px;height:38px;font-weight:600;background:color-mix(in srgb,var(--timing) 12%,transparent);color:var(--timing)}\n.stopwatch .calm-primary{color:light-dark(#fff,#222535);background:var(--timing)}\n.stopwatch button:hover{box-shadow:inset 0 0 0 50px #8a82992e}\nhtml[data-runtime=paused] .stopwatch [data-action=hold],html[data-runtime=stopped] .stopwatch [data-action=hold],\nhtml:not([data-runtime=paused]):not([data-runtime=stopped]) .stopwatch [data-action=go]{display:none}",
+        "height": 174,
+        "html": "<section class='calm-surface stopwatch'>\n  <div class='timer-heading'><div class='time-track' aria-hidden='true'></div><strong class='timer-digits' data-bind='elapsed'></strong></div>\n  <div class='calm-actions'><button class='calm-primary' data-action='hold'>Pause</button>\n  <button class='calm-primary' data-action='go'>Resume</button>\n  <button class='calm-secondary' data-action='again'>↺ Restart</button></div>\n</section>"
       },
       "runtime": {
         "sources": [
@@ -447,7 +413,8 @@
     },
     "symbol": "stopwatch",
     "title": "Stopwatch",
-    "id": "42fa261a-75c8-5c08-9244-ed00294a2882"
+    "id": "42fa261a-75c8-5c08-9244-ed00294a2882",
+    "coverHue": 188
   },
   {
     "key": "clock",
@@ -466,8 +433,8 @@
       ],
       "markup": {
         "compactHTML": "<div class='calm-glance'><small class='calm-label' data-bind='title'></small><strong class='calm-value' data-bind='time0'></strong></div>",
-        "css": ".calm-surface.clock-preset{gap:12px}.clock-reading{display:flex;align-items:baseline;column-gap:8px;flex-wrap:wrap}.clock-offset{white-space:nowrap;font-size:10px;font-variant-numeric:tabular-nums;color:var(--muted)}.clock-zone{display:grid;grid-template-columns:minmax(0,1fr) 24px}.clock-zone select{grid-area:1/1/2/3;padding-right:26px}.clock-zone::after{content:'⌄';grid-area:1/2;align-self:center;justify-self:center;color:var(--muted);pointer-events:none}.clock-preset select{appearance:none;-webkit-appearance:none;border-radius:10px;padding:7px 10px;min-height:34px;line-height:18px}.clock-place select{width:100%}.clock-preset:has(.clock-place:nth-child(3)){gap:6px}.clock-format{display:flex;align-items:center;justify-content:space-between;gap:12px}.clock-format .clock-zone{width:92px}.clock-format select,.clock-format .choice-trigger{width:100%;font-size:11px}.clock-zone .choice-trigger{padding-inline:10px 26px;text-align:start}.clock-place select{font-size:12px}.clock-preset:has(.clock-place:nth-child(3)) .clock-place{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px;padding-top:4px;align-items:baseline}.clock-preset:has(.clock-place:nth-child(3)) .clock-zone{grid-column:1/-1}.clock-preset:has(.clock-place:nth-child(3)) .calm-description{font-size:10px}.clock-preset:has(.clock-place:nth-child(3)) .clock-time{font-size:26px}.clock-place{display:grid;gap:6px}.clock-label{font-size:12px;font-weight:500;color:var(--muted)}.clock-place+.clock-place{border-top:1px solid var(--line);padding-top:14px}.clock-time{font-size:32px;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:-1px;line-height:1.2}.clock-place:only-child .clock-time{font-size:44px;letter-spacing:-1.5px}.clock-place>.calm-description{font-size:11px}",
-        "height": 245,
+        "css": ".calm-surface.clock-preset{gap:12px}.clock-reading{display:flex;align-items:baseline;column-gap:8px;flex-wrap:wrap}.clock-offset{white-space:nowrap;font-size:10px;font-variant-numeric:tabular-nums;color:var(--muted)}.clock-zone{display:grid;grid-template-columns:minmax(0,1fr) 24px}.clock-zone select{grid-area:1/1/2/3;padding-right:26px}.clock-zone::after{content:'⌄';grid-area:1/2;align-self:center;justify-self:center;color:var(--muted);pointer-events:none}.clock-preset select{appearance:none;-webkit-appearance:none;border-radius:10px;padding:7px 10px;min-height:34px;line-height:18px}.clock-place select{width:100%}.clock-preset:has(.clock-place:nth-child(3)){gap:6px}.clock-format{display:flex;align-items:center;justify-content:space-between;gap:12px}.clock-format .clock-zone{width:92px}.clock-format select,.clock-format .choice-trigger{width:100%;font-size:11px}.clock-zone .choice-trigger{padding-inline:10px 26px;text-align:start}.clock-place select{font-size:12px}.clock-preset:has(.clock-place:nth-child(3)) .clock-place{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px;padding-top:4px;align-items:baseline}.clock-preset:has(.clock-place:nth-child(3)) .clock-zone{grid-column:1/-1}.clock-preset:has(.clock-place:nth-child(3)) .calm-description{font-size:10px}.clock-preset:has(.clock-place:nth-child(3)) .clock-time{font-size:26px}.clock-place{display:grid;gap:6px}.clock-label{font-size:12px;font-weight:500;color:var(--muted)}.clock-place+.clock-place{border-top:1px solid var(--line);padding-top:14px}.clock-time{font-size:32px;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:-1px;line-height:1.2}.clock-place:only-child .clock-time{font-size:44px;letter-spacing:-1.5px}.clock-place>.calm-description{font-size:11px}\n.clock-preset{gap:9px}\n.clock-place{grid-template-columns:1fr auto;align-items:center;row-gap:5px;border-radius:14px;background:linear-gradient(110deg,#759cf025,#9d9aeb11);padding:10px 13px}\n.clock-place+.clock-place{border:none;padding-top:10px;background:linear-gradient(110deg,#eead6330,#ffaea619)}\n.clock-place .clock-zone{grid-column:1;grid-row:1;max-width:164px}\n.clock-place .clock-zone .choice-trigger,.clock-place select{font-size:13px;font-weight:600;padding:4px 20px 4px 0;background:transparent;min-height:28px}\n.clock-place>.calm-description{text-align:end;grid-row:1;grid-column:2}\n.clock-reading{grid-column:1/-1;justify-content:space-between;align-items:baseline;gap:5px}\n.clock-offset{font-size:11px}.clock-time{font:550 31px/1.15 ui-rounded,-apple-system;letter-spacing:-.03em;font-variant-numeric:tabular-nums}\n.clock-format{padding:0 5px}\n@media(min-width:500px){.clock-preset{grid-template-columns:1fr 1fr}.clock-format{grid-column:1/-1}.clock-reading{margin-top:10px;display:grid}.clock-time{font-size:34px}}",
+        "height": 264,
         "html": "<section class='calm-surface clock-preset'><div class='clock-place'><label class='clock-zone'><select aria-label='Time zone 1' data-field='clockZone0' data-change='configureClock' data-catalog='timeZone'><option value='Local'>Local time</option></select></label><div class='clock-reading'><strong class='clock-time' data-bind='time0'></strong><small class='clock-offset' data-bind='clockUTCOffset0'></small></div><span class='calm-description' data-bind='date0'></span></div><div class='clock-place'><label class='clock-zone'><select aria-label='Time zone 2' data-field='clockZone1' data-change='configureClock' data-catalog='timeZone'><option value='Local'>Local time</option><option value='Europe/London'>London</option></select></label><div class='clock-reading'><strong class='clock-time' data-bind='time1'></strong><small class='clock-offset' data-bind='clockUTCOffset1'></small></div><span class='calm-description' data-bind='date1'></span></div><label class='clock-format'><span class='calm-label'>Time format</span><span class='clock-zone'><select aria-label='Time format' data-field='clockHourStyle' data-change='configureClock'><option value='24h'>24 hour</option><option value='12h'>12 hour</option></select></span></label></section>"
       },
       "runtime": {
@@ -505,7 +472,8 @@
       "time0",
       "date0"
     ],
-    "id": "cfe53b1c-3b21-5e1b-99d0-9586f53f3cee"
+    "id": "cfe53b1c-3b21-5e1b-99d0-9586f53f3cee",
+    "coverHue": 216
   },
   {
     "key": "note",
@@ -523,10 +491,10 @@
         "html": "<strong data-bind='summary'></strong>",
         "compactHTML": "<div class='calm-glance'><small data-bind='title'></small><strong data-bind='summary'></strong></div>",
         "css": "",
-        "height": 250,
+        "height": 264,
         "program": {
-          "html": "<textarea aria-label='Note' placeholder='Write a note…'></textarea><button>Clear</button>",
-          "script": "const n=document.querySelector('textarea');n.value=state.body;const store=()=>save({body:n.value,summary:n.value.trim().slice(0,36)||'Empty'});n.oninput=store;document.querySelector('button').onclick=()=>{n.value='';store()}",
+          "html": "<main><textarea aria-label=\"Note\" placeholder=\"Write a note…\" spellcheck=\"true\"></textarea><footer><span></span><button>Clear</button></footer></main>",
+          "script": "const n=document.querySelector('textarea'),count=document.querySelector('span'),clear=document.querySelector('button');\nn.value=state.body;\nfunction display(){\n  const size=Array.from(n.value).length;\n  count.textContent=size+(size===1?' character':' characters');\n  clear.disabled=!size;\n}\nfunction store(){display();save({body:n.value,summary:n.value.trim().slice(0,36)||'Empty'})}\nn.oninput=store;clear.onclick=()=>{n.value='';store();n.focus()};display()",
           "valueKey": "summary",
           "checks": [
             {
@@ -541,7 +509,7 @@
               }
             }
           ],
-          "css": "textarea{width:100%;height:202px;resize:none;border:0;background:transparent;font:15px/1.55 system-ui;color:inherit} input{font:inherit} li{padding:5px 0} ul{list-style:none;padding:0} form{display:flex;gap:8px} form input{min-width:0;flex:1}"
+          "css": "main{display:flex;flex-direction:column;height:100%;padding:0;background:light-dark(#fff8df,#3b3430);overflow:hidden}\ntextarea{display:block;flex:1;min-height:0;width:100%;border-radius:0;resize:none;border:none;font:15px/26px -apple-system;padding:9px 12px;color:inherit;caret-color:light-dark(#975114,#f1bf72);background:repeating-linear-gradient(transparent 0 25px,#ab92522a 25px 26px) 0 9px}\ntextarea:focus{outline:0;box-shadow:inset 0 0 0 2px #d2a84945}\nfooter{flex:none;display:flex;justify-content:space-between;align-items:center;gap:8px;border-top:1px solid #bd994938;padding:5px 7px 5px 12px}\nspan{font:11px -apple-system;color:light-dark(#846736,#dfc28a);font-variant-numeric:tabular-nums}\nbutton{font-size:12px;background:transparent;color:inherit}"
         }
       }
     },
@@ -549,7 +517,8 @@
     "initialInputs": [
       "message"
     ],
-    "prepareInputs": "return {state:{body:input.message,summary:input.message.trim().slice(0,36)||'Empty'}}"
+    "prepareInputs": "return {state:{body:input.message,summary:input.message.trim().slice(0,36)||'Empty'}}",
+    "coverHue": 48
   },
   {
     "key": "checklist",
@@ -567,10 +536,10 @@
         "html": "<strong data-bind='summary'></strong>",
         "compactHTML": "<div class='calm-glance'><small data-bind='title'></small><strong data-bind='summary'></strong></div>",
         "css": "",
-        "height": 250,
+        "height": 224,
         "program": {
-          "html": "<form><input aria-label='Item' placeholder='New item'><button>Add</button></form><ul></ul>",
-          "script": "const box=document.querySelector('input'), list=document.querySelector('ul'), items=JSON.parse(state.rows);\nfunction render(){list.replaceChildren();for(const item of items){const row=document.createElement('li'),label=document.createElement('label'),tick=document.createElement('input');tick.type='checkbox';tick.checked=item.done;tick.onchange=()=>{item.done=tick.checked;store()};const field=document.createElement('input'),remove=document.createElement('button');field.type='text';field.setAttribute('aria-label','Item text');field.value=item.name;field.oninput=()=>{item.name=field.value;save({rows:JSON.stringify(items)})};remove.textContent='×';remove.setAttribute('aria-label','Remove item');remove.onclick=()=>{items.splice(items.indexOf(item),1);store()};tick.setAttribute('aria-label','Done');row.append(tick,field,remove);list.append(row)}}\nfunction store(){save({rows:JSON.stringify(items),summary:items.filter(t=>t.done).length+' / '+items.length});render()}\ndocument.querySelector('form').onsubmit=e=>{e.preventDefault();if(!box.value.trim())return;items.push({name:box.value.trim(),done:false});box.value='';store()};render()",
+          "html": "<main><header><output></output><progress aria-label=\"Completion\"></progress></header><form><input aria-label=\"Item\" placeholder=\"New item\"><button type=\"submit\">Add</button></form><ul></ul><div aria-hidden=\"true\"><i></i><i></i><i></i></div></main>",
+          "script": "const box=document.querySelector('form input'),list=document.querySelector('ul'),items=JSON.parse(state.rows);\nfunction status(){\n  const done=items.filter(t=>t.done).length;\n  document.querySelector('output').textContent=done+' of '+items.length+' done';\n  const meter=document.querySelector('progress');\n  meter.max=Math.max(items.length,1);meter.value=done;\n  return done+' / '+items.length;\n}\nfunction store(){save({rows:JSON.stringify(items),summary:status()})}\nfunction addRow(item){\n  const row=document.createElement('li'),tick=document.createElement('input'),field=document.createElement('input'),remove=document.createElement('button');\n  tick.type='checkbox';tick.checked=item.done;tick.setAttribute('aria-label','Done');\n  tick.onchange=()=>{item.done=tick.checked;store()};\n  field.type='text';field.setAttribute('aria-label','Item text');field.value=item.name;\n  field.oninput=()=>{item.name=field.value;store()};\n  remove.textContent='×';remove.setAttribute('aria-label','Remove item');\n  remove.onclick=()=>{items.splice(items.indexOf(item),1);row.remove();store()};\n  row.append(tick,field,remove);list.append(row);\n}\ndocument.querySelector('form').onsubmit=e=>{\n  e.preventDefault();const name=box.value.trim();if(!name)return;\n  const item={name,done:false};items.push(item);addRow(item);box.value='';store();box.focus();\n};\nitems.forEach(addRow);status()",
           "valueKey": "summary",
           "checks": [
             {
@@ -604,7 +573,7 @@
               }
             }
           ],
-          "css": "textarea{width:100%;height:202px;resize:none;border:0;background:transparent;font:15px/1.55 system-ui;color:inherit} input{font:inherit} li{padding:5px 0} ul{list-style:none;padding:0} form{display:flex;gap:8px} form input{min-width:0;flex:1} form{display:flex;align-items:center;gap:8px}form input{flex:1;min-width:0}form button{flex:none} li{display:flex;align-items:center;gap:6px} li input[type=text]{min-width:0;flex:1;background:transparent;color:inherit;border:0}li button{background:transparent;color:inherit;border:0}"
+          "css": "main{--green:light-dark(#23785f,#90d9ba);display:grid;gap:10px}\nheader{display:flex;align-items:center;gap:13px;padding:2px 3px}\noutput{white-space:nowrap;font:550 12px -apple-system;color:var(--green);font-variant-numeric:tabular-nums}\nprogress{flex:1;min-width:0;height:6px;appearance:none;-webkit-appearance:none}\nprogress::-webkit-progress-bar{border-radius:6px;background:#6bba982e;overflow:hidden}\nprogress::-webkit-progress-value{border-radius:6px;background:#57b594;transition:width .18s ease-out}\nform{display:flex;gap:8px}form input{flex:1;min-width:0;height:36px}form button{width:58px;font-weight:600;background:var(--green);color:light-dark(white,#143c2b)}\nform button:enabled:hover{background:color-mix(in srgb,var(--green) 86%,var(--ink))}\nul{list-style:none;margin:0;padding:0}\nli{display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--line);min-height:40px}\nli input[type=checkbox]{width:17px;height:17px;accent-color:var(--green);flex:none}\nli input[type=text]{flex:1;min-width:0;padding:7px 2px;border:0;background:transparent;font-size:14px}\nli:has(:checked) input[type=text]{color:var(--muted);text-decoration:line-through}\nli button{padding:0;min-width:28px;color:var(--muted);background:transparent;font-size:17px}\nul:not(:empty)+div{display:none}\nul:empty+div{display:grid;gap:16px;padding:1px 4px 18px;opacity:.58}i{display:flex;align-items:center;gap:13px}\ni:before{content:'';width:14px;height:14px;border:1.5px dashed var(--muted);border-radius:50%}\ni:after{content:'';width:53%;height:2px;background:var(--line)}i:nth-child(2):after{width:72%}i:last-child:after{width:37%}"
         }
       }
     },
@@ -612,7 +581,8 @@
     "initialInputs": [
       "items"
     ],
-    "prepareInputs": "return {state:{rows:JSON.stringify(input.items.map(name=>({name,done:false}))),summary:'0 / '+input.items.length}}"
+    "prepareInputs": "return {state:{rows:JSON.stringify(input.items.map(name=>({name,done:false}))),summary:'0 / '+input.items.length}}",
+    "coverHue": 157
   },
   {
     "key": "currency",
@@ -700,9 +670,16 @@
         "base": "{fromCurrency}",
         "quote": "{toCurrency}"
       },
-      "maxAgeSeconds": 432000
+      "maxAgeSeconds": 432000,
+      "card": {
+        "kind": "currency",
+        "primaryKey": "converted",
+        "rateKey": "rate",
+        "unitKey": "quote"
+      }
     },
-    "id": "bbf6abb6-ecaa-5308-ab17-056c748bf0f9"
+    "id": "bbf6abb6-ecaa-5308-ab17-056c748bf0f9",
+    "coverHue": 45
   },
   {
     "key": "weather",
@@ -739,9 +716,17 @@
           "label": "Wind",
           "unit": "km/h"
         }
-      ]
+      ],
+      "card": {
+        "kind": "weather",
+        "primaryKey": "temperature",
+        "detailKeys": [
+          "wind"
+        ]
+      }
     },
-    "id": "249f1779-decf-5b68-89f4-7193bb2cd904"
+    "id": "249f1779-decf-5b68-89f4-7193bb2cd904",
+    "coverHue": 210
   },
   {
     "key": "countdown",
@@ -766,9 +751,9 @@
       "fields": [],
       "markup": {
         "compactHTML": "<div class='calm-glance'><small class='calm-label' data-bind='title'></small><strong class='calm-value' data-bind='elapsed'></strong></div>",
-        "css": ".stopwatch .timer-digits{font:600 40px/1.1 ui-rounded;font-variant-numeric:tabular-nums;letter-spacing:-1px}\n.stopwatch .calm-actions{justify-content:center}.stopwatch{text-align:center}\nhtml[data-runtime=paused] .stopwatch [data-action=hold],html[data-runtime=stopped] .stopwatch [data-action=hold],\nhtml:not([data-runtime=paused]):not([data-runtime=stopped]) .stopwatch [data-action=go]{display:none}",
-        "height": 138,
-        "html": "<section class='calm-surface timer-preset stopwatch'>\n  <div class='timer-heading'><strong class='timer-digits' data-bind='elapsed'></strong></div>\n  <div class='calm-actions'><button class='calm-primary' data-action='hold'>Pause</button>\n  <button class='calm-primary' data-action='go'>Resume</button>\n  <button class='calm-secondary' data-action='again'>Restart</button></div>\n</section>",
+        "css": ".stopwatch{--timing:light-dark(#b05a38,#ffb78d);gap:19px;padding:7px 0 3px}\n.timer-heading{display:grid;gap:9px;justify-items:center}\n.time-track{position:relative;height:22px;width:240px;background:repeating-linear-gradient(90deg,var(--timing) 0 1.5px,transparent 1.5px 6px) center bottom/100% 7px no-repeat,repeating-linear-gradient(90deg,var(--timing) 0 1.5px,transparent 1.5px 30px) center bottom/100% 13px no-repeat;mask-image:linear-gradient(90deg,transparent,#000 30%,#000 70%,transparent)}\n.time-track:after{content:'';position:absolute;bottom:0;left:calc(50% - 1px);width:3px;height:21px;border-radius:2px;background:var(--timing)}\n.timer-digits{font:550 clamp(40px,14vw,56px)/1.14 ui-rounded,-apple-system;font-variant-numeric:tabular-nums;letter-spacing:-.04em}\n.stopwatch .calm-actions{display:grid;grid-template-columns:1fr 1fr;gap:9px}\n.stopwatch button{border-radius:18px;height:38px;font-weight:600;background:color-mix(in srgb,var(--timing) 12%,transparent);color:var(--timing)}\n.stopwatch .calm-primary{color:light-dark(#fff,#222535);background:var(--timing)}\n.stopwatch button:hover{box-shadow:inset 0 0 0 50px #8a82992e}\nhtml[data-runtime=paused] .stopwatch [data-action=hold],html[data-runtime=stopped] .stopwatch [data-action=hold],\nhtml:not([data-runtime=paused]):not([data-runtime=stopped]) .stopwatch [data-action=go]{display:none}",
+        "height": 174,
+        "html": "<section class='calm-surface stopwatch'>\n  <div class='timer-heading'><div class='time-track' aria-hidden='true'></div><strong class='timer-digits' data-bind='elapsed'></strong></div>\n  <div class='calm-actions'><button class='calm-primary' data-action='hold'>Pause</button>\n  <button class='calm-primary' data-action='go'>Resume</button>\n  <button class='calm-secondary' data-action='again'>↺ Restart</button></div>\n</section>",
         "reminder": {
           "key": "elapsed",
           "condition": "equals",
@@ -794,6 +779,7 @@
     },
     "symbol": "timer",
     "title": "Countdown",
-    "id": "f3187450-cfca-5162-91e9-695d4f354f45"
+    "id": "f3187450-cfca-5162-91e9-695d4f354f45",
+    "coverHue": 29
   }
 ]

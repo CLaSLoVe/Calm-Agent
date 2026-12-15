@@ -14,19 +14,179 @@ enum CardModifierAction {
     }
 }
 
+struct CardTitleState: Equatable {
+    var visible = false
+    var modifier = CardModifierAction.standard
+    var shortcuts = false
+}
+
+/// One observer for the current pointer and any uninterrupted series of Command-clicks.
+@MainActor
+final class CardTitleBars {
+    fileprivate let areas = NSHashTable<CardModifierTracker.Area>.weakObjects()
+    fileprivate private(set) weak var hovered: CardModifierTracker.Area?
+    fileprivate private(set) var flags: NSEvent.ModifierFlags = []
+    fileprivate private(set) var closing = false
+    private var monitor: Any?
+    private var timer: Timer?
+
+    fileprivate func enter(_ area: CardModifierTracker.Area, flags: NSEvent.ModifierFlags) {
+        if let old = hovered, old !== area { leave(old) }
+        hovered = area
+        update(flags)
+        observe()
+    }
+
+    fileprivate func leave(_ area: CardModifierTracker.Area) {
+        guard hovered === area else { return }
+        hovered = nil
+        area.scheduleHide()
+        stopIfIdle()
+    }
+
+    func pointerOver(_ window: NSWindow) -> Bool { hovered?.window === window }
+
+    func didCloseWithCommand() {
+        guard !closing else { return }
+        closing = true
+        areas.allObjects.forEach { $0.refresh() }
+        observe()
+    }
+
+    private func update(_ flags: NSEvent.ModifierFlags) {
+        self.flags = flags
+        if closing && !flags.contains(.command) {
+            closing = false
+            areas.allObjects.forEach { $0.refresh() }
+            stopIfIdle()
+        } else {
+            hovered?.refresh()
+        }
+    }
+
+    private func observe() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            self?.update(event.modifierFlags)
+            return event
+        }
+        // Nonactivating panels don't always receive key-up. Offscreen checks
+        // use their own events and never sample the user's keyboard.
+        guard !CommandLine.arguments.contains("--background-checks") else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.075, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.flags != NSEvent.modifierFlags else { return }
+                self.update(NSEvent.modifierFlags)
+            }
+        }
+    }
+
+    private func stopIfIdle() {
+        guard hovered == nil, !closing else { return }
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        timer?.invalidate()
+        timer = nil
+    }
+
+    deinit {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        timer?.invalidate()
+    }
+}
+
+struct CardModifierTracker: NSViewRepresentable {
+    let bars: CardTitleBars
+    @Binding var state: CardTitleState
+
+    func makeNSView(context: Context) -> Area {
+        let area = Area()
+        area.bars = bars
+        bars.areas.add(area)
+        area.addTrackingArea(NSTrackingArea(rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: area))
+        return area
+    }
+
+    func updateNSView(_ area: Area, context: Context) {
+        area.changed = { [binding = $state] value in
+            if binding.wrappedValue != value { binding.wrappedValue = value }
+        }
+    }
+
+    static func dismantleNSView(_ area: Area, coordinator: ()) {
+        area.changed = nil
+        area.bars?.areas.remove(area)
+        area.stop()
+    }
+
+    final class Area: NSView {
+        weak var bars: CardTitleBars?
+        var changed: ((CardTitleState) -> Void)?
+        private var revealed = false
+        private var hide: Task<Void, Never>?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func mouseEntered(with event: NSEvent) {
+            hide?.cancel()
+            bars?.enter(self, flags: event.modifierFlags)
+        }
+
+        override func mouseExited(with event: NSEvent) { bars?.leave(self) }
+
+        func refresh() {
+            guard let bars else { return }
+            let inside = bars.hovered === self
+            if inside && !bars.flags.contains(.command) { revealed = true }
+            let visible = revealed || bars.closing
+            let modifier: CardModifierAction = inside && visible
+                ? CardModifierAction(bars.flags) : (bars.closing ? .close : .standard)
+            changed?(CardTitleState(visible: visible, modifier: modifier, shortcuts: inside && modifier != .standard))
+        }
+
+        func scheduleHide() {
+            refresh()
+            guard revealed else { return }
+            hide?.cancel()
+            hide = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                guard let self, bars?.hovered !== self else { return }
+                revealed = false
+                refresh()
+                if let window, let manager = window.delegate as? FloatingTaskWindows {
+                    manager.finishDeferredFit(of: window)
+                }
+            }
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow == nil { stop() }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        func stop() {
+            bars?.leave(self)
+            hide?.cancel()
+            revealed = false
+        }
+    }
+}
+
 struct CardCornerButton: View {
     @ObservedObject var model: AppModel
     let task: SideTask
     let floating: Bool
-    let pointerOverCard: Bool
-    @State private var modifier = CardModifierAction.standard
-    @State private var monitor: Any?
+    let modifier: CardModifierAction
 
     private var icon: (symbol: String, label: String, id: String) {
         switch modifier {
         case .standard: ("chevron.down", model.userText("折叠", "Collapse"), "return")
         case .close: ("xmark", model.userText("关闭", "Close"), "close")
-        case .trash: ("trash", model.deleteTaskLabel, "trash")
+        case .trash:
+            if model.isFavoriteCard(model.capsuleOwner(task.id)) {
+                ("lock.fill", model.favoriteProtectionHint, "trash")
+            } else { ("trash", model.deleteTaskLabel, "trash") }
         }
     }
 
@@ -41,7 +201,12 @@ struct CardCornerButton: View {
             switch modifier {
             case .standard:
                 if floating { model.foldLibraryCard(task.id) } else { model.collapse() }
-            case .close: model.closeTaskTool(task.id)
+            case .close:
+                model.closeTaskTool(task.id)
+                // A failed save leaves the card open and must not start a sequence.
+                if model.work.view(task.id)?.closed == true || !model.sideTasks.contains(where: { $0.id == task.id }) {
+                    model.floatingWindows.titleBars.didCloseWithCommand()
+                }
             case .trash: model.scheduleCardTrash(task.id, owner: owner)
             }
         } label: {
@@ -49,37 +214,9 @@ struct CardCornerButton: View {
                 .font(.system(size: floating ? 11 : 10, weight: .medium))
                 .frame(width: 24, height: 26).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).focusable(false)
-        .disabled(modifier == .trash && InstalledProject.ids.contains(owner))
+        .buttonStyle(CalmButtonStyle()).focusable(false)
+        .disabled(modifier == .trash && (InstalledProject.ids.contains(owner) || model.isFavoriteCard(owner)))
         .help(icon.label).accessibilityLabel(icon.label).accessibilityIdentifier(prefix + icon.id)
-        .onAppear {
-            modifier = CardModifierAction(NSEvent.modifierFlags)
-            guard monitor == nil else { return }
-            // Observe flags only. The card's first responder keeps every key event.
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [binding = $modifier] event in
-                binding.wrappedValue = CardModifierAction(event.modifierFlags)
-                return event
-            }
-        }
-        .onDisappear {
-            if let monitor { NSEvent.removeMonitor(monitor) }
-            monitor = nil
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-            modifier = .standard
-        }
-        .task(id: pointerOverCard) {
-            // Nonactivating panels may be hovered while another app receives the flags.
-            guard pointerOverCard else {
-                if !NSApp.isActive { modifier = .standard }
-                return
-            }
-            while !Task.isCancelled {
-                let action = CardModifierAction(NSEvent.modifierFlags)
-                if action != modifier { modifier = action }
-                do { try await Task.sleep(for: .milliseconds(75)) } catch { return }
-            }
-        }
     }
 }
 
@@ -169,9 +306,9 @@ private struct TaskDragPreview: View {
             Label(hint.label, systemImage: hint.symbol)
                 .font(.system(size: 10, weight: .medium)).padding(.horizontal, 7).padding(.vertical, 3)
                 .fixedSize().background(.regularMaterial, in: Capsule())
-                .offset(y: 23).opacity(state.outside ? 1 : 0)
+                .offset(y: 23)
+                .calmOpacity(state.outside ? 1 : 0, reduced: appearance.reducedMotion || !state.outside)
         }
-        .animation(state.outside ? CalmMotion.animation(reduced: appearance.reducedMotion) : nil, value: state.outside)
     }
 }
 
@@ -305,6 +442,7 @@ struct CardCommands: View {
 
     var pinAction: Action? = nil
     var includeOriginal = true
+    var showsDeletion = true
 
     struct Action: Identifiable {
         let id: String
@@ -315,20 +453,23 @@ struct CardCommands: View {
         let language = model.settings.commandBarLanguage
         let owner = model.capsuleOwner(id)
         return [
-            pinAction,
             Action(id: language.text("打开对话", "Open chat")) { model.openTaskConversation(owner) },
+            pinAction,
             includeOriginal && model.libraryHasOriginal(owner) ? Action(id: language.text("打开原件", "Open original")) {
                 model.openTaskFromDoubleClick(owner)
             } : nil,
-            Action(id: model.libraryMetadata[owner]?.favorite == true ? language.text("取消收藏", "Unfavorite") : language.text("收藏", "Favorite")) {
-                model.favoriteLibraryCards([owner], model.libraryMetadata[owner]?.favorite != true)
+            Action(id: model.favoriteActionLabel(removing: model.isFavoriteCard(owner))) {
+                model.favoriteLibraryCards([owner], !model.isFavoriteCard(owner))
             },
             Action(id: language.text("重命名…", "Rename…")) { model.promptLibraryRename(owner) },
             Action(id: language.text("关闭", "Close")) { model.closeTaskTool(id) },
         ].compactMap { $0 }
     }
 
-    var canDelete: Bool { !InstalledProject.ids.contains(model.capsuleOwner(id)) }
+    var canDelete: Bool {
+        let owner = model.capsuleOwner(id)
+        return showsDeletion && !InstalledProject.ids.contains(owner) && !model.isFavoriteCard(owner)
+    }
 
     var delete: Action {
         let owner = model.capsuleOwner(id)
@@ -715,9 +856,7 @@ private struct PressableDragButton: View {
     @State private var pressed = false
     var body: some View {
         configuration.label
-            .scaleEffect(pressed && !reduced && !systemReduced ? 0.96 : 1)
-            .opacity(pressed ? 0.72 : 1)
-            .animation(CalmMotion.response(reduced: reduced || systemReduced, pressed: pressed), value: pressed)
+            .calmOpacity(pressed ? 0.66 : 1, reduced: reduced || systemReduced, pressed: pressed)
             .contentShape(Rectangle())
             .overlay {
                 WindowDragArea(
@@ -749,8 +888,7 @@ private struct PressableTaskCard: View {
     @State private var pressed = false
     var body: some View {
         configuration.label
-            .opacity(pressed ? 0.72 : 1)
-            .animation(CalmMotion.response(reduced: model.motionReduced, pressed: pressed), value: pressed)
+            .calmOpacity(pressed ? 0.66 : 1, reduced: model.motionReduced, pressed: pressed)
             .contentShape(Rectangle())
             .overlay {
                 WindowDragArea(

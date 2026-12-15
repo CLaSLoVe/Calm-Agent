@@ -91,7 +91,7 @@ enum CalmMotion {
         reduced ? nil : .smooth(duration: 0.32, extraBounce: 0)
     }
     static func response(reduced: Bool, pressed: Bool = false) -> Animation? {
-        reduced ? nil : .easeOut(duration: pressed ? 0.09 : 0.18)
+        reduced ? nil : .easeOut(duration: pressed ? 0.06 : 0.14)
     }
     // Keep the document's layout and aspect ratio intact as its outline becomes a row.
     static func cardScale(from content: NSSize, into bounds: NSSize) -> CGFloat {
@@ -110,5 +110,28 @@ extension EnvironmentValues {
     var calmReducedMotion: Bool {
         get { self[CalmReducedMotionKey.self] }
         set { self[CalmReducedMotionKey.self] = newValue }
+    }
+}
+
+extension View {
+    // Scope feedback to the composited alpha. A button can change its label,
+    // the selected task and window geometry in the very same transaction.
+    func calmOpacity(_ value: Double, reduced: Bool, pressed: Bool = false) -> some View {
+        animation(CalmMotion.response(reduced: reduced, pressed: pressed)) { content in
+            content.opacity(value)
+        }
+    }
+}
+
+struct CalmButtonStyle: ButtonStyle {
+    @Environment(\.calmReducedMotion) private var reduced
+    @Environment(\.accessibilityReduceMotion) private var systemReduced
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .contentShape(Rectangle())
+            .calmOpacity(!enabled ? 0.45 : configuration.isPressed ? 0.60 : 1,
+                         reduced: reduced || systemReduced, pressed: configuration.isPressed)
     }
 }

@@ -81,6 +81,7 @@ struct SettingsView: View {
 
         }.frame(width: 520, height: 710).tint(draft.theme.color)
             .background(CalmVisualStyle.windowFill(scheme))
+            .environment(\.calmReducedMotion, model.motionReduced)
             .environment(\.colorScheme, scheme)
             .preferredColorScheme(draft.appearance.scheme)
             .onChange(of: draft.compactLayout) { _, _ in persistPreferences() }
@@ -247,7 +248,7 @@ struct SettingsView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                         .background(RevealExpandedControls())
-                        .transition(.opacity.combined(with: .offset(y: -6)))
+                        .transition(.opacity)
                 }
             }.clipped()
         }

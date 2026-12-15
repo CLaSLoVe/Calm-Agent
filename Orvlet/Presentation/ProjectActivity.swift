@@ -62,7 +62,7 @@ struct ProjectActivityControl: View {
             Button { model.toggleTaskPresentation(task.id) } label: {
                 HStack(spacing: 5) {
                     Circle().fill(running ? tint.opacity(0.65 + 0.35 * pulse) : .secondary.opacity(0.4))
-                        .frame(width: 6, height: 6).scaleEffect(1 + 0.55 * pulse)
+                        .frame(width: 6, height: 6)
                         .background(Circle().fill(tint.opacity(0.18 * pulse)).frame(width: 14,height: 14))
                         .animation(model.motionReduced ? nil : .easeOut(duration: 0.07), value: pulse)
                         .frame(width: 10)
@@ -80,7 +80,7 @@ struct ProjectActivityControl: View {
                     Image(systemName: running ? "pause.fill" : "play.fill")
                         .font(.system(size: 10, weight: .semibold)).frame(width: 24, height: 26)
                         .contentShape(Rectangle())
-                }.buttonStyle(.plain)
+                }.buttonStyle(CalmButtonStyle())
                     .help(running ? model.userText("暂停", "Pause") : model.userText("继续", "Resume"))
                     .accessibilityIdentifier("activity-toggle-" + task.id.uuidString)
             }

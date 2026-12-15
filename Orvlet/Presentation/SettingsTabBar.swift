@@ -21,7 +21,7 @@ struct SettingsTabBar: View {
                     .shadow(color: .black.opacity(scheme == .dark ? 0.12 : 0.06), radius: 2, y: 1)
                     .frame(width: width, height: 30)
                     .offset(x: CGFloat(selection) * width)
-                    .animation(CalmMotion.layout(reduced: reducedMotion), value: selection)
+                    .animation(CalmMotion.animation(reduced: reducedMotion), value: selection)
                     .allowsHitTesting(false).accessibilityHidden(true)
                 HStack(spacing: 0) {
                     ForEach(Self.titles.indices, id: \.self) { index in

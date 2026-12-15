@@ -50,6 +50,7 @@
                 if libraryOnly {
                     checks += try await ProjectBoundaryCheck.run()
                     checks += try await LibraryCheck.run()
+                    checks += try await EverydayCardCheck.run()
                     try require(NSApp.windows.allSatisfy { !$0.isVisible }, "Library checks leave no visible windows", &checks)
                     try JSONSerialization.data(withJSONObject: ["ok": true, "checks": checks]).write(to: report)
                     exit(0)
@@ -61,6 +62,8 @@
                         checks.append("A running card keeps its unsaved interaction and responds after a move and resize")
                     } catch { failures.append(error.localizedDescription) }
                     do { checks += try await FloatingTaskWindowsCheck.run() }
+                    catch { failures.append(error.localizedDescription) }
+                    do { checks += try await CapsuleMotionCheck.run() }
                     catch { failures.append(error.localizedDescription) }
                     if !failures.isEmpty { throw AppError.message(failures.joined(separator: " / ")) }
                     try JSONSerialization.data(withJSONObject: ["ok": true, "checks": checks]).write(to: report)

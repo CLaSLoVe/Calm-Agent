@@ -10,6 +10,7 @@ struct CardTrashCountdown: Equatable {
         case floating
     }
     let owner: UUID
+    let requestID = UUID()
     let requested = Date()
     let presentation: Presentation
     // A reserved row is already undoable, but the clock starts only on arrival.
@@ -112,11 +113,42 @@ extension AppModel {
             (task.taskSurface?.apiData?.recordPagePointer != nil && task.liveValues?["recordPageURL"] != nil)
     }
 
+    func isFavoriteCard(_ id: UUID) -> Bool { libraryMetadata[id]?.favorite == true }
+
+    var favoriteProtectionLabel: String { userText("收藏保护中", "Protected by Favorites") }
+
+    var favoriteProtectionHint: String {
+        userText("已收藏，取消收藏后可删除", "Protected by Favorites. Remove from Favorites to delete.")
+    }
+
+    var builtInRemovalWarning: String {
+        userText("预制卡片不会进入回收站。只有重置应用才能恢复默认卡片。", "Built-in cards skip Trash. Only Reset App restores their defaults.")
+    }
+
+    func favoriteActionLabel(removing: Bool) -> String {
+        removing ? userText("取消收藏", "Remove from Favorites") : userText("收藏", "Add to Favorites")
+    }
+
+    func favoriteActionHint(removing: Bool) -> String {
+        removing ? userText("取消收藏并解除保护", "Remove from Favorites and unlock")
+                 : userText("收藏并防止误删", "Add to Favorites and protect from deletion")
+    }
+
+    // A mixed selection stays intact. Check again after asynchronous work, before saving.
+    func permitsCardDeletion(_ ids: Set<UUID>) -> Bool {
+        !ids.contains(where: isFavoriteCard)
+    }
+
     func favoriteLibraryCards(_ ids: Set<UUID>, _ value: Bool) {
         for item in libraryItems where ids.contains(item.id) && !item.trashed {
             libraryMetadata[item.id, default: LibraryRecord()].favorite = value
         }
         saveLibraryMetadata()
+        if value {
+            for (id, countdown) in pendingCardTrash where ids.contains(countdown.owner) && isFavoriteCard(countdown.owner) {
+                restorePendingCard(id, countdown: countdown)
+            }
+        }
     }
 
     func promptLibraryRename(_ id: UUID) {
@@ -220,7 +252,8 @@ extension AppModel {
     func closeLibraryCard(_ id: UUID) { closeTask(id) }
 
     func scheduleCardTrash(_ id: UUID, owner: UUID) {
-        guard !InstalledProject.ids.contains(owner), pendingCardTrash[id] == nil, capsuleOwner(id) == owner else { return }
+        guard !InstalledProject.ids.contains(owner), pendingCardTrash[id] == nil, capsuleOwner(id) == owner,
+              permitsCardDeletion([owner]) else { return }
         let presentation: CardTrashCountdown.Presentation
         if detachedIDs.contains(id), floatingWindows.panel(for: id)?.isVisible == true {
             presentation = .floating
@@ -274,8 +307,11 @@ extension AppModel {
     }
 
     func undoCardTrash(_ id: UUID, countdown: CardTrashCountdown) {
-        if let deadline = countdown.deadline, Date() >= deadline { return }
-        restorePendingCard(id, countdown: countdown)
+        // A visible Undo can still carry the frame from before the clock started.
+        // Match the request, but use its current deadline and presentation.
+        guard let current = pendingCardTrash[id], current.requestID == countdown.requestID else { return }
+        if let deadline = current.deadline, Date() >= deadline { return }
+        restorePendingCard(id, countdown: current)
     }
 
     private func restorePendingCard(_ id: UUID, countdown: CardTrashCountdown) {
@@ -299,6 +335,7 @@ extension AppModel {
     @discardableResult
     func trashLibraryCards(_ ids: Set<UUID>, offerUndo: Bool = true) async -> Set<UUID> {
         let selected = Set(libraryItems.filter { ids.contains($0.id) && !$0.trashed }.map(\.id))
+        guard permitsCardDeletion(selected) else { return [] }
         let installed = selected.intersection(InstalledProject.ids)
         if !installed.isEmpty {
             guard installed.allSatisfy({ runOwning($0) == nil && work.view($0)?.artifacts.allSatisfy {

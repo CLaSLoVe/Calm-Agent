@@ -39,6 +39,14 @@ extension AgentController {
         let originals = try Dictionary(uniqueKeysWithValues: selected.map { ($0.id, try binding($0)) })
         let ids = Set(originals.keys)
         let title = (input["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if operation == "trash", selected.contains(where: \.favorite) {
+            ToolExecutionScope.current?.notApplied = true
+            return ToolConflict.observation("favorite_protected", [
+                "protectedBindings": selected.filter(\.favorite).compactMap { originals[$0.id] },
+                "availableOperations": ["inspect","close"],
+                "message": "Nothing deleted. Removing from Favorites needs a separate user instruction."
+            ])
+        }
         if operation == "trash", selected.contains(where: \.builtIn) {
             ToolExecutionScope.current?.notApplied = true
             throw AppError.message("Delete built-in cards from the card library.")

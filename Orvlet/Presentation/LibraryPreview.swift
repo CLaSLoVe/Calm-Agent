@@ -73,6 +73,7 @@ extension AppModel {
 
 @MainActor final class LibraryPreviewRenderer {
     private var tail: Task<Void, Never>?
+    private var examples: [UUID:(dark: Bool, accent: String, minute: Int, image: NSImage)] = [:]
     private lazy var web: WKWebView = {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
@@ -86,27 +87,74 @@ extension AppModel {
             return NSImage(cgImage: image, size: .zero)
         }
         guard let card = preview.markup, !card.html.isEmpty else { return nil }
+        return await render(card, values: preview.values, dark: dark, accent: accent, bundled: false)
+    }
+
+    // Only the bundled definition supplies code and example values. No saved card,
+    // attachments, live services or actual task actions participate in the catalog.
+    func example(_ project: InstalledProject, dark: Bool, accent: String) async -> NSImage? {
+        let minute = Int(Date().timeIntervalSince1970 / 60)
+        if let saved = examples[project.id], saved.dark == dark, saved.accent == accent, saved.minute == minute {
+            return saved.image
+        }
+        guard let surface = try? project.make() else { return nil }
+        var values = surface.state
+        for source in surface.runtime?.sources ?? [] { values[source.key] = source.value(at: Date()) }
+        if let sample = surface.checks?.first(where: { !$0.expected.isEmpty }) {
+            values.merge(sample.input) { _, new in new }
+            values.merge(sample.expected) { _, new in new }
+        }
+        values["title"] = project.title
+        let image = await render(surface.markup, values: values, dark: dark, accent: accent, bundled: true)
+        if let image, !Task.isCancelled { examples[project.id] = (dark, accent, minute, image) }
+        return image
+    }
+
+    private func render(_ card: CardMarkup, values: [String:String], dark: Bool, accent: String,
+                        bundled: Bool) async -> NSImage? {
         let prior = tail
         let job = Task<NSImage?, Never> { [weak self] in
             await prior?.value
             guard !Task.isCancelled, let self else { return nil }
-            let state = HTMLCardView.renderState(preview.values, compact: false, appearance: dark ? .dark : .light,
-                                                 accent: accent, formMode: true, reduceMotion: true)
-            let document = HTMLCardView.document(fragment: card.html, css: card.css, language: card.interfaceLanguage,
-                                                 initialState: state, scene: card.scene)
-            web.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-            guard web.loadHTMLString(document, baseURL: nil) != nil else { return nil }
-            for _ in 0..<120 {
-                do { try await Task.sleep(for: .milliseconds(16)) } catch { web.stopLoading(); return nil }
-                if !web.isLoading { break }
+            let session = bundled && card.program != nil ? CardAppSession() : nil
+            session?.isolated = true
+            session?.accent = accent
+            session?.reduceMotion = true
+            let page = session?.makeView() ?? self.web
+            defer { session?.invalidate() }
+            func fit(_ height: CGFloat) {
+                let h = min(480, max(206, height.rounded(.up)))
+                page.setFrameSize(NSSize(width: (h * 340 / 206).rounded(), height: h))
             }
-            guard !web.isLoading, !Task.isCancelled,
-                  (try? await web.evaluateJavaScript("!!document.querySelector('#surface') && !!(document.querySelector('#surface').innerText.trim() || document.querySelector('#surface svg, #surface input, #surface textarea'))")) as? Bool == true
-            else { return nil }
+            fit(bundled ? card.height : 206)
+            page.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            if let session {
+                session.load(card, state: values)
+            } else {
+                let state = HTMLCardView.renderState(values, compact: false, appearance: dark ? .dark : .light,
+                                                 accent: accent, formMode: true, reduceMotion: true)
+                let document = HTMLCardView.document(fragment: card.html, css: card.css, language: card.interfaceLanguage,
+                                                 initialState: state, scene: card.scene)
+                guard page.loadHTMLString(document, baseURL: nil) != nil else { return nil }
+            }
+            for _ in 0..<120 {
+                do { try await Task.sleep(for: .milliseconds(16)) } catch { page.stopLoading(); return nil }
+                if session?.issue != nil { return nil }
+                if !page.isLoading && session?.ready != false { break }
+            }
+            guard !page.isLoading, session?.ready != false, !Task.isCancelled else { return nil }
+            let body = session == nil ? "document.getElementById('surface')" : "document.body"
+            let measure = """
+                (()=>{const el=\(body);
+                if(!el || !(el.innerText.trim() || el.querySelector('svg,input,textarea,canvas'))) return 0;
+                return Math.max(document.documentElement.scrollHeight,el.scrollHeight,el.getBoundingClientRect().bottom)})()
+                """
+            guard let height = try? await page.evaluateJavaScript(measure) as? Double, height > 0 else { return nil }
+            if bundled, height > page.bounds.height { fit(height) }
             let config = WKSnapshotConfiguration()
             config.snapshotWidth = 680
-            let image = try? await web.takeSnapshot(configuration: config)
-            image?.size = web.bounds.size
+            let image = try? await page.takeSnapshot(configuration: config)
+            image?.size = NSSize(width: 340, height: 206)
             return image
         }
         tail = Task { _ = await job.value }

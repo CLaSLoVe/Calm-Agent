@@ -115,6 +115,9 @@ enum AgentToolRegistry {
                 props["resultBindings"] = ResultBinding.schema
             }
             if name == "present_ui" {
+                f["description"] = (f["description"] as? String ?? "") + "\n" + CalmVisualStyle.toolDesign
+                props["usage"] = ["type":"string","maxLength":240,
+                    "description":"For an interactive tool supply 1–2 short plain-text sentences in its UI language for the native ! button. Explain the primary gesture and any non-obvious shortcut, rule or correction. Only describe implemented behavior. No user data, HTML or marketing. Omit on edits to preserve, empty string to clear."]
                 props["removeResources"] = ["type":"array","items":["type":"string"],"description":"Remove only these saved resource names from the edited app."]
                 props["app"] = CardProgram.schema
                 props["appEdit"] = CardProgram.editSchema
@@ -161,8 +164,8 @@ enum AgentToolRegistry {
                 fields["steps"] = compact
             }
         case "present_ui":
-            function["description"] = "Build interactive software. Prefer appEdit for changes. Load present_ui for host actions, workflows, live data or combined components."
-            keys = editing ? ["title","state","app","appEdit","patch","restorePrevious","preview","run_id"] : ["title","state","app","fileView","preview","run_id"]
+            function["description"] = "Build interactive software. Prefer appEdit for changes. Load present_ui for host actions, workflows, live data or combined components.\n" + CalmVisualStyle.toolDesign
+            keys = editing ? ["title","usage","state","app","appEdit","patch","restorePrevious","preview","run_id"] : ["title","usage","state","app","fileView","preview","run_id"]
             if !editing, let view = fields["fileView"] as? [String:Any] {
                 var compact = ToolSchema.structure(view)
                 compact["description"] = CollectionDesign.standalone
@@ -172,7 +175,7 @@ enum AgentToolRegistry {
                 guard var schema = fields[field] as? [String:Any],
                       var parts = schema["properties"] as? [String:Any] else { return tool }
                 if field == "app" {
-                    schema["description"] = "Body HTML, fluid CSS from 300px, JS after DOM creation. Use resourceBindings for data files. App file inputs read only chosen files, independently of task attachments. For scripts use app.dependencies with public URL and sha256 or npm name and constraint. Libraries load before app.script. No network or inline handlers. Keep data-copy updated on visible buttons. Their copyresult event reports success as a boolean in event.detail. For images set data-copy-type to the MIME and data-copy to a matching base64 data URL or serialized SVG. Restore string state on load. save({key:value}) persists declared state keys. Script and valueKey are optional. A valueKey must name a declared state field other than title, status or detail. Test real interactions with checks in order using fictional values. Verify visible text and saved state. " + ProjectSignal.guidance + " " + DeviceCapability.previewContract
+                    schema["description"] = "Body HTML, fluid CSS from 300px, JS after DOM creation. Use resourceBindings for data files. App file inputs read only chosen files, independently of task attachments. For scripts use app.dependencies with public URL and sha256 or npm name and constraint. Libraries load before app.script. No network or inline handlers. Keep data-copy updated on visible buttons. Their copyresult event reports success as a boolean in event.detail. For images set data-copy-type to the MIME and data-copy to a matching base64 data URL or serialized SVG. Restore string state on load. save({key:value}) persists declared state keys. Script and valueKey are optional. A valueKey must name a declared state field other than title, status or detail. Test real interactions with checks in order using fictional values. Verify visible text and saved state. " + CardProgram.imagePasteGuidance + " " + ProjectSignal.guidance + " " + DeviceCapability.previewContract
                 }
                 if var checks = parts["checks"] as? [String:Any], var step = checks["items"] as? [String:Any] {
                     step["description"] = field == "appEdit" ? "Same checks as app. Omit to keep existing checks." :
@@ -183,6 +186,8 @@ enum AgentToolRegistry {
                             guard let spec = field as? [String:Any] else { return field }
                             return ToolSchema.structure(spec)
                         }
+                        step["description"] = (step["description"] as? String ?? "") +
+                            " Use resultSelector on an interaction to check one output with exact text or visual:true for a changing region."
                     }
                     checks["items"] = step
                     parts["checks"] = checks

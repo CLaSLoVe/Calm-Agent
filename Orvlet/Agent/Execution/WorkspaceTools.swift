@@ -896,6 +896,14 @@ extension AgentController {
             surface.markup = try form.markup(processing:processing)
         }
         if let scene { surface.markup.scene = scene }
+        if let usage = input["usage"] {
+            guard let text = usage as? String, text.count <= 240 else {
+                throw ToolArgumentError(path:"$.usage", issue:"Use up to 240 plain-text characters for the help button.")
+            }
+            surface.markup.usage = text
+        } else if let patch, !patch.restoring {
+            surface.markup.usage = patch.checkpoint.markup.usage
+        }
         if !intermediate {
             surface.markup.interfaceLanguage = model.settings.preferredInterfaceLanguage
         }

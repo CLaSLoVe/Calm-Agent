@@ -5,26 +5,31 @@ struct CardLibraryTile: View {
     let item: LibraryItem
     let grid: Bool
     let selected: Bool
+    let catalog: Bool
     let activate: () -> Void
     let select: () -> Void
+    let remove: () -> Void
     @State private var hovered = false
     @Environment(\.colorScheme) private var scheme
+    private var tint: Color { CalmVisualStyle.tint(model.accent, scheme: scheme) }
+    private var showActions: Bool { hovered || selected }
 
     var body: some View {
         Group {
             if grid {
                 VStack(spacing: 8) {
-                    Color.clear.aspectRatio(340 / 206, contentMode: .fit)
-                        .overlay { preview }.overlay(alignment: .topTrailing) {
-                            if item.isOpen && hovered { closeButton.padding(7) }
-                        }
                     HStack(spacing: 4) {
+                        if !item.trashed { trashButton }
                         title
                         if item.isOpen, let task = model.libraryQuickTask(item.id) { quickControl(task) }
-                    }.padding(.horizontal, 4).frame(height: 26)
+                        if item.isOpen { closeButton }
+                        if !item.trashed { favoriteButton }
+                    }.padding(.horizontal, 2).frame(height: 26)
+                    Color.clear.aspectRatio(340 / 206, contentMode: .fit).overlay { preview }
                 }
             } else {
                 HStack(spacing: 12) {
+                    if !item.trashed { trashButton }
                     preview.frame(width: 76, height: 46)
                     VStack(alignment: .leading, spacing: 4) {
                         title
@@ -32,15 +37,18 @@ struct CardLibraryTile: View {
                     }
                     if item.isOpen, let task = model.libraryQuickTask(item.id) { quickControl(task) }
                     if item.isOpen {
-                        closeButton.opacity(hovered || selected ? 1 : 0)
-                            .allowsHitTesting(hovered || selected)
+                        closeButton
                     } else {
                         Button(item.trashed ? model.userText("恢复", "Restore") : model.userText("打开", "Open"),
                                action: activate).buttonStyle(.borderless).controlSize(.small)
                     }
+                    if !item.trashed { favoriteButton }
                 }
                 .padding(.horizontal, 10).padding(.vertical, 8)
-                .background(.primary.opacity(selected ? 0.055 : hovered ? 0.035 : 0), in: RoundedRectangle(cornerRadius: 11))
+                .background {
+                    RoundedRectangle(cornerRadius: 11).fill(model.accent)
+                        .calmOpacity(selected ? 0.12 : hovered ? 0.065 : 0, reduced: model.motionReduced)
+                }
                 .overlay { outline(11, selected: selected) }
             }
         }
@@ -61,27 +69,33 @@ struct CardLibraryTile: View {
         return item.detail.isEmpty ? model.userText("已打开", "Open") : item.detail
     }
 
+    private var favoriteButton: some View {
+        CardFavoriteButton(model: model, owner: item.id, identifier: "library-favorite-" + item.id.uuidString)
+    }
+
+    private var trashButton: some View {
+        CardTrashButton(model: model, owner: item.id, identifier: "library-delete-" + item.id.uuidString, remove: remove)
+    }
+
     private var title: some View {
         HStack(spacing: 6) {
             if item.isOpen {
-                Circle().fill(Color.blue).frame(width: 6, height: 6)
+                Circle().fill(tint).frame(width: 6, height: 6)
                     .accessibilityLabel(model.userText("已打开", "Open"))
             }
             Text(verbatim: item.title).font(.system(size: 13, weight: .medium, design: .rounded))
                 .lineLimit(1).truncationMode(.middle)
-            if (hovered || selected) && !item.trashed {
+            if !item.trashed {
                 Button { model.promptLibraryRename(item.id) } label: {
                     Image(systemName: "pencil").font(.system(size: 12)).frame(width: 22, height: 22)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).foregroundStyle(.secondary)
+                .buttonStyle(CalmButtonStyle()).foregroundStyle(.secondary)
+                .calmOpacity(showActions ? 1 : 0, reduced: model.motionReduced)
+                .allowsHitTesting(showActions).accessibilityHidden(!showActions)
                 .help(model.userText("重命名", "Rename"))
                 .accessibilityLabel(model.userText("重命名", "Rename") + " " + item.title)
                 .accessibilityIdentifier("library-rename-" + item.id.uuidString)
-            }
-            if item.favorite && !item.trashed {
-                Image(systemName: "star.fill").foregroundStyle(.secondary).font(.system(size: 10))
-                    .accessibilityLabel(model.userText("已收藏", "Favorite"))
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -89,49 +103,60 @@ struct CardLibraryTile: View {
     private var preview: some View {
         let radius: CGFloat = grid ? 14 : 8
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        return CardLibrarySnapshot(model: model, item: item, compact: !grid)
+        return CardLibrarySnapshot(model: model, item: item, compact: !grid, catalog: catalog)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(scheme == .dark ? Color.white.opacity(0.065) : .white.opacity(0.93))
             .clipShape(shape)
             .overlay { outline(radius, selected: grid && selected) }
-            .shadow(color: .black.opacity(grid ? (hovered ? 0.075 : 0.045) : 0.02), radius: 5, y: 2)
+            .shadow(color: .black.opacity(grid ? 0.045 : 0.02), radius: 5, y: 2)
     }
 
     private func outline(_ radius: CGFloat, selected: Bool) -> some View {
-        RoundedRectangle(cornerRadius: radius, style: .continuous)
-            .strokeBorder(selected ? Color.blue : .primary.opacity(hovered ? 0.13 : 0.075), lineWidth: selected ? 2 : 0.6)
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return shape.strokeBorder(.primary.opacity(0.075), lineWidth: 0.6)
+            .overlay {
+                shape.strokeBorder(tint, lineWidth: 1.5)
+                    .calmOpacity(selected ? 0.82 : hovered && grid ? 0.32 : 0, reduced: model.motionReduced)
+            }
+            .allowsHitTesting(false)
     }
 
     private var closeButton: some View {
         let name = model.userText("关闭", "Close") + " " + item.title
         return Button { model.closeLibraryCard(item.id) } label: {
             Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
-                .frame(width: 23, height: 23).background(.regularMaterial, in: Circle())
+                .frame(width: 23, height: 23).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).help(name).accessibilityLabel(name)
+        .buttonStyle(CalmButtonStyle()).help(name).accessibilityLabel(name)
+        .calmOpacity(showActions ? 1 : 0, reduced: model.motionReduced)
+        .allowsHitTesting(showActions).accessibilityHidden(!showActions)
         .accessibilityIdentifier("library-close-" + item.id.uuidString)
     }
 
     @ViewBuilder private func quickControl(_ task: SideTask) -> some View {
         if task.kind == .timer && task.timerToolLauncher != true && (!task.finished || task.pendingTimerReminderID != nil) {
-            TimerEntryQuickControl(model: model, entry: task).buttonStyle(.plain)
+            TimerEntryQuickControl(model: model, entry: task).buttonStyle(CalmButtonStyle())
+                .accessibilityIdentifier("library-toggle-" + item.id.uuidString)
         } else if task.isMediaTask && !model.externalBrowser {
             let name = (task.playing ? model.userText("暂停", "Pause") : model.userText("播放", "Play")) + " " + item.title
             Button {
+                model.libraryUsed(task.id)
                 model.taskRanking.record(task.id, .control)
                 model.controlMedia(task.id, operation: "toggle")
             } label: {
                 Image(systemName: task.playing ? "pause.fill" : "play.fill")
                     .font(.system(size: 11)).frame(width: 24, height: 26)
-            }.buttonStyle(.plain).help(name).accessibilityLabel(name)
+            }.buttonStyle(CalmButtonStyle()).help(name).accessibilityLabel(name)
         }
     }
 }
+
 
 private struct CardLibrarySnapshot: View {
     let model: AppModel
     let item: LibraryItem
     let compact: Bool
+    let catalog: Bool
     private struct SnapshotKey: Equatable {
         let id: UUID
         let version: Date?
@@ -139,12 +164,21 @@ private struct CardLibrarySnapshot: View {
         let open: Bool
         let dark: Bool
         let trashed: Bool
+        let active: Bool?
+        let catalog: Bool
+        let accent: String
     }
     @State private var image: NSImage?
     @State private var content: LibraryPreview?
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        let task = item.isOpen ? model.libraryQuickTask(item.id) : nil
+        // Refresh when playback changes, never on every timer tick.
+        let active: Bool? = task.flatMap {
+            if $0.kind == .timer { return $0.deadline != nil }
+            return $0.isMediaTask ? $0.playing : nil
+        }
         GeometryReader { frame in
             if let image {
                 Image(nsImage: image).resizable().interpolation(.high).scaledToFill()
@@ -163,12 +197,20 @@ private struct CardLibrarySnapshot: View {
         }
         .accessibilityHidden(true)
         .task(id: SnapshotKey(id: item.id, version: model.libraryMetadata[item.id]?.previewDate,
-                              title: item.title, open: item.isOpen, dark: scheme == .dark, trashed: item.trashed)) {
-            if let url = item.imageURL, let saved = NSImage(contentsOf: url) { image = saved; return }
+                              title: item.title, open: item.isOpen, dark: scheme == .dark, trashed: item.trashed, active: active,
+                              catalog: catalog, accent: model.settings.theme.hex)) {
+            let renderer = (model.cardLibraryWindow as? CardLibraryWindow)?.previews
+            if item.builtIn, catalog || (!item.isOpen && item.imageURL == nil && model.work.view(item.id) == nil),
+               let project = InstalledProject.catalog.first(where: { $0.id == item.id }) {
+                if catalog { image = nil }
+                content = LibraryPreview(heading: item.title, text: "")
+                let example = await renderer?.example(project, dark: scheme == .dark, accent: model.settings.theme.hex)
+                if !Task.isCancelled { image = example }
+                return
+            }
+            if active == nil, let url = item.imageURL, let saved = NSImage(contentsOf: url) { image = saved; return }
             let saved = model.libraryPreview(item)
             content = saved
-            image = nil
-            let renderer = (model.cardLibraryWindow as? CardLibraryWindow)?.previews
             let rendered = await renderer?.image(saved, dark: scheme == .dark, accent: model.settings.theme.hex)
             if !Task.isCancelled { image = rendered }
         }

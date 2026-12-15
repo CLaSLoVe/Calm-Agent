@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="156" viewBox="0 0 200 156">
+<defs>
+<linearGradient id="color" x1="0" y1="0" x2="0.4" y2="1">
+<stop stop-color="#99bcf2"/>
+<stop offset="1" stop-color="#5686d6"/>
+</linearGradient>
+<linearGradient id="pearl" x1="0" y1="0" x2="0.4" y2="1">
+<stop stop-color="#ffffff"/>
+<stop offset="1" stop-color="#efeef6"/>
+</linearGradient>
+<linearGradient id="ink" x1="0" y1="0" x2="0.4" y2="1">
+<stop stop-color="#575573"/>
+<stop offset="1" stop-color="#28293f"/>
+</linearGradient>
+<linearGradient id="gold" x1="0" y1="0" x2="0.4" y2="1">
+<stop stop-color="#ffe3a4"/>
+<stop offset="1" stop-color="#f59e49"/>
+</linearGradient>
+</defs>
+<g stroke-linejoin="round" stroke-linecap="round">
+<g transform="rotate(-33 100 86)">
+<rect x="26" y="66" width="148" height="48" rx="6" fill="#5073aa"/>
+<rect x="26" y="62" width="148" height="48" rx="6" fill="url(#color)"/>
+<path d="M40 63v16" fill="none" stroke="#fffefa" stroke-width="2"/>
+<path d="M45 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M50 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M55 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M60 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M65 63v16" fill="none" stroke="#fffefa" stroke-width="2"/>
+<path d="M70 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M75 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M80 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M85 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M90 63v16" fill="none" stroke="#fffefa" stroke-width="2"/>
+<path d="M95 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M100 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M105 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M110 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M115 63v16" fill="none" stroke="#fffefa" stroke-width="2"/>
+<path d="M120 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M125 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M130 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M135 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M140 63v16" fill="none" stroke="#fffefa" stroke-width="2"/>
+<path d="M145 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M150 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M155 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<path d="M160 63v8" fill="none" stroke="#fffefa" stroke-width="1.2"/>
+<circle cx="40" cy="95" r="5" fill="#fffefa"/>
+<path d="M128 94h30m-24-5-6 5 6 5m18-10 6 5-6 5" fill="none" stroke="#35354f" stroke-width="2.3"/>
+</g>
+<g transform="rotate(11 113 60)">
+<rect x="45" y="35" width="116" height="18" rx="5" fill="url(#ink)"/>
+<rect x="45" y="35" width="116" height="12" rx="5" fill="#f5b755"/>
+<rect x="137" y="35" width="15" height="18" rx="3" fill="url(#gold)"/>
+<path d="M46 35L26 44L46 53Z" fill="#edcb90" stroke="none" stroke-width="0"/>
+<path d="M33 41L26 44L33 47Z" fill="#35354f" stroke="none" stroke-width="0"/>
+</g>
+<g transform="translate(163 110) scale(0.86)">
+<path d="M0 -10 Q1 -1 9 0 Q1 1 0 10 Q-1 1 -9 0 Q-1 -1 0 -10" fill="#7eaae1" stroke="none" stroke-width="0"/>
+</g>
+</g>
+</svg>

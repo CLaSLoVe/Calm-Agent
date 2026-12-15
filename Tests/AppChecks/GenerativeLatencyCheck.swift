@@ -36,6 +36,9 @@ enum GenerativeLatencyCheck {
         let repeats = Int(ProcessInfo.processInfo.environment["ORVLET_LATENCY_REPEATS"] ?? "1") ?? 1
         guard (1...10).contains(repeats) else { exit(2) }
         let selected = ProcessInfo.processInfo.environment["ORVLET_LATENCY_CASE"]
+        if let selected, CardDesignTrial.requests[selected] != nil {
+            exit(await CardDesignTrial.run(selected, folder: folder) ? 0 : 1)
+        }
         if selected == "goal-round-50" || TrialBudget.enabled {
             do { try await GoalRoundCheck.run(folder); exit(0) }
             catch { print(error.localizedDescription); exit(1) }
@@ -446,7 +449,11 @@ enum GenerativeLatencyCheck {
         let image = NSImage(size: view.bounds.size)
         image.addRepresentation(bitmap)
         image.lockFocus()
-        for (_, layer, rect) in layers { layer.draw(in: rect) }
+        for (_, layer, rect) in layers {
+            // Respect the native panel's alpha mask when a webpage paints to its edges.
+            let clipped = window.delegate is FloatingTaskWindows
+            layer.draw(in: rect, from: .zero, operation: clipped ? .sourceAtop : .sourceOver, fraction: 1)
+        }
         image.unlockFocus()
         guard let data = image.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:))?.representation(using: .png, properties: [:])
         else { throw AppError.message("Could not encode rendered shell") }

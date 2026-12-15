@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="156" viewBox="0 0 200 156">
+<defs>
+<linearGradient id="color" x1="0" y1="0" x2="0.4" y2="1">
+<stop stop-color="#d1e7ff"/>
+<stop offset="1" stop-color="#94bdf0"/>
+</linearGradient>
+<linearGradient id="pearl" x1="0" y1="0" x2="0.4" y2="1">
+<stop stop-color="#ffffff"/>
+<stop offset="1" stop-color="#efeef6"/>
+</linearGradient>
+<linearGradient id="ink" x1="0" y1="0" x2="0.4" y2="1">
+<stop stop-color="#575573"/>
+<stop offset="1" stop-color="#28293f"/>
+</linearGradient>
+<linearGradient id="gold" x1="0" y1="0" x2="0.4" y2="1">
+<stop stop-color="#ffe3a4"/>
+<stop offset="1" stop-color="#f59e49"/>
+</linearGradient>
+</defs>
+<g stroke-linejoin="round" stroke-linecap="round">
+<circle cx="125" cy="59" r="34" fill="url(#gold)"/>
+<g transform="rotate(0 125 59)">
+<path d="M125 17V10" fill="none" stroke="#eba955" stroke-width="4"/>
+</g>
+<g transform="rotate(45 125 59)">
+<path d="M125 17V10" fill="none" stroke="#eba955" stroke-width="4"/>
+</g>
+<g transform="rotate(90 125 59)">
+<path d="M125 17V10" fill="none" stroke="#eba955" stroke-width="4"/>
+</g>
+<g transform="rotate(135 125 59)">
+<path d="M125 17V10" fill="none" stroke="#eba955" stroke-width="4"/>
+</g>
+<g transform="rotate(180 125 59)">
+<path d="M125 17V10" fill="none" stroke="#eba955" stroke-width="4"/>
+</g>
+<g transform="rotate(225 125 59)">
+<path d="M125 17V10" fill="none" stroke="#eba955" stroke-width="4"/>
+</g>
+<g transform="rotate(270 125 59)">
+<path d="M125 17V10" fill="none" stroke="#eba955" stroke-width="4"/>
+</g>
+<g transform="rotate(315 125 59)">
+<path d="M125 17V10" fill="none" stroke="#eba955" stroke-width="4"/>
+</g>
+<path d="M55 120C16 120 17 68 52 69C56 28 117 24 124 73C161 62 175 120 137 120Z" fill="#81a6d5" stroke="none" stroke-width="0"/>
+<path d="M55 115C16 115 17 63 52 64C56 23 117 19 124 68C161 57 175 115 137 115Z" fill="url(#pearl)" stroke="none" stroke-width="0"/>
+<path d="M30 98Q38 117 60 111Q96 106 105 82Q128 58 146 76Q168 112 136 116H56Q35 116 30 98" fill="url(#color)" stroke="none" stroke-width="0"/>
+<path d="M52 129h50q8 0 8-6M88 139h38q8 0 8-6" fill="none" stroke="#71a1d9" stroke-width="3.8"/>
+<g transform="translate(28 45) scale(0.84)">
+<path d="M0 -10 Q1 -1 9 0 Q1 1 0 10 Q-1 1 -9 0 Q-1 -1 0 -10" fill="#80afe0" stroke="none" stroke-width="0"/>
+</g>
+</g>
+</svg>

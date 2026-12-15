@@ -16,7 +16,7 @@ extension AppModel {
             window.isReleasedWhenClosed = false
             window.titlebarSeparatorStyle = .none
             cardLibraryWindow = window
-            window.contentView = NSHostingView(rootView: CardLibraryView(model: self))
+            window.contentView = NSHostingView(rootView: CardLibraryView(model: self, commands: window.commands))
             window.contentMinSize = CardLibraryView.minimumSize
             window.center()
             if !background { window.setFrameAutosaveName("CardLibrary") }
@@ -36,6 +36,14 @@ final class CardLibraryWindow: NSWindow {
     override func close() {
         if owner?.cardLibraryWindow === self { owner?.cardLibraryWindow = nil }
         super.close()
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if isKeyWindow, CardDeleteKey.matches(event, in: self) {
+            commands.send("delete")
+            return
+        }
+        super.sendEvent(event)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {

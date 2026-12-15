@@ -285,12 +285,35 @@ enum FloatingTaskWindowsCheck {
         try await Task.sleep(for: .milliseconds(100))
     }
 
-    private static func modifiers(_ flags: NSEvent.ModifierFlags, in panel: NSPanel) async throws {
+    private static func deleteEvent(in panel: NSPanel, code: UInt16 = 51, held: Bool = false) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber, context: nil,
+            characters: "\u{7f}", charactersIgnoringModifiers: "\u{7f}", isARepeat: held, keyCode: code)!
+    }
+
+    /// Drive the card's own tracking area without moving the desktop pointer.
+    private static func hover(_ panel: NSPanel, _ inside: Bool, flags: NSEvent.ModifierFlags = []) throws {
+        func area(in view: NSView) -> CardModifierTracker.Area? {
+            if let tracker = view as? CardModifierTracker.Area { return tracker }
+            for child in view.subviews { if let tracker = area(in: child) { return tracker } }
+            return nil
+        }
+        guard let host = panel.contentView, let tracker = area(in: host),
+              tracker.trackingAreas.contains(where: { ($0.owner as? NSView) === tracker }),
+              tracker.bounds.width > 100, tracker.bounds.height > 30,
+              let event = NSEvent.enterExitEvent(with: inside ? .mouseEntered : .mouseExited,
+                location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: panel.windowNumber,
+                context: nil, eventNumber: 1, trackingNumber: 1, userData: nil)
+        else { throw AppError.message("Missing card pointer area in " + panel.title) }
+        if inside { tracker.mouseEntered(with: event) } else { tracker.mouseExited(with: event) }
+    }
+
+    private static func modifiers(_ flags: NSEvent.ModifierFlags, in panel: NSPanel, wait: Int = 230) async throws {
         let event = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: flags,
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber, context: nil,
             characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: flags.contains(.shift) ? 56 : 55)!
         NSApp.postEvent(event, atStart: false)
-        try await Task.sleep(for: .milliseconds(160))
+        try await Task.sleep(for: .milliseconds(wait))
         panel.contentView?.layoutSubtreeIfNeeded()
     }
 
@@ -331,10 +354,14 @@ enum FloatingTaskWindowsCheck {
             """)
         panel.makeFirstResponder(web)
         let responder = panel.firstResponder
+        try hover(panel, true)
+        try await GoalProtocolCheck.waitFor { rect(panel,"floating-return") != nil }
         let original = rect(panel, "floating-return")
+        try StateMachineCheck.require(!CardDeleteKey.matches(deleteEvent(in: panel), in: panel),
+            "Delete in the focused WebKit editor stays with the document", &checks)
         try await modifiers(.command, in: panel)
         try StateMachineCheck.require(original != nil && rect(panel, "floating-close") == original
-            && panel.firstResponder === responder, "Command changes only the floating corner and keeps focus in the card", &checks)
+            && panel.firstResponder === responder, "Command changes the floating controls and keeps focus in the card", &checks)
         try await GenerativeLatencyCheck.capture(panel, to: URL(fileURLWithPath: "/tmp/orvlet-card-close.png"))
         try CardAppProbe.press(web, key: "c", code: 8, flags: .command)
         try CardAppProbe.press(web, key: "v", code: 9, flags: .command)
@@ -466,6 +493,8 @@ enum FloatingTaskWindowsCheck {
         try StateMachineCheck.require(hasCard(panel) && model.orderedTasks.allSatisfy { $0.kind != .timer } &&
             duration.value(forKey: "accessibilityValue") as? String == "25",
             "Dragging the Timer capsule moves both rows and the 25-minute draft together", &checks)
+        try hover(panel, true)
+        try await GoalProtocolCheck.waitFor { rect(panel,"floating-return") != nil }
         try await press(panel, "floating-return")
         try StateMachineCheck.require(model.orderedTasks.filter { $0.kind == .timer }.map(\.id) == [tool.id] &&
             Set(model.attachedTimerEntries.map(\.id)) == Set(entries) && model.floatingWindows.panel(for: tool.id) == nil,
@@ -494,6 +523,144 @@ enum FloatingTaskWindowsCheck {
         try await GoalProtocolCheck.waitFor { try await web.evaluateJavaScript("scrollY") as? Int == 360 }
         try StateMachineCheck.require(unchanged == 0 && !panel.isKeyWindow,
             "A replaced card restores scroll only for its own project without activating a window", &checks)
+    }
+
+    private static func titleSequence(_ checks: inout [String]) async throws {
+        let trial = FreshExperiment(), model = trial.model
+        model.isLiveTest = true
+        model.settings.reduceMotion = false
+        let windows = model.floatingWindows
+        defer {
+            for id in model.detachedIDs { windows.dismiss(id, returning:false) }
+            trial.finish()
+        }
+        func note(_ title: String, _ x: CGFloat) throws -> NSPanel {
+            var task = SideTask(kind:.result, title:title)
+            task.scratchpad = .note(title)
+            model.sideTasks.append(task)
+            model.detachedIDs.insert(task.id)
+            guard windows.show(task.id, at:NSPoint(x:x,y:-16700)), let panel = windows.panel(for: task.id) else {
+                throw PipelineFailure.presentation
+            }
+            return panel
+        }
+        let first = try note("Orchard", -17700)
+        let next = try note("Posters", -17100)
+        let last = try note("Sketches", -16500)
+        let frame = last.frame
+        try await Task.sleep(for:.milliseconds(250))
+        try hover(last, true)
+        try await GoalProtocolCheck.waitFor { rect(last, "floating-return") != nil }
+        try hover(last, false)
+        try await Task.sleep(for:.milliseconds(310))
+        try StateMachineCheck.require(rect(last,"floating-return") != nil, "A short pointer exit keeps the title bar", &checks)
+        try hover(last, true)
+        try await Task.sleep(for:.milliseconds(310))
+        try StateMachineCheck.require(rect(last,"floating-return") != nil, "Returning cancels the pending hide", &checks)
+        try hover(last, false)
+        try await Task.sleep(for:.milliseconds(730))
+        try StateMachineCheck.require(rect(last,"card-more") == nil && last.frame == frame,
+            "A half-second away hides the entire title bar without resizing", &checks)
+        try hover(first, true)
+        try await modifiers(.command, in:first)
+        try StateMachineCheck.require(rect(first,"floating-close") != nil && rect(next,"card-more") == nil,
+            "Command on one card never awakens another hidden title", &checks)
+        try await clickCorner(first,"floating-close",flags:.command)
+        try StateMachineCheck.require(!first.isVisible && rect(next,"floating-close") != nil &&
+            rect(last,"floating-close") != nil && rect(last,"floating-pin") == nil,
+            "Only a completed Command close exposes the remaining close buttons", &checks)
+        try hover(next,true,flags:.command)
+        try await clickCorner(next,"floating-close",flags:.command)
+        try StateMachineCheck.require(!next.isVisible && rect(last,"floating-close") != nil && last.frame == frame,
+            "A second close works without releasing Command", &checks)
+        try await modifiers([], in:last)
+        try await modifiers(.command, in:last)
+        try StateMachineCheck.require(rect(last,"card-more") == nil && last.isVisible && last.frame == frame,
+            "Releasing Command ends consecutive closing, and pressing it again does not restart it", &checks)
+        try await modifiers([], in:last)
+    }
+
+    private static func filledEditor(_ checks: inout [String]) async throws {
+        let trial = FreshExperiment(), model = trial.model, id = UUID()
+        model.isLiveTest = true
+        model.settings.reduceMotion = true
+        model.settings.appearance = .light
+        let windows = model.floatingWindows
+        defer { windows.dismiss(id, returning:false); trial.finish() }
+        guard let project = InstalledProject.catalog.first(where: { $0.key == "note" }) else { throw PipelineFailure.presentation }
+        try model.commitTaskSurface(project.make(), id:id, ticket:nil)
+        model.detachedIDs.insert(id)
+        guard windows.show(id,at:NSPoint(x:-16500,y:-16500)), let panel = windows.panel(for:id),
+              let host = panel.contentView else { throw PipelineFailure.presentation }
+        await windows.waitForInitialLayout(id)
+        guard let web = GoalProtocolCheck.web(host) else { throw PipelineFailure.presentation }
+        try await GoalProtocolCheck.waitFor {
+            try await web.evaluateJavaScript("!!document.querySelector('textarea')") as? Bool == true
+        }
+        _ = try await web.evaluateJavaScript("const n=document.querySelector('textarea');n.value='hello';n.dispatchEvent(new Event('input')); void 0")
+        try hover(panel,true)
+        for (name,size) in [("initial",panel.frame.size),("narrow",NSSize(width:300,height:196)),("large",NSSize(width:508,height:420))] {
+            if name != "initial" {
+                panel.setContentSize(size)
+                windows.windowDidEndLiveResize(Notification(name:NSWindow.didEndLiveResizeNotification,object:panel))
+            }
+            try await Task.sleep(for:.milliseconds(260))
+            let fits = try await web.evaluateJavaScript("""
+                (() => {
+                  const box=s=>document.querySelector(s).getBoundingClientRect();
+                  const paper=box('main'), editor=box('textarea'), footer=box('footer');
+                  return paper.top===0 && paper.left===0 && paper.right===innerWidth && paper.bottom===innerHeight &&
+                    editor.top===0 && editor.width===innerWidth && editor.bottom===footer.top && footer.bottom===innerHeight &&
+                    document.querySelector('textarea').value==='hello' && document.documentElement.scrollHeight<=innerHeight+1
+                })()
+                """) as? Bool
+            try await GenerativeLatencyCheck.capture(panel,to:URL(fileURLWithPath:"/tmp/orvlet-adaptive-paper-\(name).png"))
+            try StateMachineCheck.require(fits == true && panel.frame.size == size,
+                "The \(name) editor fills its window, preserves input and keeps the footer at the bottom", &checks)
+        }
+    }
+
+    private static func nestedOutput(_ panel: NSPanel, web: WKWebView, checks: inout [String]) async throws {
+        let start = panel.frame
+        try hover(panel, true)
+        _ = try await web.evaluateJavaScript("""
+            (() => {
+                const main = document.querySelector('main');
+                main.style.height = main.offsetHeight + 'px';
+                const out = document.createElement('div');
+                out.id = 'preview'; out.hidden = true; main.append(out);
+                document.querySelector('#toggle').addEventListener('click', e => {
+                    e.stopImmediatePropagation();
+                    const canvas = document.createElement('canvas');
+                    canvas.width = canvas.height = 256;
+                    canvas.style.cssText = 'display:block;margin:auto';
+                    const g = canvas.getContext('2d');
+                    g.fillStyle = '#786ca0'; g.beginPath(); g.arc(128,128,106,0,2*Math.PI); g.fill();
+                    out.append(canvas); out.hidden = false;
+                }, {capture:true, once:true});
+            })()
+            """)
+        try await Task.sleep(for: .milliseconds(220))
+        try await CardAppProbe.click(web, "#toggle")
+        try hover(panel, false)
+        try await Task.sleep(for: .milliseconds(750))
+        let visible = try await web.evaluateJavaScript("""
+            document.querySelector('#preview canvas').getBoundingClientRect().bottom <= innerHeight &&
+            document.documentElement.scrollHeight <= innerHeight+2 && scrollY === 0
+            """) as? Bool
+        let expanded = panel.frame
+        let hidden = rect(panel,"floating-return") == nil && rect(panel,"card-more") == nil
+        try await modifiers(.command, in: panel)
+        let stayedHidden = rect(panel,"card-more") == nil
+        try await GenerativeLatencyCheck.capture(panel, to: URL(fileURLWithPath:"/tmp/orvlet-adaptive-nested-output.png"))
+        try await modifiers([], in: panel)
+        try StateMachineCheck.require(visible == true && expanded.height > start.height + 230 &&
+            expanded.maxY == start.maxY && panel.frame == expanded && hidden && stayedHidden,
+            "Nested output fits without moving the top edge \(start) -> \(expanded), visible \(visible == true), toolbar hidden \(hidden), Command kept it hidden \(stayedHidden)", &checks)
+        _ = try await web.evaluateJavaScript("document.querySelector('#preview').remove()")
+        try await GoalProtocolCheck.waitFor { abs(panel.frame.height - start.height) < 3 }
+        _ = try await web.evaluateJavaScript("document.querySelector('main').style.height = ''; void 0")
+        try hover(panel, true)
     }
 
     private static func adaptiveDocument(_ checks: inout [String]) async throws {
@@ -527,7 +694,8 @@ enum FloatingTaskWindowsCheck {
             .bar,.bar div{height:6px;border-radius:5px;background:var(--soft)}.bar div{width:30%;background:var(--accent)}
             section .line{padding:10px 0;border-top:1px solid var(--line);font-size:12px}b{font-weight:500}
             """, checks:[.init(selector:"#toggle",text:"Printing")])
-        let surface = TaskSurface(title:"Studio budget",markup:try app.markup(),fields:[],actions:[],state:[:])
+        var surface = TaskSurface(title:"Studio budget",markup:try app.markup(),fields:[],actions:[],state:[:])
+        surface.markup.usage = "Open Details to review expenses. Select Hide to return to your balance."
         try model.commitTaskSurface(surface, id:id, ticket:nil)
         let original = model.work.view(id)?.height
         guard let view = model.work.view(id) else { throw PipelineFailure.execution }
@@ -550,6 +718,116 @@ enum FloatingTaskWindowsCheck {
         let (panel,web) = try await open()
         await windows.waitForInitialLayout(id)
         let firstSize = panel.frame
+        func checkUsage(_ owner:NSPanel, _ name:String) async throws {
+            let before = owner.frame
+            let prefix = name == "window" ? "floating-" : "attached-"
+            try hover(owner, true)
+            try await capture(owner, name + "-rest")
+            guard let host = owner.contentView, let original = GoalProtocolCheck.web(host),
+                  let toggle = rect(owner,"card-usage-toggle"), let more = rect(owner,"card-more"),
+                  let fold = rect(owner,prefix + "return"), toggle.midX < more.midX, before.contains(toggle),
+                  before.contains(more), before.contains(fold), rect(owner,"card-usage-text") == nil
+            else { throw AppError.message("Missing stationary controls in " + name) }
+            let document = original.convert(original.bounds, to: host)
+            let status = rect(owner,"card-edit-status")
+            func stationary() -> Bool {
+                owner.frame == before && rect(owner,"card-usage-toggle") == toggle && rect(owner,"card-more") == more &&
+                rect(owner,"card-edit-status") == status && original.convert(original.bounds, to: host) == document
+            }
+            func hidden() -> Bool {
+                rect(owner,prefix + "favorite") == nil && rect(owner,prefix + "pin") == nil
+            }
+            try StateMachineCheck.require(hidden() && rect(owner,prefix + "delete") == nil,
+                name + " initially exposes only help and more at the right", &checks)
+            try await modifiers(.command, in: owner, wait: 70)
+            try StateMachineCheck.require(stationary(), name + " keeps its content in place during reveal", &checks)
+            if !model.motionReduced {
+                try await GenerativeLatencyCheck.capture(owner, to: URL(fileURLWithPath: "/tmp/orvlet-adaptive-\(name)-entering.png"))
+            }
+            try await capture(owner, name + "-command")
+            guard let star = rect(owner,prefix + "favorite"), let pin = rect(owner,prefix + "pin")
+            else { throw AppError.message("Missing Command buttons in " + name) }
+            try StateMachineCheck.require(before.contains(star) && before.contains(pin) &&
+                star.maxX <= pin.minX && pin.maxX <= toggle.minX,
+                "\(name) fits the shortcuts before help \(star) \(pin) \(toggle) in \(before)", &checks)
+            try StateMachineCheck.require(rect(owner,prefix + "close") == fold && stationary(),
+                name + " keeps the title bar and tool in place after reveal", &checks)
+            func starPixels() throws -> Data {
+                guard let host = owner.contentView else { throw PipelineFailure.presentation }
+                let area = host.convert(owner.convertFromScreen(star), from:nil).insetBy(dx: 5, dy: 5)
+                guard let bitmap = host.bitmapImageRepForCachingDisplay(in: area) else { throw PipelineFailure.presentation }
+                host.cacheDisplay(in: area, to: bitmap)
+                guard let pixels = bitmap.representation(using:.png, properties:[:]) else { throw PipelineFailure.presentation }
+                return pixels
+            }
+            let empty = try starPixels()
+            try await clickCorner(owner, prefix + "favorite", flags: .command)
+            try await GoalProtocolCheck.waitFor { model.isFavoriteCard(id) }
+            let commands = CardCommands(model:model, id:id, includeOriginal:false, showsDeletion:false)
+            let unfavorite = model.favoriteActionLabel(removing:true)
+            let font = NSFont.menuFont(ofSize:0)
+            let widths = [unfavorite, model.favoriteProtectionLabel].map {
+                ($0 as NSString).size(withAttributes:[.font:font]).width
+            }
+            try StateMachineCheck.require(commands.actions.contains { $0.id == unfavorite } &&
+                widths.allSatisfy { $0 < 175 } && !commands.canDelete,
+                name + " has short Favorites menu labels and an explicit way to remove protection", &checks)
+            try await capture(owner, name + "-protected")
+            try StateMachineCheck.require(try starPixels() != empty,
+                name + " immediately redraws the star itself after the pointer click", &checks)
+            model.scheduleCardTrash(id, owner:id)
+            try StateMachineCheck.require(model.pendingCardTrash[id] == nil && owner.frame == before &&
+                rect(owner,prefix + "favorite") == star && rect(owner,prefix + "close") == fold,
+                name + " protects this card and keeps both corners fixed", &checks)
+            try await press(owner, prefix + "favorite")
+            try await GoalProtocolCheck.waitFor { !model.isFavoriteCard(id) }
+            func pinned() -> Bool { name == "window" ? owner.level == .floating : model.pinned }
+            let wasPinned = pinned()
+            try await clickCorner(owner, prefix + "pin", flags: .command)
+            try StateMachineCheck.require(pinned() != wasPinned, name + " toggles pin on the hovered card", &checks)
+            try await press(owner, prefix + "pin")
+            try await modifiers([], in: owner)
+            if !model.motionReduced {
+                try await modifiers(.command, in: owner, wait: 60)
+                try await modifiers([], in: owner)
+                try StateMachineCheck.require(hidden() && stationary(),
+                    name + " leaves no button behind after a quick Command tap", &checks)
+            }
+            try hover(owner, false)
+            try StateMachineCheck.require(pinned() == wasPinned && hidden() && stationary() && rect(owner,prefix + "return") == fold,
+                name + " retracts both shortcuts without moving the card, help, menu or document", &checks)
+            try await press(owner,"card-usage-toggle")
+            try await GoalProtocolCheck.waitFor { rect(owner,"card-usage-text") != nil }
+            try await SideScreenCheck.snapshot(owner,path:"/tmp/orvlet-usage-\(name).png")
+            try StateMachineCheck.require(rect(owner,"card-usage-text").map { owner.frame.contains($0) } == true &&
+                owner.frame == before && rect(owner,"card-usage-toggle") == toggle,
+                "\(name) opens the help layer without resizing or shifting its controls", &checks)
+            try await press(owner,"card-usage-toggle")
+            try await GoalProtocolCheck.waitFor { rect(owner,"card-usage-text") == nil }
+            try StateMachineCheck.require(GoalProtocolCheck.web(host) === original && owner.frame == before && !owner.isKeyWindow,
+                "\(name) restores the mounted tool after help without taking focus", &checks)
+        }
+        let transition = "getComputedStyle(document.querySelector('#toggle')).transitionDuration"
+        let reduced = try await web.evaluateJavaScript(transition) as? String
+        try StateMachineCheck.require(reduced == "0s", "Reduced motion disables WebKit button transitions", &checks)
+        model.settings.reduceMotion = false
+        if !model.motionReduced {
+            try await GoalProtocolCheck.waitFor {
+                try await web.evaluateJavaScript(transition + ".includes('0.14s')") as? Bool == true
+            }
+            let feedback = try await web.evaluateJavaScript("""
+                (() => {
+                    const css=getComputedStyle(document.querySelector('#toggle'));
+                    return css.transitionProperty === 'background-color, border-color, opacity' && css.transform === 'none'
+                })()
+                """) as? Bool
+            try StateMachineCheck.require(feedback == true && firstSize == panel.frame,
+                "Turning motion on updates the mounted button without moving or replacing its window", &checks)
+        }
+        try await checkUsage(panel,"window")
+        model.settings.reduceMotion = true
+        try await GoalProtocolCheck.waitFor { try await web.evaluateJavaScript(transition) as? String == "0s" }
+        try await nestedOutput(panel, web:web, checks:&checks)
         let run = RequestRun(model:model)
         run.context = TaskRequestContext(input:"Change the display",receivedAt:.now,startPolicy:.interfaceFirst,
                                          submittedTaskID:id,owner:.workspace(id))
@@ -607,8 +885,10 @@ enum FloatingTaskWindowsCheck {
         let scrollable = try await doc.evaluateJavaScript("document.documentElement.scrollHeight > innerHeight") as? Bool
         try StateMachineCheck.require(again.frame.height <= 720 && scrollable == true && model.work.view(id)?.height == original,
             "Restoring automatic sizing bounds long content, retains scrolling and leaves the saved project unchanged", &checks)
+        // Return the list to its natural height before checking an output that fits.
         _ = try await doc.evaluateJavaScript("""
             document.querySelector('#toggle').click();
+            document.querySelector('section').style.removeProperty('height');
             document.querySelector('main').style.minWidth='420px'; void 0
             """)
         // The value uses viewport-relative type. Check after WebKit has laid
@@ -616,19 +896,48 @@ enum FloatingTaskWindowsCheck {
         try await GoalProtocolCheck.waitFor {
             guard again.frame.width >= 420 && again.frame.height <= 215 else { return false }
             return try await doc.evaluateJavaScript("""
-                Math.abs(document.querySelector('main').getBoundingClientRect().bottom + 12 - innerHeight) <= 2
+                Math.abs(document.querySelector('main').getBoundingClientRect().bottom - innerHeight) <= 2
                 """) as? Bool == true
         }
         let wide = again.frame
         try await Task.sleep(for:.milliseconds(400))
         let fitsWidth = try await doc.evaluateJavaScript("""
             document.documentElement.scrollWidth <= innerWidth+2 &&
-                document.querySelector('main').getBoundingClientRect().right <= innerWidth - 12
+                document.querySelector('main').getBoundingClientRect().left === 0 &&
+                document.querySelector('main').getBoundingClientRect().right === innerWidth &&
+                document.querySelector('.line').getBoundingClientRect().right <= innerWidth - 12
             """) as? Bool
         try StateMachineCheck.require(fitsWidth == true && again.frame == wide && wide.width <= 520,
             "An intrinsic minimum width fits with both margins and settles at \(wide.size), observed \(again.frame.size)", &checks)
         try await capture(again,"wide")
         try await checkCardShortcuts(again, web: doc, model: model, id: id, checks: &checks)
+        // Use the bottom of the offscreen display. Expanding here used to
+        // push the whole window (and the control to collapse it) upwards.
+        again.setFrameOrigin(NSPoint(x: again.frame.minX, y: -22000 + 8))
+        let atEdge = again.frame
+        try hover(again,true)
+        try await CardAppProbe.click(doc, "#toggle")
+        try await Task.sleep(for: .milliseconds(450))
+        try await capture(again, "bottom-edge")
+        let reachable = try await doc.evaluateJavaScript("""
+            (() => {
+                const rows = document.querySelector('section');
+                rows.lastElementChild.scrollIntoView({block:'end',behavior:'instant'});
+                return !rows.hidden && scrollY > 0 && rows.lastElementChild.getBoundingClientRect().bottom <= innerHeight + 1;
+            })()
+            """) as? Bool
+        try StateMachineCheck.require(again.frame == atEdge && reachable == true,
+            "At the screen edge the button stays put and the last row scrolls into view \(atEdge) -> \(again.frame)", &checks)
+        try hover(again,false)
+        try await Task.sleep(for:.milliseconds(740))
+        try await capture(again,"bottom-fit")
+        let fitsAbove = try await doc.evaluateJavaScript("""
+            document.documentElement.scrollHeight <= innerHeight + 2 && scrollY === 0 &&
+            document.querySelector('#toggle').getBoundingClientRect().top >= 0 &&
+            document.querySelector('section').lastElementChild.getBoundingClientRect().bottom <= innerHeight + 1
+            """) as? Bool
+        try StateMachineCheck.require(again.frame.minY == atEdge.minY && again.frame.height > atEdge.height &&
+            fitsAbove == true, "Once the pointer leaves, the bottom card can fit the entire list above the screen edge", &checks)
         windows.dismiss(id,returning:false)
         model.detachedIDs.remove(id)
         model.selectedTaskID = id
@@ -653,17 +962,42 @@ enum FloatingTaskWindowsCheck {
         side.orderBack(nil)
         defer { model.onResize = nil; side.orderOut(nil); side.contentView = nil }
         try await capture(side,"pinned")
+        model.pointerChanged(true)
+        try await checkUsage(side,"side")
+        model.pointerChanged(false)
         try StateMachineCheck.require(model.detailControlsVisible && rect(side,"card-edit-status").map { side.frame.contains($0) } == true,
-            "A pinned side card keeps the verified edit visible after the pointer leaves", &checks)
+            "A pinned side card keeps its edit visible during the exit delay", &checks)
+        try await Task.sleep(for:.milliseconds(650))
+        try await GenerativeLatencyCheck.capture(side, to:URL(fileURLWithPath:"/tmp/orvlet-adaptive-side-idle.png"))
+        try StateMachineCheck.require(rect(side,"card-more") == nil && side.frame == cardFrame,
+            "The attached title bar also hides without changing window size", &checks)
         model.recordTaskOutcome(id,.succeeded)
         try StateMachineCheck.require(model.cardEditStatus(id) == nil && !model.detailControlsVisible,
             "Ordinary results do not reveal edit controls on a tucked side card", &checks)
         model.pointerInside = true
+        try hover(side, true)
         model.onResize = { _ in layoutSide() }
+        try StateMachineCheck.require(model.handleCardDelete(in:side, shell:side) && model.pendingCardTrash[id]?.owner == id,
+            "Delete on the selected attached card starts the undoable countdown", &checks)
+        guard var early = model.pendingCardTrash[id] else { throw PipelineFailure.execution }
+        early.deadline = nil
+        model.undoCardTrash(id, countdown: early)
+        try StateMachineCheck.require(model.pendingCardTrash[id] == nil && !model.collapsed,
+            "Undo from the first frame of keyboard deletion still restores the attached card after the clock starts", &checks)
+        try await GoalProtocolCheck.waitFor { rect(side,"attached-return") != nil }
+        try StateMachineCheck.require(model.handleCardDelete(in:side, shell:side),
+            "Another Delete is accepted on the restored card", &checks)
+        try await press(side, "capsule-trash-undo-" + id.uuidString)
+        try StateMachineCheck.require(model.pendingCardTrash[id] == nil && !model.collapsed,
+            "Immediate Undo on the rendered keyboard deletion restores the attached card", &checks)
+        try hover(side, true)
         try await modifiers([.command, .shift], in: side)
         try await capture(side, "attached-trash")
         try await press(side, "attached-trash")
         let undoID = "capsule-trash-undo-" + id.uuidString
+        model.undoCardTrash(id, countdown: early)
+        try StateMachineCheck.require(model.pendingCardTrash[id] != nil,
+            "Undo for the previous request cannot cancel a later deletion of the same card", &checks)
         try StateMachineCheck.require(model.collapsed && side.frame.size == model.fullCompactSize
             && rect(side, undoID) != nil && model.work.snapshot.trash?[id] == nil,
             "An attached card immediately folds to a countdown in the strip before deletion", &checks)
@@ -673,6 +1007,7 @@ enum FloatingTaskWindowsCheck {
         try StateMachineCheck.require(model.pendingCardTrash.isEmpty && !model.collapsed && model.pinned
             && side.frame == cardFrame && rect(side, "attached-return") != nil,
             "Undo restores the same expanded and pinned side card", &checks)
+        try hover(side, true)
         try await modifiers(.command, in: side)
         try await capture(side, "attached-close")
         let selected = model.work.view(id)?.selected
@@ -684,10 +1019,16 @@ enum FloatingTaskWindowsCheck {
         _ = model.openLibraryCard(id, at: NSPoint(x: -16000, y: -16000))
         await windows.waitForInitialLayout(id)
         guard let last = windows.panel(for: id) else { throw AppError.message("Missing reopened card") }
-        CardCommands(model: model, id: id).delete.perform()
+        last.makeFirstResponder(nil)
+        try StateMachineCheck.require(CardDeleteKey.matches(deleteEvent(in:last), in:last) &&
+            CardDeleteKey.matches(deleteEvent(in:last, code:117), in:last) &&
+            !CardDeleteKey.matches(deleteEvent(in:last, held:true), in:last) &&
+            !CardDeleteKey.matches(deleteEvent(in:side), in:last) &&
+            model.handleCardDelete(in:last, shell:side),
+            "Delete and forward Delete target the selected window while repeats and other windows are ignored", &checks)
         try await Task.sleep(for: .milliseconds(120))
         try StateMachineCheck.require(!last.isVisible && side.frame.size == model.fullCompactSize && rect(side, undoID) != nil,
-            "With Reduce Motion, menu deletion goes straight into the main strip", &checks)
+            "With Reduce Motion, keyboard deletion goes straight into the main strip", &checks)
         try await Task.sleep(for: .milliseconds(3300))
         try StateMachineCheck.require(rect(side, undoID) == nil && windows.panel(for: id) == nil
             && model.work.snapshot.trash?[id]?.view?.selected == selected && model.pendingCardTrash.isEmpty,
@@ -704,6 +1045,8 @@ enum FloatingTaskWindowsCheck {
         model.settings.reduceMotion = true
         model.settings.appearance = .light
         var checks: [String] = []
+        try await filledEditor(&checks)
+        try await titleSequence(&checks)
         try await adaptiveDocument(&checks)
         var tea = SideTask(kind: .timer, title: "Green tea")
         tea.duration = 300
@@ -760,12 +1103,28 @@ enum FloatingTaskWindowsCheck {
         try StateMachineCheck.require(first.frame.contains(toggle) && first.frame.contains(remaining) &&
             rect(first, coffeeToggle) == nil && rect(second, teaToggle) == nil && rect(second, coffeeToggle) != nil,
             "Each separate timer window shows only its own countdown", &checks)
+        try hover(first, true)
+        try await modifiers(.command, in: second)
+        try StateMachineCheck.require(rect(first, "floating-pin") != nil && rect(first, "floating-close") != nil &&
+            rect(second, "floating-pin") == nil && rect(second, "floating-return") == nil &&
+            rect(first, teaToggle) == toggle && rect(first, "timer-remaining-" + tea.id.uuidString) == remaining,
+            "Only the hovered timer reveals actions, even when Command arrives in a different panel", &checks)
+        try hover(first, false, flags: .command)
+        try hover(second, true, flags: .command)
+        try await Task.sleep(for:.milliseconds(240))
+        try StateMachineCheck.require(rect(first, "floating-pin") == nil && rect(second,"card-more") == nil,
+            "Passing over a hidden title with Command held cannot reveal it before a close", &checks)
+        try await modifiers([], in: second)
+        try StateMachineCheck.require(rect(second, "floating-pin") == nil && rect(second, "floating-return") != nil,
+            "Releasing Command restores ordinary hover", &checks)
+        try hover(second, false)
+        try hover(first, true)
         try await press(first, teaToggle)
         try StateMachineCheck.require(model.sideTasks.first(where: { $0.id == tea.id })?.deadline != nil &&
             model.sideTasks.first(where: { $0.id == coffee.id })?.deadline == nil,
             "A detached timer control operates only its own countdown while a different task is selected", &checks)
         try await GenerativeLatencyCheck.capture(first, to: URL(fileURLWithPath: "/tmp/orvlet-floating-timer.png"))
-        let point = NSPoint(x: 50, y: content.isFlipped ? 17 : content.bounds.height - 17)
+        let point = NSPoint(x: 80, y: content.isFlipped ? 17 : content.bounds.height - 17)
         guard let title = content.hitTest(content.convert(point, to: content.superview)) as? WindowDragArea.DragView,
               let click = NSEvent.mouseEvent(with: .rightMouseDown, location: content.convert(point, to: nil),
                 modifierFlags: [], timestamp: 0, windowNumber: first.windowNumber, context: nil,
@@ -797,10 +1156,12 @@ enum FloatingTaskWindowsCheck {
             model.sideTasks.first(where: { $0.id == tea.id })?.deadline != nil && second.isVisible,
             "Close returns one running timer to the strip without interrupting the other panel", &checks)
         let reopened = try open(tea.id)
+        try hover(second, true)
+        try await GoalProtocolCheck.waitFor { rect(second,"floating-return") != nil }
         try StateMachineCheck.require(reopened.level == .normal && reopened.frame.size == resized,
             "Explicit size and pin choices survive a round trip", &checks)
         guard let other = second.contentView,
-              let otherTitle = other.hitTest(other.convert(NSPoint(x: 50, y: other.isFlipped ? 17 : other.bounds.height - 17), to: other.superview)) as? WindowDragArea.DragView,
+              let otherTitle = other.hitTest(other.convert(NSPoint(x: 80, y: other.isFlipped ? 17 : other.bounds.height - 17), to: other.superview)) as? WindowDragArea.DragView,
               let otherMenu = otherTitle.menu(for: click), otherMenu.items.last?.title == model.deleteTaskLabel,
               otherMenu.items.dropLast().last?.isSeparatorItem == true,
               DebugHarness.accessibleElement("floating-trash", in: other) == nil
@@ -944,7 +1305,16 @@ enum FloatingTaskWindowsCheck {
         }
         let minimum = first.frame.size
         for pinned in [false, true, false] {
-            try await press(first, "floating-pin")
+            let title = try dragTarget(first, 80, 17)
+            let name = pinned ? model.settings.commandBarLanguage.text("置顶", "Pin") : model.settings.commandBarLanguage.text("取消置顶", "Unpin")
+            guard let event = NSEvent.mouseEvent(with: .rightMouseDown, location: NSPoint(x: 80, y: minimum.height - 17),
+                modifierFlags: [], timestamp: 0, windowNumber: first.windowNumber, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: 1),
+                let menu = title.menu(for: event), menu.indexOfItem(withTitle: name) >= 0 else {
+                throw AppError.message("Missing pin action in the card menu")
+            }
+            menu.performActionForItem(at: menu.indexOfItem(withTitle: name))
+            try await Task.sleep(for: .milliseconds(100))
             try StateMachineCheck.require(first.level == (pinned ? .floating : .normal) && first.frame.size == minimum,
                 "Changing pin state does not resize the timer", &checks)
         }
@@ -1056,6 +1426,12 @@ enum FloatingTaskWindowsCheck {
             }
             try StateMachineCheck.require(width > 600 ? queue.minX > play.maxX : queue.maxY < play.minY,
                 "Queue follows the available width in a \(width)pt player", &checks)
+            for _ in 0..<2 {
+                try await press(player, "music-queue")
+                let after = rect(player, "music-playback")
+                try StateMachineCheck.require(after == play && rect(player, "music-queue") == queue,
+                    "Queue disclosure keeps its header and playback button fixed at \(width)pt \(play) -> \(String(describing:after))", &checks)
+            }
         }
         model.settings.appearance = .dark
         model.detachTask(timerTool.id, at: first.frame.origin)
@@ -1069,6 +1445,28 @@ enum FloatingTaskWindowsCheck {
         else { throw AppError.message("Missing timer list or editor hit regions: " + String(describing: exclusions)) }
         try StateMachineCheck.require(list.maxY < timers.frame.height - 34 && editor.maxX < timers.frame.width,
             "A wide timer window fits five rows alongside its editor", &checks)
+        let toggles = entries.map { "timer-toggle-" + $0.id.uuidString }
+        let rowFrames = toggles.compactMap { rect(timers, $0) }
+        guard let last = toggles.last else { throw PipelineFailure.execution }
+        try await press(timers, last)
+        try StateMachineCheck.require(rowFrames.count == entries.count && toggles.compactMap { rect(timers, $0) } == rowFrames
+            && model.sideTasks.first(where: { $0.id == entries.last?.id })?.deadline != nil,
+            "Resuming the last countdown does not swap its position with another row", &checks)
+        try await press(timers, last)
+        let historyA = try model.startTimerFromTool(seconds: 120, title: "Drying", windowID: timerTool.id)
+        let historyB = try model.startTimerFromTool(seconds: 180, title: "Cooling", windowID: timerID)
+        model.timerAction(historyA, action: "stop")
+        model.timerAction(historyB, action: "stop")
+        try await resize(first, 420, 370, "sibling-history")
+        let other = rect(first, "timer-history")
+        let local = rect(timers, "timer-history")
+        try await press(timers, "timer-history")
+        try StateMachineCheck.require(local != nil && other != nil && rect(first, "timer-history") == other
+            && rect(timers, "timer-history") == local && rect(timers, "timer-restart-" + historyA.uuidString) != nil
+            && rect(first, "timer-restart-" + historyB.uuidString) == nil,
+            "History expands in its own window only, without moving either header", &checks)
+        try await press(timers, "timer-history")
+        model.sideTasks.removeAll { $0.id == historyA || $0.id == historyB }
         model.returnToCapsule(timerTool.id)
         let readingPanel = try open(reader.id)
         try await resize(readingPanel, 920, 360, "reading-wide")
