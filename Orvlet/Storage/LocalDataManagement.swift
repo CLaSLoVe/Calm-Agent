@@ -160,7 +160,7 @@ extension AppModel {
         setClearPhase(true, for: keys)
         removeReminders { removed.contains($0.id) }
         for (id, ids) in confirmed {
-            invalidateConversation(id, removed: ids)
+            invalidateConversation(id, removed: ids, keepDrafts: true)
         }
         messages.removeAll { removed.contains($0.id) }
         persistClearedConversation()
@@ -213,7 +213,8 @@ extension AppModel {
         return tasksCleared && sitesCleared
     }
 
-    private func invalidateConversation(_ taskID: UUID?, removed: Set<UUID>) {
+    private func invalidateConversation(_ taskID: UUID?, removed: Set<UUID>, keepDrafts: Bool = false) {
+        readingRequests.invalidateConversations(taskID, keepDrafts: keepDrafts)
         goalConversations.invalidate(taskID, messages: removed)
         for key in Array(retryHints.keys) where taskID == nil || key == taskID || retrySources[key].map(removed.contains) == true {
             retryHints[key] = nil
@@ -239,7 +240,6 @@ extension AppModel {
     private func eraseConversationText(_ taskID: UUID?) {
         let removed = Set(messages.lazy.filter { taskID == nil || $0.taskID == taskID }.map(\.id))
         invalidateConversation(taskID, removed: removed)
-        readingRequests.invalidateConversations(taskID)
         if let taskID {
             messages.removeAll { $0.taskID == taskID }
             conversationDrafts[taskID] = nil

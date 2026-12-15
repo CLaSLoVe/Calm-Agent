@@ -16,6 +16,7 @@
             let report = URL(fileURLWithPath: "/tmp/orvlet-task-history-checks.json")
             do {
                 try await checkHistoryPanel(&checks)
+                try await clearDuringReading(&checks)
                 try await recycleProjects(&checks)
                 try await closeSharedProjects(&checks)
                 try JSONSerialization.data(withJSONObject: ["ok": true, "checks": checks]).write(to: report)
@@ -24,6 +25,30 @@
                 try? JSONSerialization.data(withJSONObject: ["ok": false, "checks": checks, "error": error.localizedDescription]).write(to: report)
                 exit(1)
             }
+        }
+
+        private static func clearDuringReading(_ checks: inout [String]) async throws {
+            let trial = FreshExperiment(), model = trial.model
+            let id = UUID(), message = model.appendMessage("Rewrite this", isUser:true, taskID:id)
+            defer { model.readingRequests.completionCheck = nil; trial.finish() }
+            var ended = false
+            model.readingRequests.completionCheck = { _, paint in
+                paint("First line")
+                try? await Task.sleep(for:.seconds(1))
+                ended = true
+                return "Obsolete answer"
+            }
+            model.readingRequests.begin("Rewrite this",id:id,messageID:message,intent:.rewrite,input:.inline)
+            try await GoalProtocolCheck.waitFor { model.sideTasks.first { $0.id == id }?.reading?.answer == "First line" }
+            model.readingRequests.drafts[id] = "Keep this unsent draft"
+            model.openTaskHistory()
+            model.clearHistoryChats(model.historyChatSelection)
+            try await GoalProtocolCheck.waitFor { ended }
+            let card = model.sideTasks.first { $0.id == id }?.reading
+            try StateMachineCheck.require(card?.phase == .stopped && card?.answer == "First line"
+                && model.readingRequests.drafts[id] == "Keep this unsent draft"
+                && model.messages.isEmpty && model.readingRequests.userActivities.isEmpty,
+                "History stops the old reader, rejects late text and preserves its partial card and unsent draft", &checks)
         }
 
         private static func checkHistoryPanel(_ checks: inout [String]) async throws {

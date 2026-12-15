@@ -177,15 +177,15 @@ final class ReadingRequests {
         update(id, phase: .stopped)
     }
 
-    func invalidateConversations(_ owner: UUID?) {
+    func invalidateConversations(_ owner: UUID?, keepDrafts: Bool = false) {
         let ids = Set(jobs.keys).union(awaitingContent).union(materials.keys).union(drafts.keys).union(scrollOffsets.keys)
         for id in ids where owner == nil || owner == id {
             stop(id)
-            cancel(id)
+            cancel(id, keepDrafts: keepDrafts)
         }
     }
 
-    func cancel(_ id: UUID) {
+    func cancel(_ id: UUID, keepDrafts: Bool = false) {
         if awaitingContent.remove(id) != nil, let i = index(id), let reading = model.sideTasks[i].reading {
             model.finishCommandDelivery(reading.messageID)
             model.requestedLocations[id] = nil
@@ -193,7 +193,7 @@ final class ReadingRequests {
         jobs.removeValue(forKey: id)?.task.cancel()
         materials[id] = nil
         scrollOffsets[id] = nil
-        drafts[id] = nil
+        if !keepDrafts { drafts[id] = nil }
     }
 
     private func index(_ id: UUID) -> Int? { model.sideTasks.firstIndex(where: { $0.id == id && $0.reading != nil }) }
