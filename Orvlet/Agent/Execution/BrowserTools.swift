@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import WebKit
 
 @MainActor
@@ -18,6 +18,7 @@ extension AgentController {
             } catch is MusicSelectionUnavailable {
                 return try await recoverMusicSearch(music)
             }
+        case "screenshot": return try await reviewPage(revision:revision)
         case "observe":
             if model.requestPageID == nil {
                 guard let id = model.activeRequest?.sourceCandidateID else { throw PipelineFailure.targetUnavailable }
@@ -89,7 +90,7 @@ extension AgentController {
             freshSourceLoaded = true
             return context(page, detail: "page")
         case "act":
-            var input = input
+            var input = try checkedPointer(input)
             if input["action"] as? String == "media", ["play", "toggle"].contains(input["operation"] as? String ?? "") {
                 model.activeRequest?.expectsPlayback = true
                 model.markPlaybackTask(model.browser.id)
@@ -134,6 +135,10 @@ extension AgentController {
                 }
             }
             let actionResult = try await model.performBrowserAction(input)
+            if input["action"] as? String == "pointer" && input["operation"] as? String == "up" {
+                pointerOwner = nil
+                pointerBrowser = nil
+            } else if input["action"] as? String != "pointer" { reviewedPage = nil }
             try Task.checkCancellation()
             guard revision == steeringRevision else { return ["superseded": true] }
             if input["action"] as? String == "reload" { freshSourceLoaded = true }

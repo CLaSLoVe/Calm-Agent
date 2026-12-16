@@ -13,7 +13,8 @@ extension AgentController {
     @discardableResult
     func checkSurface(_ surface: TaskSurface, retainedWorkflow: ProjectProgram? = nil, localTextKey:String? = nil) async throws -> Double {
         let scope = ToolExecutionScope.current
-        let verified = try await CardAppProbe.verify(surface, required: scope?.requiredSignals ?? [])
+        let verified = try await CardAppProbe.verify(surface, required: scope?.requiredSignals ?? [],
+                                                     interactions: scope?.requiredInteractions ?? [])
         var height = verified.height
         guard (scope?.requiredClipboard ?? []).isSubset(of:verified.copied) else {
             throw ToolArgumentError(path:"$.app.checks", issue:"Verify the requested copy button with copiedType and copied or copiedFrom.",checkFailure:.clipboard)

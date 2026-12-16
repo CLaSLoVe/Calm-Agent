@@ -2,6 +2,15 @@
   if (window.__orvlet) return;
   const refs = new Map();
   let revision = 0;
+  let held = null;
+  const releasePointer = owner => {
+    if (!held || (owner !== undefined && held.owner !== owner)) return;
+    const {target,point}=held;
+    held=null;
+    target.dispatchEvent(new PointerEvent('pointercancel',{...point,buttons:0,bubbles:true,composed:true}));
+  };
+  window.addEventListener('blur',()=>releasePointer());
+  window.addEventListener('pagehide',()=>releasePointer());
   let interaction = '';
   let readingBindings = [];
   let focusedReadables = [];
@@ -165,7 +174,7 @@
       currentTime: m?.currentTime || 0, duration: Number.isFinite(m?.duration) ? m.duration : 0};
   };
   window.__orvlet = {
-    state,
+    state, releasePointer,
     setReminderMusicGain,
     replaceMediaSource(page, failed, next, remembered = false) {
       const m = media();
@@ -244,6 +253,10 @@
     },
     async act(a) {
       if (a.expectedPage && a.expectedPage !== location.href) throw Error('The source page has changed.');
+      if (a.expectedViewport && a.expectedViewport !== JSON.stringify([location.href,innerWidth,innerHeight,scrollX,scrollY])) {
+        releasePointer(a.gestureOwner);
+        throw Error('The page moved. Inspect the visible page again.');
+      }
       if (a.action === 'observe') return this.observe();
       if (['back','forward','reload'].includes(a.action)) {
         setTimeout(() => a.action === 'reload' ? location.reload() : history.go(a.action === 'back' ? -1 : 1), 0);
@@ -328,13 +341,36 @@
         return {ok:true,synthetic:true};
       }
       if (a.action === 'pointer') {
-        const target = e || document.elementFromPoint(Number(a.x),Number(a.y));
-        if(!target) throw Error('Pointer target not found.');
-        if (a.operation !== 'move') protectPlayback(target);
+        const op=a.operation || 'click', owner=a.gestureOwner || '';
+        if (!['move','down','up','click'].includes(op)) throw Error('Invalid pointer operation.');
+        if (held && (held.owner !== owner || !held.target.isConnected || op==='down' || op==='click')) releasePointer();
+        if (a.id && !e && !held) throw Error('Page changed. Inspect before acting.');
+        const target = held?.target || e || document.elementFromPoint(Number(a.x), Number(a.y));
+        if (!target?.isConnected || target.disabled) { releasePointer(); throw Error('Pointer target not found.'); }
+        if (op==='down' || op==='click') protectPlayback(target);
         const rect=target.getBoundingClientRect();
-        const x=Number.isFinite(a.x)?a.x:rect.x+rect.width/2,y=Number.isFinite(a.y)?a.y:rect.y+rect.height/2;
-        const send=(type,buttons)=>{target.dispatchEvent(new PointerEvent('pointer'+type,{clientX:x,clientY:y,pointerId:1,pointerType:'mouse',buttons,bubbles:true,composed:true}));target.dispatchEvent(new MouseEvent('mouse'+type,{clientX:x,clientY:y,buttons,bubbles:true,composed:true}));};
-        if(a.operation==='move')send('move',0);else if(a.operation==='down')send('down',1);else if(a.operation==='up')send('up',0);else{send('down',1);send('up',0);target.click();}
+        const axis=(value,start,size)=>Number.isFinite(value) ? (a.relative ? start + size*value : value) : start + size/2;
+        const point={clientX:axis(a.x,rect.x,rect.width),clientY:axis(a.y,rect.y,rect.height),
+          pointerId:1,pointerType:'mouse',isPrimary:true,bubbles:true,cancelable:true,composed:true};
+        const send=(type,buttons)=>{
+          const init={...point,buttons,button:type==='move'?-1:0,pressure:buttons?0.5:0};
+          target.dispatchEvent(new PointerEvent('pointer'+type,init));
+          target.dispatchEvent(new MouseEvent('mouse'+type,{...init,button:0}));
+        };
+        if (op==='move') {
+          if (held) held.point=point;
+          send('move',held?1:0);
+        } else if (op==='down') {
+          held={target,owner,point};
+          send('down',1);
+        } else if (op==='up') {
+          held=null;
+          send('up',0);
+        } else {
+          send('down',1);
+          send('up',0);
+          target.click();
+        }
         return {ok:true,synthetic:true};
       }
       if (a.action === 'click' && !e && Number.isFinite(a.x) && Number.isFinite(a.y)) e = document.elementFromPoint(a.x,a.y);

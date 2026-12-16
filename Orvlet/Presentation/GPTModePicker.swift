@@ -62,7 +62,84 @@ private extension GPTMode {
         switch self {
         case .performance: "Sol Ultrafast for tasks and Luna Fast for suggestions."
         case .balanced: "Sol Standard for tasks and Luna Standard for suggestions."
-        case .economy: "Luna Standard for all tasks. Suggestions load on demand."
+        case .economy: "Luna Standard for tasks. Suggestions load on demand."
         }
+    }
+}
+
+struct CardModelControl: View {
+    let model: AppModel
+    let id: UUID
+    let selection: CardModelSelection
+
+    var body: some View {
+        let name = selection.fallback.title
+        CardModelPicker(model: selection.effective, label: model.userText("卡片模型", "Card model"),
+            defaultOption: model.userText("跟随默认（\(name)）", "Use default (\(name))"),
+            followsDefault: selection.pinned == nil) { choice in
+                do { try model.setCardModel(choice, in: id, expecting: selection) }
+                catch { model.attachmentIssue = (id, error.localizedDescription) }
+            }
+            .frame(width: 60, height: WorkflowDisclosure.height)
+    }
+}
+
+struct CardModelPicker: NSViewRepresentable {
+    let model: CardModel
+    let label: String
+    var defaultOption: String?
+    var followsDefault = false
+    let select: (CardModel?) -> Void
+
+    final class Coordinator: NSObject {
+        var select: (CardModel?) -> Void
+        init(_ select: @escaping (CardModel?) -> Void) { self.select = select }
+        @objc func choose(_ item: NSMenuItem) {
+            guard let raw = item.representedObject as? String else { return }
+            if raw == "default" { select(nil) }
+            else if let model = CardModel(rawValue: raw) { select(model) }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(select) }
+
+    func makeNSView(context: Context) -> NSPopUpButton {
+        let inline = defaultOption != nil
+        let button = NSPopUpButton(frame: .zero, pullsDown: inline)
+        button.identifier = NSUserInterfaceItemIdentifier(inline ? "card-model" : "default-card-model")
+        button.controlSize = .small
+        button.font = .systemFont(ofSize: inline ? 11 : 12, weight: .medium)
+        button.autoenablesItems = false
+        button.isBordered = !inline
+        func append(_ title: String, _ value: String) {
+            let item = NSMenuItem(title: title, action: #selector(Coordinator.choose(_:)), keyEquivalent: "")
+            item.target = context.coordinator
+            item.representedObject = value
+            button.menu?.addItem(item)
+        }
+        if let defaultOption {
+            button.addItem(withTitle: model.title)
+            append(defaultOption, "default")
+        }
+        for option in CardModel.allCases { append(option.title, option.rawValue) }
+        return button
+    }
+
+    func updateNSView(_ button: NSPopUpButton, context: Context) {
+        context.coordinator.select = select
+        button.setAccessibilityLabel(label)
+        button.toolTip = label
+        if let defaultOption {
+            button.title = model.title
+            button.item(at: 1)?.title = defaultOption
+            for item in button.itemArray {
+                let value = item.representedObject as? String
+                item.state = value == (followsDefault ? "default" : model.rawValue) ? .on : .off
+            }
+        } else { button.selectItem(withTitle: model.title) }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSPopUpButton, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions(by: nsView.intrinsicContentSize)
     }
 }

@@ -24,6 +24,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var wasPinned = false
     private var lastContentSize: NSSize?
     var ambientFrame: NSRect { model.shellLayout.compact }
+    var capsuleDisplays: () -> [PresentationDisplay] = { PresentationDisplay.connected }
+    private var parking: CapsuleParking?
+    private var compactDisplay: PresentationDisplay?
     private var compactHome: NSRect?
     private var lastShowingWeb = false
     private var outsideMonitor: Any?
@@ -38,7 +41,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let self else { return }
         switch event {
         case .down:
-            shortcutOpenedPanel = !model.commandPanelVisible
+            // A submitted bar can still be visible during its dismissal animation.
+            shortcutOpenedPanel = !model.commandPanelVisible || model.commandThinking
             if shortcutOpenedPanel {
                 model.selectChat(true, automatic:true)
             } else if let display = model.pointerDisplay, let window = commandPanel, !display.owns(window.frame) {
@@ -59,7 +63,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     private var programmaticResizeCount = 0
     private var userResizeActive = false
-    private var userMoveActive = false
+    private var displayRefreshPending = false
+    private var moveOrigin: NSPoint?
+    private var userMoveActive: Bool { moveOrigin != nil }
     private var moveInterruptedAnimation = false
     private let shellMotion = CalmMotionDriver()
     private let stackFade = CalmMotionDriver()
@@ -79,9 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         #else
             NSApp.setActivationPolicy(.accessory)
         #endif
-        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let home = restoredCompactFrame(screens: NSScreen.screens.map(\.visibleFrame), main: screen)
-        compactHome = home
+        let home = restoredCompactFrame()
         let size = home.size
         panel = ShellPanel(
             contentRect: home,
@@ -115,8 +119,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.commandSubmissionDisplay = { [weak self] in
             self?.commandPanel?.screen.map { PresentationDisplay(frame: $0.frame, visible: $0.visibleFrame) }
         }
-        model.onPresentTask = { [weak self] display in self?.placeShell(on: display) }
-        model.onParkCapsule = { [weak self] in self?.parkCapsuleInCorner() }
         model.onResize = { [weak self] size in self?.resize(to: size) }
         model.onStackOpacity = { [weak self] value in
             guard let self, !self.panel.ignoresMouseEvents else { return }
@@ -199,43 +201,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    func restoredCompactFrame(screens: [NSRect], main: NSRect) -> NSRect {
+    func restoredCompactFrame() -> NSRect {
+        let displays = capsuleDisplays()
         let size = model.fullCompactSize
-        var home = NSRect(x: main.maxX - size.width - 42, y: main.maxY - size.height - 80,
-                          width: size.width, height: size.height)
-        var screen = main
-        if let value = model.preferences.string(forKey: "capsule.parkingFrame") {
-            let saved = NSRectFromString(value)
-            if !saved.isEmpty && saved.midX.isFinite && saved.midY.isFinite {
-                let center = NSPoint(x: saved.midX, y: saved.midY)
-                screen = screens.first { $0.contains(center) } ?? main
-                home = DockCorner(anchor: saved, screen: screen).align(size, to: saved)
-            }
+        guard let first = displays.first,
+              let saved = CapsuleParking.restore(from: model.preferences, displays: displays, size: size) else {
+            return compactHome ?? NSRect(origin: NSPoint(x: 42, y: 80), size: size)
         }
-        return ShellLayout.place(anchor: home, content: nil, orientation: model.settings.compactLayout, screen: screen).compact
+        let prior = compactDisplay?.identifier.flatMap { id in displays.first { $0.identifier == id } }
+        let display = saved.display(in: displays) ?? prior ?? first
+        parking = saved
+        compactDisplay = display
+        let home = ShellLayout.place(anchor: saved.anchor(on: display, size: size), content: nil,
+                                     orientation: model.settings.compactLayout, screen: display.visible).compact
+        compactHome = home
+        return home
     }
 
-    private func saveCompactHome() {
-        if let compactHome { model.preferences.set(NSStringFromRect(compactHome), forKey: "capsule.parkingFrame") }
-    }
-
-    func parkCapsuleInCorner(in visibleFrame: NSRect? = nil) {
-        guard let panel, let screen = visibleFrame ?? panel.screen?.visibleFrame else { return }
-        let corner = DockCorner(anchor: compactHome ?? panel.frame, screen: screen)
-        compactHome = corner.align(model.fullCompactSize, to: screen.insetBy(dx: 8, dy: 8))
-    }
-
-    func placeShell(on display: PresentationDisplay) {
-        guard let panel, !userMoveActive, !userResizeActive, !model.sourceIsFullscreen,
-              !(model.pinned && model.shellExpanded) else { return }
-        let home = compactHome ?? (model.shellLayout.compact.isEmpty ? panel.frame : model.shellLayout.compact)
-        guard !display.owns(home) else { return }
-        let source = NSScreen.screens.first { $0.frame.contains(NSPoint(x: home.midX, y: home.midY)) }
+    func refreshCapsuleDisplay() {
+        guard let panel else { return }
+        displayRefreshPending = userMoveActive || userResizeActive
+        guard !displayRefreshPending else { return }
+        let previous = compactDisplay
+        _ = restoredCompactFrame()
+        guard compactDisplay != previous || panel.frame != model.shellLayout.frame else { return }
         shellMotion.cancel()
         targetShellLayout = nil
         lastRevealSource = nil
-        compactHome = display.anchor(home, from: source?.visibleFrame)
-        resize(to: model.windowSize, in: display.visible, immediately: true)
+        resize(to: model.windowSize, immediately: true)
     }
 
     func resize(to size: NSSize, in visibleFrame: NSRect? = nil, immediately: Bool = false) {
@@ -244,11 +237,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         defer { programmaticResizeCount -= 1 }
         let compact = model.compactSize
         let home = compactHome ?? panel.frame
-        let reference = model.compactRailTucked && model.shellLayout.edge != nil ? model.shellLayout.content : home
-        let center = NSPoint(x: reference.midX, y: reference.midY)
-        let screen = visibleFrame ?? NSScreen.screens.first(where: { $0.frame.contains(center) })?.visibleFrame
-            ?? panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? home
-        let full = DockCorner(anchor: home, screen: screen).align(model.fullCompactSize, to: home)
+        let screen = visibleFrame ?? compactDisplay?.visible ?? panel.screen?.visibleFrame ?? home
+        let full: NSRect
+        if let parking, let compactDisplay {
+            full = parking.anchor(on: compactDisplay, size: model.fullCompactSize)
+        } else {
+            full = DockCorner(anchor: home, screen: screen).align(model.fullCompactSize, to: home)
+        }
         let parked = ShellLayout.place(anchor: full, content: nil, orientation: model.settings.compactLayout, screen: screen).compact
         compactHome = parked
         let requested = model.shellContentSize
@@ -367,43 +362,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowMoveChanged(_ active: Bool) {
-        userMoveActive = active
+        guard active != userMoveActive else { return }
         if active {
+            moveOrigin = panel.frame.origin
             moveInterruptedAnimation = shellMotion.isRunning
             shellMotion.cancel()
             if moveInterruptedAnimation { targetShellLayout = nil }
         } else {
             synchronizeWindowMove()
-            saveCompactHome()
+            if moveOrigin != panel.frame.origin { saveCapsuleDrop() }
+            moveOrigin = nil
             moveInterruptedAnimation = false
         }
         model.controlInteraction(active)
-        if !active { model.onResize?(model.windowSize) }
+        if !active {
+            if displayRefreshPending { refreshCapsuleDisplay() }
+            model.onResize?(model.windowSize)
+        }
+    }
+
+    private func saveCapsuleDrop() {
+        let home = compactHome ?? model.shellLayout.compact
+        let displays = capsuleDisplays()
+        let target = model.compactRailTucked ? panel.frame : model.shellLayout.compact
+        let display = displays.first { $0.owns(target) } ?? displays.first { $0.owns(home) }
+            ?? displays.first { $0.frame.intersects(target) } ?? compactDisplay
+        guard let display else { return }
+        let frame = ShellLayout.place(anchor: home, content: nil, orientation: model.settings.compactLayout,
+                                      screen: display.visible).compact
+        compactHome = frame
+        compactDisplay = display
+        parking = CapsuleParking(frame: frame, on: display)
+        parking?.saveDrop(in: model.preferences)
     }
 
     func windowDidMove(_ notification: Notification) {
-        guard notification.object as? NSWindow === panel, programmaticResizeCount == 0, !userResizeActive else {
-            return
+        guard notification.object as? NSWindow === panel, programmaticResizeCount == 0, !userResizeActive else { return }
+        if userMoveActive {
+            synchronizeWindowMove()
+        } else if !shellMotion.isRunning, !model.shellLayout.frame.isEmpty, panel.frame != model.shellLayout.frame {
+            // AppKit can reposition a panel on its own, including before a screen change notification.
+            applyShellLayout(model.shellLayout)
         }
-        synchronizeWindowMove()
     }
 
     private func synchronizeWindowMove() {
         let delta = NSPoint(
             x: panel.frame.minX - model.shellLayout.frame.minX, y: panel.frame.minY - model.shellLayout.frame.minY)
         guard delta != .zero else { return }
-        let wasAnimating = shellMotion.isRunning
-        shellMotion.cancel()
-        if let home = compactHome {
-            compactHome = home.offsetBy(dx: delta.x, dy: delta.y)
-        }
         var layout = model.shellLayout.translated(x: delta.x, y: delta.y)
         layout.frame = panel.frame
+        compactHome = compactHome?.offsetBy(dx: delta.x, dy: delta.y) ?? layout.compact
         model.shellLayout = layout
-        targetShellLayout = wasAnimating || moveInterruptedAnimation ? nil : layout
-        if compactHome == nil { compactHome = layout.compact }
-        if !userMoveActive { saveCompactHome() }
-        if wasAnimating { resize(to: model.windowSize) }
+        targetShellLayout = moveInterruptedAnimation ? nil : layout
     }
 
     func dismissDetails(at point: NSPoint) {
@@ -437,7 +448,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.model.predictionEngine.leaveTask()
             }
         }
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [
+        localMonitor = makeLocalDismissalMonitor()
+    }
+
+    func makeLocalDismissalMonitor() -> Any? {
+        NSEvent.addLocalMonitorForEvents(matching: [
             .leftMouseDown, .rightMouseDown, .leftMouseUp, .keyDown, .scrollWheel,
         ]) {
             [weak self] event in
@@ -550,6 +565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lastContentSize = model.shellContentSize
         userResizeActive = false
         model.controlInteraction(false)
+        if displayRefreshPending { refreshCapsuleDisplay() }
         model.onResize?(model.windowSize)
     }
     func windowDidResize(_ notification: Notification) {
@@ -563,7 +579,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationDidChangeScreenParameters(_ notification: Notification) {
-        guard finishedLaunching, !model.isLiveTest, let display = model.pointerDisplay else { return }
+        guard finishedLaunching, !model.isLiveTest else { return }
+        refreshCapsuleDisplay()
+        guard let display = model.pointerDisplay else { return }
         answerWindow.update()
         defer { activityStrip?.update() }
         let screens = NSScreen.screens
@@ -573,9 +591,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } else {
                 placeCommandPanel(on: display)
             }
-        }
-        if let panel, !screens.contains(where: { $0.frame.intersects(panel.frame) }) {
-            resize(to: model.windowSize, in: display.visible, immediately: true)
         }
     }
 
@@ -591,7 +606,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func applicationWillTerminate(_ notification: Notification) {
         model.taskRuntime.stopAll()
-        saveCompactHome()
         model.stopReminderRepeats()
         model.voiceInput.cancel()
         model.stopReminderSound()
@@ -659,7 +673,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window.setFrame(display.commandFrame(size: size), display: true)
         }
         resizeCommandPanel(in: display.visible)
-        if model.collapsed { placeShell(on: display) }
+    }
+
+    func prepareCommandPanelForDisplay(_ window: NSWindow) {
+        // A pending dismissal must not order out the restored panel.
+        commandFade.cancel()
+        if window.ignoresMouseEvents || !window.isVisible { commandResize.cancel(); targetCommandFrame = nil }
     }
 
     func showCommandPanel(_ visible: Bool, restoreFocus: Bool = true) {
@@ -668,9 +687,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let fresh = commandPanel == nil
             if fresh { commandPanel = makeCommandPanel() }
             guard let window = commandPanel else { return }
-            // A pending dismissal must not order out the restored panel.
-            commandFade.cancel()
-            if window.ignoresMouseEvents || !window.isVisible { commandResize.cancel(); targetCommandFrame = nil }
+            prepareCommandPanelForDisplay(window)
             model.commandPanelVisible = true
             model.chatVisible = true
             if (fresh || restoreFocus), let display = model.pointerDisplay {
@@ -713,7 +730,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func showPet() {
-        if let display = model.pointerDisplay { placeShell(on: display) }
         showShell(true)
     }
     @objc func quit() { NSApp.terminate(nil) }

@@ -46,11 +46,13 @@ SUITES = {
     **{name: ('--composer-input-check', f'orvlet-{name}.json') for name in ('single-image-live','photo-card-live')},
     'resources-live': ('--composer-input-check', 'orvlet-resources-live.json'),
     'project-runtime': ('--composer-input-check', 'orvlet-project-runtime.json'),
+    'host-tools': ('--composer-input-check', 'orvlet-host-tools.json'),
     'public-assets-live': ('--composer-input-check', 'orvlet-public-assets-live.json'),
     'project-live': ('--composer-input-check', 'orvlet-project-live.json'),
     'generalization-live': ('--composer-input-check', 'orvlet-generalization-live.json'),
     'workflow-live': ('--composer-input-check', 'orvlet-workflow-live.json'),
     'attachments-live': ('--composer-input-check', 'orvlet-attachments-live.json'),
+    'collection-live': ('--composer-input-check', 'orvlet-collection-live.json'),
     'dialogue-live': ('--composer-input-check', 'orvlet-dialogue-live.json'),
     'intent-live': ('--composer-input-check', 'orvlet-intent-live.json'),
     'native-grouped': ('--native-browser-check', 'orvlet-native-grouped.json'),
@@ -81,7 +83,7 @@ BACKGROUND_SUITES = ('composer-input', 'state-machines', 'model-api', 'memory')
 
 def select_suites(suites, full, show_ui):
     if full:
-        return [name for name in SUITES if name not in (*COMPOSITION_LIVE, 'core', 'native-video', 'source-lookup-live', 'prediction-live', 'workflow-live', 'generalization-live', 'resources-live', 'single-image-live', 'photo-card-live', 'resource-file-live', 'project-live', 'public-assets-live', 'project-runtime', 'combinations-live', 'attachments-live', 'dialogue-live', 'intent-live', 'native-adguard')] if show_ui else list(BACKGROUND_SUITES)
+        return [name for name in SUITES if name not in (*COMPOSITION_LIVE, 'core', 'native-video', 'source-lookup-live', 'prediction-live', 'workflow-live', 'generalization-live', 'resources-live', 'single-image-live', 'photo-card-live', 'resource-file-live', 'project-live', 'public-assets-live', 'project-runtime', 'combinations-live', 'attachments-live', 'collection-live', 'dialogue-live', 'intent-live', 'native-adguard')] if show_ui else list(BACKGROUND_SUITES)
     selected = list(dict.fromkeys(suites or ['core']))
     if 'state-machines' in selected and 'core' in selected:
         selected.remove('core')
@@ -133,7 +135,7 @@ def main() -> int:
     selected = select_suites(args.suites, args.full, args.show_ui)
     if any(name not in SUITES for name in selected):
         parser.error('Only local suite names are accepted: ' + ', '.join(SUITES))
-    if not args.show_ui and any(name not in (*BACKGROUND_SUITES, *COMPOSITION_LIVE, 'delivery-restart', 'confirmation', 'core', 'library', 'card-contracts', 'card-windows', 'timer-cadence', 'task-history', 'system-browser', 'native-browser', 'native-video', 'native-adguard', 'native-grouped', 'source-lookup-live', 'prediction-live', 'workflow-live', 'generalization-live', 'resources-live', 'single-image-live', 'photo-card-live', 'resource-file-live', 'project-live', 'public-assets-live', 'project-runtime', 'combinations-live', 'attachments-live', 'dialogue-live', 'intent-live') for name in selected):
+    if not args.show_ui and any(name not in (*BACKGROUND_SUITES, *COMPOSITION_LIVE, 'host-tools', 'delivery-restart', 'confirmation', 'core', 'library', 'card-contracts', 'card-windows', 'timer-cadence', 'task-history', 'system-browser', 'native-browser', 'native-video', 'native-adguard', 'native-grouped', 'source-lookup-live', 'prediction-live', 'workflow-live', 'generalization-live', 'resources-live', 'single-image-live', 'photo-card-live', 'resource-file-live', 'project-live', 'public-assets-live', 'project-runtime', 'combinations-live', 'attachments-live', 'collection-live', 'dialogue-live', 'intent-live') for name in selected):
         parser.error('This suite may show windows. Use background suites by default; --show-ui is an explicit opt-in.')
     def interrupted(signum, frame):
         raise KeyboardInterrupt
@@ -283,6 +285,8 @@ def run_suites(args, parser, selected, app):
                         command.extend(['--allow-live-services', '--verify-resources-only'])
                     if name == 'public-assets-live':
                         command.extend(['--allow-live-services','--public-assets'])
+                    if name == 'host-tools':
+                        command.append('--host-tools')
                     if name == 'project-runtime':
                         command.append('--project-runtime')
                     if name == 'project-live':
@@ -291,6 +295,8 @@ def run_suites(args, parser, selected, app):
                         command.extend(['--allow-live-services', '--verify-generalization-only'])
                     if name == 'workflow-live':
                         command.extend(['--allow-live-services', '--verify-workflow-only'])
+                    if name == 'collection-live':
+                        command.extend(['--allow-live-services', '--verify-attachments-only', '--collection-only'])
                     if name == 'attachments-live':
                         command.extend(['--allow-live-services', '--verify-attachments-only'])
                     if name == 'intent-live':

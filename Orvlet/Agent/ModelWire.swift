@@ -1,6 +1,12 @@
 import Foundation
 
 enum ModelWire {
+    nonisolated struct ContextOverflow: LocalizedError {
+        var errorDescription: String? {
+            "This request and its required data exceed the model context budget. Split the request or select a model with a larger context window in Settings."
+        }
+    }
+
     static let historyKey = "_orvletWire"
     static let contextPriorityKey = "_orvletContextPriority"
 
@@ -58,7 +64,7 @@ enum ModelWire {
         turns = AgentHistory.compact(turns, budget: 0)
         candidate = try encode(turns)
         guard ModelContextBudget.estimate(candidate) <= limit else {
-            throw AppError.message("This request and its required data exceed the model context budget. Split the request or select a model with a larger context window in Settings.")
+            throw ContextOverflow()
         }
         return candidate
     }

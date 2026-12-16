@@ -161,6 +161,137 @@ enum CapsuleMotionCheck {
         try check(!focus.tookFocus,
                   "Capsule motion checks preserve desktop focus")
         checks += try await idleCapsule()
+        checks += try await parkedCapsule()
+        return checks
+    }
+
+    private static func parkedCapsule() async throws -> [String] {
+        var checks: [String] = []
+        func check(_ ok: Bool, _ label: String) throws {
+            try StateMachineCheck.require(ok, label, &checks)
+        }
+        let suite = "orvlet-parking-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        let focus = BackgroundFocusCheck()
+        let model = AppModel(defaults: defaults)
+        model.isLiveTest = true
+        model.persistHistory = false
+        model.settings.reduceMotion = true
+        model.settings.compactLayout = .vertical
+        model.settings.autoAdapt = false
+        model.sideTasks = [SideTask(kind: .workspace, title: "Moonlight")]
+        model.pointerChanged(true)
+
+        func screen(_ id: String, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> PresentationDisplay {
+            let frame = NSRect(x: x, y: y, width: w, height: h)
+            return PresentationDisplay(frame: frame, visible: frame.insetBy(dx: 10, dy: 26), identifier: id)
+        }
+        if let real = PresentationDisplay.connected.first {
+            try check(real.identifier != nil && PresentationDisplay.connected.first == real,
+                      "The active macOS display provides a consistent identifier across independent queries")
+        }
+        let laptop = screen("laptop", -16000, -16000, 1280, 900)
+        let external = screen("external", -17800, -16000, 1800, 1024)
+        var screens = [laptop, external]
+        let old = NSRect(origin: NSPoint(x: laptop.frame.minX + 173, y: laptop.frame.minY + 117),
+                         size: model.fullCompactSize)
+        defaults.set(NSStringFromRect(old), forKey: "capsule.parkingFrame")
+        let delegate = AppDelegate(model: model)
+        delegate.capsuleDisplays = { screens }
+        let panel = ShellPanel(contentRect: delegate.restoredCompactFrame(), styleMask: [.borderless, .nonactivatingPanel],
+                               backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: ContentView(model: model))
+        host.sizingOptions = []
+        panel.contentView = host
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        delegate.panel = panel
+        panel.delegate = delegate
+        panel.onMoveInteraction = { [weak delegate] in delegate?.windowMoveChanged($0) }
+        model.onResize = { [weak delegate] size in delegate?.resize(to: size) }
+        delegate.resize(to: model.windowSize)
+        panel.orderBack(nil)
+        defer {
+            model.onResize = nil
+            panel.orderOut(nil)
+            model.taskClock?.invalidate()
+            model.taskRuntime.stopAll()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        try await Task.sleep(for: .milliseconds(130))
+        try check(panel.frame == old, "An existing parking frame survives upgrading to display-aware placement")
+        let drop = NSRect(origin: NSPoint(x: external.frame.maxX - 400, y: external.frame.maxY - 220), size: old.size)
+        panel.setFrameOrigin(drop.origin)
+        try await Task.sleep(for: .milliseconds(40))
+        try check(panel.frame == old && model.shellLayout.compact == old &&
+                  defaults.string(forKey: "capsule.parkingFrame") == NSStringFromRect(old),
+                  "A system move outside a drag cannot relocate the capsule or change its saved position")
+        host.layoutSubtreeIfNeeded()
+        let point = NSPoint(x: host.bounds.midX, y: host.isFlipped ? 20 : host.bounds.height - 20)
+        guard let drag = host.hitTest(host.convert(point, to: host.superview)) as? WindowDragArea.DragView,
+              drag.allowsWindowDrag, drag.onOutsideDrop == nil else { throw AppError.message("Missing capsule title drag") }
+        let start = host.convert(point, to: nil)
+        func event(_ type: NSEvent.EventType, _ point: NSPoint) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
+                windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+        drag.mouseDown(with: event(.leftMouseDown, start))
+        drag.mouseDragged(with: event(.leftMouseDragged, NSPoint(x: start.x + drop.minX - old.minX,
+                                                                  y: start.y + drop.minY - old.minY)))
+        drag.mouseUp(with: event(.leftMouseUp, start))
+        try check(panel.frame == drop && model.shellLayout.compact == drop &&
+                  defaults.string(forKey: "capsule.parkingFrame") == NSStringFromRect(drop),
+                  "Dragging the rendered title to a second display changes the saved position")
+        let saved = defaults.data(forKey: "capsule.parkingDisplay")
+        try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-parked-capsule.png")
+        model.testPointerDisplay = laptop
+        delegate.showPet()
+        delegate.resize(to: model.windowSize)
+        try check(panel.frame == drop, "Revealing from a different display keeps the exact manual drop")
+        let task = SideTask(kind: .workspace, title: "Field notes")
+        model.sideTasks.append(task)
+        delegate.resize(to: model.windowSize)
+        let grown = panel.frame
+        model.sideTasks.removeLast()
+        delegate.resize(to: model.windowSize)
+        try check(grown.height > drop.height && grown.maxY == drop.maxY && grown.maxX == drop.maxX && panel.frame == drop,
+                  "The task list grows inward and returns to the same screen coordinates without drift")
+
+        screens = [laptop]
+        delegate.refreshCapsuleDisplay()
+        let temporary = panel.frame
+        let unplugged = AppDelegate(model: AppModel(defaults: defaults))
+        unplugged.capsuleDisplays = { screens }
+        try check(laptop.visible.contains(unplugged.restoredCompactFrame()) &&
+                  defaults.data(forKey: "capsule.parkingDisplay") == saved,
+                  "Starting while disconnected leaves the preferred display intact")
+        panel.moveInteraction(true)
+        panel.moveInteraction(false)
+        try check(laptop.visible.contains(temporary) && saved != nil && defaults.data(forKey: "capsule.parkingDisplay") == saved,
+                  "Disconnecting uses a reachable temporary position and a click cannot adopt it")
+        let rearranged = screen("external", -14720, -15500, 1400, 900)
+        let replacement = screen("replacement", -17800, -16000, 1800, 1024)
+        screens = [replacement, laptop, rearranged]
+        delegate.refreshCapsuleDisplay()
+        let expected = NSRect(x: rearranged.frame.maxX - 400, y: rearranged.frame.maxY - 220,
+                              width: drop.width, height: drop.height)
+        try check(panel.frame == expected && model.shellLayout.compact == expected,
+                  "Reconnection tracks the same physical display after rearrangement and resolution changes")
+        let restarted = AppDelegate(model: AppModel(defaults: defaults))
+        restarted.model.sideTasks = model.sideTasks
+        restarted.model.settings.compactLayout = .vertical
+        restarted.capsuleDisplays = { screens }
+        try check(restarted.restoredCompactFrame() == expected,
+                  "Relaunching ignores a different monitor occupying the old desktop coordinates")
+        screens = [laptop]
+        delegate.refreshCapsuleDisplay()
+        panel.moveInteraction(true)
+        panel.setFrameOrigin(old.origin)
+        panel.moveInteraction(false)
+        screens = [external, laptop]
+        delegate.refreshCapsuleDisplay()
+        try check(panel.frame == old && restarted.restoredCompactFrame() == old && !focus.tookFocus,
+                  "Dragging while disconnected takes precedence when the original display returns without taking focus")
         return checks
     }
 
@@ -179,7 +310,9 @@ enum CapsuleMotionCheck {
         model.pointerChanged(true)
         let screen = NSRect(x: -16000, y: -16000, width: 1800, height: 1000)
         let delegate = AppDelegate(model: model)
-        let panel = ShellPanel(contentRect: delegate.restoredCompactFrame(screens: [screen], main: screen),
+        let display = PresentationDisplay(frame: screen, visible: screen, identifier: "desk")
+        delegate.capsuleDisplays = { [display] }
+        let panel = ShellPanel(contentRect: delegate.restoredCompactFrame(),
                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         delegate.panel = panel
         panel.isOpaque = false
@@ -279,7 +412,8 @@ enum CapsuleMotionCheck {
         let restored = AppDelegate(model: AppModel(defaults: defaults))
         restored.model.settings.compactLayout = .horizontal
         restored.model.sideTasks = [note]
-        try StateMachineCheck.require(restored.restoredCompactFrame(screens: [screen], main: screen) == parked,
+        restored.capsuleDisplays = { [display] }
+        try StateMachineCheck.require(restored.restoredCompactFrame() == parked,
                                       "A fresh shell restores the moved capsule independently of the open card", &checks)
         model.collapse()
         model.sideTasks.append(SideTask(kind: .workspace, title: "Notes"))
@@ -296,7 +430,8 @@ enum CapsuleMotionCheck {
         try await Task.sleep(for: .milliseconds(90))
         try StateMachineCheck.require(model.compactSourceFrames[nil] != nil, "The empty capsule reveals Add on hover", &checks)
         let other = NSRect(x: 0, y: 0, width: 1024, height: 768)
-        try StateMachineCheck.require(other.contains(restored.restoredCompactFrame(screens: [other], main: other)),
+        restored.capsuleDisplays = { [PresentationDisplay(frame: other, visible: other, identifier: "travel")] }
+        try StateMachineCheck.require(other.contains(restored.restoredCompactFrame()),
                                       "A disconnected display leaves the restored capsule reachable", &checks)
         return checks
     }

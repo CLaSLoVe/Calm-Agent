@@ -3,6 +3,14 @@ import WebKit
 
 @MainActor
 extension AgentController {
+    // This is conversation text only. Never persist it in the executable card
+    // definition or treat it as the receipt for an unverified write.
+    private func editReply(_ input: [String:Any]) -> String? {
+        guard let text = (input["editReply"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines),
+              !text.isEmpty, AnswerLinks.destinations(text).isEmpty else { return nil }
+        return text
+    }
+
     private func resolveAppDependencies(_ input:inout [String:Any]) async throws {
         for key in ["app","appEdit"] {
             guard var app = input[key] as? [String:Any], let raw = app["dependencies"] else { continue }
@@ -16,7 +24,7 @@ extension AgentController {
     func executeWorkspaceTool(_ name: String, _ input: [String: Any], revision: Int) async throws -> [String: Any] {
         switch name {
         case "device_capabilities": return try DeviceCapability.execute(input,model:model)
-        case "discover_tools", "call_tool": return try await useLocalTool(name,input,revision:revision)
+        case "discover_tools", "call_tool", "read_tool_resource": return try await useLocalTool(name,input,revision:revision)
         case "run_python", "run_command": return try await executeLocalProgram(name,input, revision: revision)
         case "publish_files": return try await publishProgramFiles(input, revision: revision)
         case "workspace_files": return try await executeFiles(input,revision:revision)
@@ -55,7 +63,7 @@ extension AgentController {
             let available = offeredTools(for: requestIntent).compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
             let offered = names.intersection(available)
             var result: [String: Any] = ["families": requested.sorted(), "tools": offered.sorted()]
-            var unavailable = AgentToolRegistry.unavailableReasons.filter { names.contains($0.key) }
+            var unavailable = [String:String]()
             for name in names.subtracting(offered) where unavailable[name] == nil {
                 unavailable[name] = unavailableReason(name)
             }
@@ -88,7 +96,7 @@ extension AgentController {
                 #endif
                 _ = try await reviseAndVerifyInterface(
                     ticket, instruction: instruction, connection: requestConnection ?? model.settings.mainConnection,
-                    key: key, revision: revision)
+                    key: key, revision: revision, editReply:editReply(input))
             } else {
                 guard focusedEditID == nil else {
                     throw ToolArgumentError(path: "$.operation", issue: "Use revise_view to edit this existing card.")
@@ -356,6 +364,13 @@ extension AgentController {
                 return ["verified": true, "task_id": activeTaskID.uuidString]
             }
         case "control_task":
+            if let query = input["draft"] as? [String:Any] {
+                guard nativeRequestActive, input["operation"] as? String == "inspect",
+                      Set(input.keys) == ["operation","draft"], let draft = failedStep?.cardDraft else {
+                    throw ProgramWorkspace.CardDraft.stale
+                }
+                return try draft.inspect(query,agent:self)
+            }
             guard nativeRequestActive, let owner = model.activeRequest?.owner,
                 let task = model.sideTasks.first(where: { $0.id == owner.id }),
                 let operation = input["operation"] as? String
@@ -363,11 +378,11 @@ extension AgentController {
                 throw AppError.message("Resolve an existing task before controlling it.")
             }
             let controlled = model.work.view(owner.id)?.selected
-            func confirmControl(_ reply: String) throws {
+            func confirmControl(_ reply: String, cardEdit:Bool = false) throws {
                 if let controlled {
                     guard model.work.view(owner.id)?.selected == controlled else { throw EffectUnconfirmed() }
-                    try verifyProject(controlled, reply)
-                } else { verifyOperation(reply) }
+                    try verifyProject(controlled, reply, cardEdit:cardEdit)
+                } else { verifyOperation(reply, cardEdit:cardEdit) }
             }
             if operation == "preview" || operation == "interact" {
                 guard let surface = task.taskSurface, let program = surface.markup.program,
@@ -395,12 +410,13 @@ extension AgentController {
                 ToolExecutionScope.current?.effectStarted = true
                 try model.work.saveAppChanges(result.patch, surface:surface, view:current, item:item)
                 model.projectWorkResult(item.id)
-                try verifyProject(item.id, model.userText("已更新。","Updated."))
+                let reply = editReply(input) ?? model.userText("已保存「\(task.title)」中的操作结果。","Saved the result of your interaction in \(task.title).")
+                try verifyProject(item.id, reply, cardEdit:true)
                 taskControlReceipt = (owner.id,effectReply)
                 return result.observation.merging(["verified":true,"task_id":owner.id.uuidString]) { _,new in new }
             }
             if operation == "inspect" {
-                return AgentContext.task(model.modelTaskDescription(task), definition: input["detail"] as? String == "definition")
+                return model.resolvedTaskContext(task, definition: input["detail"] as? String == "definition")
             }
             if focusedEditID != nil, operation != "invoke" {
                 throw ToolArgumentError(path: "$.operation", issue: "Inspect the card or invoke an operation that applies the requested change.")
@@ -468,8 +484,9 @@ extension AgentController {
                     owner.id, action: action, fields: fields, ticket: ticket)
                 ToolExecutionScope.current?.effectStarted = true
                 guard revision == steeringRevision else { throw CancellationError() }
-                try confirmControl(model.userText("已更新。", "Updated."))
-                taskControlReceipt = (owner.id, model.userText("已更新。", "Updated."))
+                let reply = editReply(input) ?? model.userText("已在「\(task.title)」中执行操作并保存结果。","Ran the action in \(task.title) and saved its result.")
+                try confirmControl(reply, cardEdit:true)
+                taskControlReceipt = (owner.id, reply)
                 return [
                     "verified": true, "task_id": owner.id.uuidString,
                     "state": AgentContext.modelValues(state, surface: task.taskSurface),
@@ -691,14 +708,46 @@ extension AgentController {
         needsSeparateView || model.work.view(presentationDestination() ?? activeTaskID) == nil
     }
 
+    // Only an edit bound to this saved result can spend local draft attempts.
+    // Check literals before resolving resources. A rejected patch does no I/O.
+    private func prepareCardEdit(_ input:[String:Any], view:UUID?, previous:CardProgram?, recipe:UUID?) async throws -> [String:String]? {
+        guard let edit = input["appEdit"] as? [String:Any] else { return nil }
+        let token = edit["base"] as? String
+        guard let view, let previous, let scope = ToolExecutionScope.current, let binding = scope.deliveryTarget,
+              scope.deliveryEvidence == .project, recipe == nil, input["app"] == nil,
+              input["restorePrevious"] as? Bool != true, input["preview"] as? Bool != true else {
+            if token != nil { throw ProgramWorkspace.CardDraft.stale }
+            return nil
+        }
+        let saved = DeliveryGoal.Binding(artifact:binding.artifact,revision:executionLedger.currentRevision(binding))
+        var draft: ProgramWorkspace.CardDraft
+        if token != nil {
+            guard let retained = failedStep?.cardDraft, retained.target == saved else { throw ProgramWorkspace.CardDraft.stale }
+            draft = retained
+        } else {
+            draft = ProgramWorkspace.CardDraft(request:executionLedger.conflictScope,view:view,target:saved,program:previous)
+        }
+        // A changed saved project is a hard conflict. Only a bad reference to
+        // an otherwise current local candidate is correctable in this loop.
+        try draft.verifyTarget(agent:self)
+        let basis = draft.begin(amending:scope.amendingCardPatch)
+        scope.cardDraft = draft
+        return try await ToolExecutionScope.checkingDraft(.definition) {
+            if let token, token != draft.version { throw ProgramWorkspace.CardDraft.stale }
+            return try CardProgram.applying(edit,to:basis)
+        }
+    }
+
     private func presentWorkspace(_ input: [String: Any], revision: Int, origin: TaskVerification.DefinitionOrigin, recipeID: UUID? = nil, stateView: Bool = false)
         async throws -> [String: Any]
     {
         guard nativeRequestActive else { throw AppError.message("A task interface requires an active user request.") }
         attemptedTaskWork = true
         var specification = input
+        specification.removeValue(forKey:"editReply")
         let target = presentationDestination()
         let previous = model.sideTasks.first { $0.id == target }?.taskSurface?.markup.program
+        let sections = try await prepareCardEdit(input,view:target,previous:previous,recipe:recipeID)
         let resources = specification.removeValue(forKey:"resourceBindings") == nil ? nil : try observations.resources(input,use:.save)
         try await resolveAppDependencies(&specification)
         // Resolving dependencies can suspend. Never expand an old program into a
@@ -706,21 +755,51 @@ extension AgentController {
         if let binding = ToolExecutionScope.current?.deliveryTarget {
             try verifyDestination(binding,tool:.presentUi,arguments:input,in:executionLedger)
         }
-        try CardProgram.expand(&specification, previous:previous, resources:resources)
+        try CardProgram.expand(&specification,previous:previous,resources:resources,prepared:sections)
+        if let sections { ToolExecutionScope.current?.cardDraft?.accept(sections) }
+        let collection = model.sideTasks.first { $0.id == target && $0.isFileCollection }
+        if let collection, let gallery = collection.gallery, specification["restorePrevious"] as? Bool != true {
+            guard model.activeRequest?.owner?.id == collection.id,
+                  let view = model.work.view(collection.id), view.layout == .single, view.closed != true,
+                  model.work.artifact(view.selected)?.native?.id == collection.id else { throw PipelineFailure.targetUnavailable }
+            if ToolExecutionScope.current?.deliveryEvidence == .project && ToolExecutionScope.current?.deliveryTarget == nil {
+                throw ToolArgumentError(path:"$.goal",issue:"This is an existing collection. A new project cannot replace it.")
+            }
+            specification.removeValue(forKey:"patch")
+            if specification["title"] == nil { specification["title"] = collection.title }
+            if specification["fileView"] == nil {
+                specification["fileView"] = try JSONSerialization.jsonObject(with:JSONEncoder().encode(gallery))
+            }
+        }
         let patch = recipeID != nil && input["complete"] as? Bool == false
             ? nil : try LocalCardPatch(&specification, agent: self)
         let preview = input["preview"] as? Bool == true
         if preview, input["complete"] as? Bool == true || specification["app"] == nil || patch?.restoring == true {
             throw ToolArgumentError(path:"$.preview",issue:"Preview an app or appEdit without completing the task.")
         }
-        if let raw = input["fileView"] as? [String:Any] {
+        if let raw = specification["fileView"] as? [String:Any] {
             specification["attachmentTray"] = true
+            let previousDesign = collection?.gallery ?? patch?.original.definition.fileView
+            let design = try CollectionDesign.applying(raw,to:patch?.restoring == true ? nil : previousDesign)
+            specification["fileView"] = try JSONSerialization.jsonObject(with:JSONEncoder().encode(design))
+            if let detail = design.detail, detail != previousDesign?.detail {
+                try await ToolExecutionScope.checkingDraft(.definition) {
+                    try await detail.validate(for:target,model:model)
+                }
+                guard target == presentationDestination() else { throw PipelineFailure.targetUnavailable }
+                if let binding = ToolExecutionScope.current?.deliveryTarget {
+                    try verifyDestination(binding,tool:.presentUi,arguments:input,in:executionLedger)
+                }
+            }
             let components = ["form", "markup", "workflow", "scene", "runtime", "stateView", "preset", "journal"]
             if patch == nil, components.allSatisfy({ specification[$0] == nil }) {
-                if let evidence = ToolExecutionScope.current?.deliveryEvidence, evidence != .effect {
-                    throw ToolArgumentError(path:"$.fileView",issue:"A standalone native view delivers an effect. For a project use an app, form or workflow with the required behavior")
+                if let scope = ToolExecutionScope.current,
+                   scope.deliveryEvidence.map({ $0 != .effect && $0 != .project }) == true ||
+                   scope.requiredSignals?.isEmpty == false || !scope.requiredInteractions.isEmpty ||
+                   !scope.requiredClipboard.isEmpty || !scope.requiredOutputClipboard.isEmpty {
+                    throw ToolArgumentError(path:"$.fileView",issue:"For additional interactions, live output or clipboard checks, combine fileView with an app or workflow.")
                 }
-                guard let title = input["title"] as? String, !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+                guard let title = specification["title"] as? String, !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
                       title.count <= 60, (input["actions"] as? [Any] ?? []).isEmpty,
                       (input["fields"] as? [Any] ?? []).isEmpty, (input["state"] as? [String:Any] ?? [:]).isEmpty,
                       input["initialize"] == nil, input["run_id"] == nil, input["reminder"] == nil,
@@ -728,13 +807,18 @@ extension AgentController {
                       RequestRun.current?.awaitingPresentation != true else {
                     throw ToolArgumentError(path:"$.fileView",issue:"Combine additional behavior with a form, workflow or markup. For files alone provide only a short title, fileView and complete:true.")
                 }
-                let design = try JSONDecoder().decode(CollectionDesign.self,from:JSONSerialization.data(withJSONObject:raw))
                 try model.verifyAttachmentStorage()
                 try requireProcessedInputs()
                 try Task.checkCancellation()
                 guard revision == steeringRevision, let request = model.activeRequest,
                       interfaceTicket.map(model.accepts) ?? true else { throw CancellationError() }
-                return try installFileView(title:title, design:design, files:[], request:request)
+                if let collection {
+                    guard request.owner?.id == collection.id,
+                          model.sideTasks.first(where:{ $0.id == collection.id })?.gallery == collection.gallery else {
+                        throw PipelineFailure.targetUnavailable
+                    }
+                }
+                return try installFileView(title:title, design:design, files:[], request:request, editReply:editReply(input))
             }
         }
         var scene: CardScene?
@@ -847,7 +931,7 @@ extension AgentController {
             guard surface.journal == nil else {
                 throw ToolArgumentError(path: "$.initialize", issue: "Initialize the recording total in state. Recording actions run only when the person logs an occurrence.")
             }
-            guard let action = surface.actions.first(where: { $0.id == initialize && $0.kind == .code && $0.folder == nil }),
+            guard let action = surface.actions.first(where: { $0.id == initialize && $0.kind == .code && !$0.requiresInteraction }),
                 let code = action.code
             else {
                 throw ToolArgumentError(
@@ -980,6 +1064,9 @@ extension AgentController {
         }
         try Task.checkCancellation()
         guard revision == steeringRevision, target == presentationDestination(), creating == (patch == nil && creatingPresentation) else { throw CancellationError() }
+        if collection != nil, let binding = ToolExecutionScope.current?.deliveryTarget {
+            try verifyDestination(binding,tool:.presentUi,arguments:input,in:executionLedger)
+        }
         try model.work.requirePrograms(ToolExecutionScope.current?.programVersions ?? [])
         let destination = target
         if let destination, destination != activeTaskID {
@@ -1038,9 +1125,19 @@ extension AgentController {
             }
             guard revision == steeringRevision else { return ["superseded": true] }
             var reply: String
-            if let patch {
+            if let patch, let publication {
                 reply = patch.restoring ? model.userText("已恢复上一版。", "Previous version restored.")
-                    : model.userText("已更新原卡。", "Card updated.")
+                    : editReply(input) ?? patch.changeDescription(publication, surface:surface, model:model)
+                if publication.before.issue != nil,
+                   let prior = publication.before.definition.actions.compactMap(\.workflow).first, prior.usesModel {
+                    let revised = publication.installed.definition.actions.compactMap(\.workflow).first
+                    if !patch.restoring, let revised, revised.steps != prior.steps || revised.source != prior.source {
+                        reply += "\n" + model.userText("示例验证通过。原输入未重发，请在卡片上再试一次。",
+                                               "The revised steps passed a sample run. Retry on the card with your original input.")
+                    } else {
+                        reply += model.userText(" 尚未用原输入验证上次的问题。", " The previous failure has not been retested with your input.")
+                    }
+                }
             } else if let runtime = surface.runtime {
                 reply = (runtime.refresh?.intervalSeconds ?? 1) > 3
                     ? model.userText("已安排任务。", "Your task is scheduled.")
@@ -1052,7 +1149,7 @@ extension AgentController {
                 reply += "\n" + model.userText("部分图表未能绑定到数据列，已略过。", "Some visuals could not be bound to the data and were omitted.")
             }
             if patch != nil { taskControlReceipt = (activeTaskID, reply) }
-            try verifyProject(committed, reply)
+            try verifyProject(committed, reply, cardEdit:publication != nil)
             if let publication, let run = RequestRun.current, run.editingCards.isEmpty {
                 run.verifiedCardEdits.insert(publication.target.id)
             }

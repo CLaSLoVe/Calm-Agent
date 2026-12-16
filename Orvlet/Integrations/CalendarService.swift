@@ -33,6 +33,7 @@ struct PreparedCalendarEvent: Codable {
 @MainActor
 final class CalendarService {
     #if DEBUG
+        var scheduleFixture:(any ScheduleStore)?
         var runnerOverride: (([String]) async throws -> String)?
         var permissionOverride: ((Bool) async -> OSStatus)?
         var dataAuthorizationOverride: ((Bool) async -> EKAuthorizationStatus)?

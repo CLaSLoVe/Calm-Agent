@@ -252,7 +252,7 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
         let screen = NSScreen.screens.first { $0.frame.contains(point ?? NSPoint(x: home.midX, y: home.midY)) }
         let bounds = target?.visible ?? (offscreen ? Self.probeBounds
             : (screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1024, height: 768))
-        let anchor = target?.anchor(rail, from: nil) ?? rail
+        let anchor = target.map { $0.owns(rail) ? rail : $0.defaultAnchor(rail.size) } ?? rail
         let minimum: NSSize
         if task.kind == .timer { minimum = NSSize(width: 328, height: 222) }
         else if model.usesMusicCard(task) { minimum = NSSize(width: 328, height: 268) }

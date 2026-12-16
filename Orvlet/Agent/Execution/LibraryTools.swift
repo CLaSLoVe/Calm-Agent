@@ -17,6 +17,7 @@ extension AgentController {
             let stamp = model.work.snapshot.trash?[card.id]?.date.timeIntervalSince1970 ?? 0
             let version = try ToolConflict.version([["name": card.title, "open": card.isOpen,
                 "favorite": card.favorite, "deleted": stamp, "selected": view?.selected.uuidString ?? "",
+                "content": model.trashReview([card.id]).scope,
                 "window": model.windowOwner(for: card.id)?.uuidString ?? "", "revision": steeringRevision]])
             return try ToolConflict(scope: scope, operation: ["card_library"], version: version)
                 .choice("card", object: card.id.uuidString)
@@ -56,6 +57,11 @@ extension AgentController {
               !["fold", "close"].contains(operation) || selected.allSatisfy(\.isOpen) else {
             ToolExecutionScope.current?.notApplied = true
             return ToolConflict.observation("inspect_again", ["availableOperations": ["inspect"]])
+        }
+        if operation == "trash" {
+            try await model.authorizeTrash(ids,scope:model.trashReview(ids).scope)
+            guard model.activeRequest?.id == scope, hasHumanInstruction,
+                  try selected.allSatisfy({ try binding($0) == originals[$0.id] }) else { throw CancellationError() }
         }
         try Task.checkCancellation()
         ToolExecutionScope.current?.effectStarted = true

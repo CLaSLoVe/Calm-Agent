@@ -31,7 +31,7 @@ private extension ProgramProcess {
         defer { try? fm.removeItem(at:script) }
         let handle = try FileHandle(forReadingFrom:script)
         defer { try? handle.close() }
-        let job = ProgramProcess(root:stage,paths:paths.map(relocate),command:command,requestedPath:requestedPath,writable:writable)
+        let job = ProgramProcess(root:stage,paths:paths.map(relocate),command:command,requestedPath:requestedPath,writable:writable,seconds:seconds)
         try ProgramFiles.decode(files,into:stage,names:["inputs","work"])
         let status = try await job.execute(stdin:handle,output:output)
         if writable { try ProgramFiles.encode(root:stage,names:["work"],into:files) }

@@ -4,6 +4,100 @@ import WebKit
 
 @MainActor
 enum GoalCompletionCheck {
+    static func escapeQuestion(_ checks: inout [String]) async throws {
+        let trial = FreshExperiment(), model = trial.model
+        let launcher = GoalProtocolCheck.launcher(model)
+        guard let panel = launcher.commandPanel, let monitor = launcher.makeLocalDismissalMonitor() else {
+            throw PipelineFailure.presentation
+        }
+        defer {
+            NSEvent.removeMonitor(monitor)
+            panel.orderOut(nil)
+            launcher.panel.orderOut(nil)
+            trial.finish()
+        }
+        model.settings.main = Endpoint(baseURL:"https://example.invalid/v1",model:"fixture")
+        model.settings.useFast = false
+        model.selectChat(true,restoreFocus:false)
+        let ask = #"{"action":"ask","message":"Which edition?","options":[{"title":"First","detail":"Use the first edition"}]}"#
+        func enter(_ text:String, _ choice:String) async throws -> ChatMessage {
+            model.commandUnderstandingCheck = { _ in choice }
+            try await GoalProtocolCheck.enter(text,model:model,launcher:launcher)
+            for run in model.commandRuns { await run.job?.value }
+            guard let message = model.messages.last, !message.isUser,
+                  message.id == model.dialogueTurns.last?.messageID, model.dialogueHint != nil,
+                  model.commandPanelVisible, panel.isVisible else { throw AppError.message("Question did not reach the command bar") }
+            return message
+        }
+        func escape() throws {
+            guard let event = NSEvent.keyEvent(with:.keyDown, location:.zero, modifierFlags:[],
+                    timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:panel.windowNumber,context:nil,
+                    characters:"\u{1b}",charactersIgnoringModifiers:"\u{1b}",isARepeat:false,keyCode:53) else {
+                throw PipelineFailure.presentation
+            }
+            NSApp.sendEvent(event)
+            guard !model.commandPanelVisible, model.dialogue == nil, model.command.isEmpty else {
+                throw AppError.message("Escape did not dismiss the actual question")
+            }
+        }
+        let other = try await enter("Compare the atlases",ask)
+        model.hideCommandPanel(restoreFocus:false)
+        model.selectChat(true,restoreFocus:false)
+        guard model.dialogueTurns.last?.messageID == other.id else { throw AppError.message("Outside click lost the pending question") }
+        model.selectChat(false,restoreFocus:false)
+        model.selectChat(true,restoreFocus:false)
+        let prompt = try await enter("Organize the scores",ask)
+        guard let owner = prompt.taskID, owner != other.taskID, model.compactConversation?.bound == false else {
+            throw AppError.message("Expected an unbound From question")
+        }
+        let history = model.messages.map(\.id)
+        try escape()
+        let offered = model.barQuestionContext().compactMap(\.messageID)
+        model.openTaskConversation(owner)
+        guard !offered.contains(prompt.id), offered.contains(other.id), model.dialogue == nil,
+              model.messages.map(\.id) == history, model.messages.last?.recallableChoices == nil else {
+            throw AppError.message("Escape left a question pending or changed another conversation. Bar=\(offered.contains(prompt.id)), reopened=\(model.dialogue != nil), other=\(offered.contains(other.id))")
+        }
+        checks.append("Escape retires only the displayed From question. An outside click keeps it and the transcript survives")
+
+        model.openNewTask()
+        model.agent.completionOverride = { _ in
+            let args:[String:Any] = ["outcome":"needs_input","reply":"选择保存位置","options":[["title":"选择文件夹","detail":"让我选择文件夹"]]]
+            return ["tool_calls":[RequestStep(tool:"finish",arguments:JSONText.encode(args)).call]]
+        }
+        let waiting = try await enter("导出明细",#"{"action":"task","deliveries":[{"result":"Export","evidence":"effect"}]}"#)
+        guard let id = waiting.taskID, let goal = model.work.snapshot.goals.values.first(where: { $0.taskID == id && $0.status == .waiting }) else {
+            throw AppError.message("Missing the waiting task")
+        }
+        model.acceptDialogueChoice()
+        let before = model.messages.map(\.id)
+        try escape()
+        model.openTaskConversation(id)
+        guard model.dialogue == nil, model.messages.map(\.id) == before,
+              model.work.snapshot.goals[goal.id]?.status == .stopped,
+              WorkRepository(defaults:model.preferences).snapshot.goals[goal.id]?.status == .stopped,
+              !model.reminders.contains(where: { $0.id == waiting.id }),
+              !model.unreadReplyIDs.contains(waiting.id),
+              model.sideTasks.first(where: { $0.id == id })?.status == "Stopped",
+              model.commandRuns.isEmpty else { throw AppError.message("Escape left a waiting run or submitted its highlighted answer") }
+        checks.append("Escape stops the bound waiting request without sending the selected answer or removing earlier work")
+        let privateID = UUID(), group = UUID()
+        model.appendMessage("Private draft",isUser:true,taskID:privateID,requestID:group,excludedFromRecall:true)
+        let local = model.appendMessage("Which sheet?",isUser:false,taskID:privateID,requestID:group,
+                                        excludedFromRecall:true,replyChoices:[.init(title:"Index",detail:"Index sheet")])
+        model.openTaskConversation(privateID)
+        guard model.dialogueHint == "Index sheet", model.dialogueTurns.isEmpty else {
+            throw AppError.message("A local prompt entered model context")
+        }
+        try escape()
+        model.openTaskConversation(privateID)
+        guard model.dialogue == nil, model.messages.last?.id == local,
+              model.barQuestionContext().contains(where: { $0.messageID == other.id }) else {
+            throw AppError.message("Escape lost the local question binding or affected a different prompt")
+        }
+        checks.append("An exact local question can be dismissed without making private turns recallable")
+    }
+
     private static func interruptedQuestion(_ checks:inout [String]) async throws {
         let trial = FreshExperiment(), model = trial.model
         let launcher = GoalProtocolCheck.launcher(model)
@@ -564,7 +658,198 @@ enum GoalCompletionCheck {
         checks.append("One composer edit delivers an animated canvas on the original card without a second proposal")
     }
 
+    private static func continuingEdits(_ checks: inout [String]) async throws {
+        let trial = FreshExperiment(), model = trial.model
+        let launcher = GoalProtocolCheck.launcher(model)
+        defer {
+            launcher.commandPanel?.orderOut(nil)
+            launcher.panel.orderOut(nil)
+            for id in model.detachedIDs { model.removePresentation(id) }
+            trial.finish()
+        }
+        model.settings.main = Endpoint(baseURL:"https://example.invalid/v1",model:"fixture")
+        model.settings.useFast = false
+        let id = UUID()
+        let start = "const scale=1,bias=0;document.querySelector('button').onclick=()=>document.querySelector('output').textContent=String(scale+bias)"
+        let app = CardProgram(html:"<button>Measure</button><output>Ready</output>",script:start,
+                              checks:[.init(selector:"button",text:"1",resultSelector:"output")])
+        try model.commitTaskSurface(TaskSurface(title:"Calibration",markup:try app.markup(),fields:[],actions:[],state:["units":"mV"]),
+                                    id:id,ticket:nil)
+        guard let key = model.work.view(id)?.selected, let before = model.work.artifact(key)?.revision else {
+            throw PipelineFailure.presentation
+        }
+        try await model.revealProject(id)
+        model.openTaskConversation(id)
+        model.commandUnderstandingCheck = { _ in
+            #"{"action":"task","location":"attached","target":"t0","deliveries":[{"result":"Calibrate","evidence":"project","target":"t0"}]}"#
+        }
+        var calls = 0, sizes = [Int](), versions = [String](), declarations = [Int](), fullDeclarations = [Int]()
+        let started = Date()
+        model.agent.completionOverride = { turns in
+            calls += 1
+            sizes.append(JSONText.encode(turns).utf8.count)
+            if let agent = RequestRun.current?.agent, calls > 1 {
+                let offered = agent.offeredTools(for:agent.requestIntent)
+                func bytes(_ tools:[[String:Any]]) -> Int {
+                    JSONText.encode(tools.first { ($0["function"] as? [String:Any])?["name"] as? String == "present_ui" } ?? [:]).utf8.count
+                }
+                declarations.append(bytes(agent.modelMenu(offered)))
+                fullDeclarations.append(bytes(offered))
+                for turn in turns where turn["role"] as? String == "user" {
+                    guard let text = turn["content"] as? String,
+                          let info = try? JSONSerialization.jsonObject(with:Data(text.utf8)) as? [String:Any],
+                          let draft = info["currentDraft"] as? [String:Any], let version = draft["base"] as? String else { continue }
+                    versions.append(version)
+                }
+            }
+            let deltas = [("scale=1","scale=2"), ("bias=0","bias=1"), ("scale=9","scale=6"), ("scale=2","scale=6")]
+            guard calls <= deltas.count else { throw PipelineFailure.execution }
+            let pair = deltas[calls-1]
+            var edit:[String:Any] = ["edits":[["part":"script","find":pair.0,"replace":pair.1]]]
+            if calls == 1 { edit["checks"] = [["selector":"button","text":"7","resultSelector":"output"]] }
+            let args:[String:Any] = calls == 1 ? ["appEdit":edit,"complete":true] : ["changes":["appEdit":edit]]
+            return ["tool_calls":[RequestStep(tool:calls == 1 ? "present_ui" : "repair_step",arguments:JSONText.encode(args)).call]]
+        }
+        try await GoalProtocolCheck.enter("把校准系数改成 6，偏移设为 1，点测量应得到 7",model:model,launcher:launcher)
+        let run = model.commandRuns.first
+        await run?.job?.value
+        let disk = WorkRepository(defaults:model.preferences)
+        let events = model.preferences.array(forKey:"diagnostics.v1") as? [[String:Any]] ?? []
+        let budgets = events.filter { $0["event"] as? String == "draft_revision" }.compactMap { $0["budget"] as? Int }
+        let failures = events.filter { $0["event"] as? String == "card_check_failed" }
+        let mismatch = events.first { $0["event"] as? String == "tool_error" && $0["reasonCode"] as? String == "fragment_missing" }
+        let expected = start.replacingOccurrences(of:"scale=1,bias=0",with:"scale=6,bias=1")
+        guard calls == 4, failures.count == 2, budgets == [3,2], disk.view(id)?.selected == key,
+              mismatch?["fieldPath"] as? String == "$.appEdit.edits[0].find", mismatch?["arguments"] == nil,
+              versions.count == 3, versions[0] != versions[1], versions[1] == versions[2],
+              declarations.count == 3, zip(declarations,fullDeclarations).allSatisfy({ $0 > 2 && $0 < $1 }),
+              disk.design(key)?.markup?.program?.script == expected, disk.artifact(key)?.revision == before+1,
+              disk.artifact(key)?.values["units"] == "mV",
+              model.messages.last?.receipt.flatMap({ disk.snapshot.goals[$0.goal]?.status }) == .completed else {
+            throw AppError.message("Calibration calls \(calls), inputs \(sizes), checks failed \(failures.count), budgets \(budgets), rev \(disk.artifact(key)?.revision ?? -1) vs \(before): \(model.messages.last?.text ?? "-")")
+        }
+        model.hideCommandPanel(restoreFocus:false)
+        let web = try await GoalProtocolCheck.deliveredWeb(id,model:model,launcher:launcher,containing:["Measure"])
+        try await CardAppProbe.click(web,"button")
+        try await GoalProtocolCheck.waitFor { try await web.evaluateJavaScript("document.querySelector('output').textContent") as? String == "7" }
+        checks.append("Two rejected interactions and a missing fragment retain the last complete draft. One saved revision produces 7. Decision input bytes \(sizes) in \(Int(-started.timeIntervalSinceNow*1000)) ms.")
+        checks.append("Repair present_ui schema bytes \(declarations) versus full declarations \(fullDeclarations). Diagnostics identify the failing index without source.")
+    }
+
+    private static func literalEdits(_ checks: inout [String]) throws {
+        let parts = ["html":"<p>🌿</p>","script":"aaaa","compactHTML":"<b>On</b>"]
+        func change(_ part:String, _ text:String, _ replacement:String = "X") -> [String:String] {
+            ["part":part,"find":text,"replace":replacement]
+        }
+        let cases: [([String:Any],String,String)] = [
+            (["edits":[change("html","🌿"),change("script","b")]],"fragment_missing","[1].find"),
+            (["edits":[change("script","aa")]],"fragment_ambiguous","[0].find"),
+            (["edits":[change("css","section")]],"missing_section","[0].part"),
+            (["html":"<p>💧</p>","edits":[change("html","🌿")]],"section_conflict","[0].part"),
+            (["edits":[change("compactHTML","")]],"invalid_edit","[0]")
+        ]
+        for (input,code,path) in cases {
+            do {
+                _ = try CardProgram.applying(input,to:parts)
+                throw AppError.message("Invalid patch accepted for \(code)")
+            } catch let issue as ToolArgumentError {
+                guard issue.path == "$.appEdit.edits"+path, issue.reasonCode == code,
+                      code != "fragment_ambiguous" || issue.issue.contains("3 literal matches") else { throw issue }
+            }
+        }
+        let next = try CardProgram.applying(["css":"p{margin:0}","edits":[change("html","🌿","🍏"),change("html","🍏","🌱"),change("compactHTML","On","Off")]],to:parts)
+        guard next["html"] == "<p>🌱</p>", next["compactHTML"] == "<b>Off</b>", next["css"] == "p{margin:0}" else {
+            throw PipelineFailure.execution
+        }
+        checks.append("Literal edits handle Unicode, ordered changes, independent sections, missing text, overlaps, absent sections and conflicting replacements")
+    }
+
+    private static func reviseVocabulary(_ checks: inout [String]) async throws {
+        let trial = FreshExperiment(), model = trial.model
+        let launcher = GoalProtocolCheck.launcher(model)
+        defer {
+            launcher.commandPanel?.orderOut(nil)
+            launcher.panel.orderOut(nil)
+            for id in model.detachedIDs { model.removePresentation(id) }
+            trial.finish()
+        }
+        model.settings.main = Endpoint(baseURL:"https://example.invalid/v1",model:"fixture")
+        model.settings.useFast = false
+        let id = UUID()
+        let original = CardProgram(html:"<button>Water</button><output>?</output>",
+            script:"document.querySelector('button').onclick=e=>document.querySelector('output').textContent=e.target.dataset.word || 'Agua'",
+            checks:[.init(selector:"button",text:"Agua",resultSelector:"output")])
+        try model.commitTaskSurface(TaskSurface(title:"Vocabulary",markup:try original.markup(),fields:[],actions:[],state:["lesson":"private-lesson"]),
+                                    id:id,ticket:nil)
+        guard let key = model.work.view(id)?.selected, let before = model.work.artifact(key)?.revision else { throw PipelineFailure.execution }
+        try await model.revealProject(id)
+        model.openTaskConversation(id)
+        model.commandUnderstandingCheck = { _ in
+            #"{"action":"task","location":"attached","target":"t0","deliveries":[{"result":"New word","evidence":"project","target":"t0"}]}"#
+        }
+        var calls = 0, permittedRead = false, base = "", compact = true
+        let css = "button{padding:8px} /*" + String(repeating:" part of the original design ",count:300) + "*/"
+        model.agent.completionOverride = { turns in
+            calls += 1
+            @MainActor func invoke(_ name:String,_ args:[String:Any]) -> [String:Any] {
+                ["tool_calls":[RequestStep(tool:name,arguments:JSONText.encode(args)).call]]
+            }
+            func delta(_ replace:String) -> [[String:String]] {
+                [["part":"html","find":"Eau","replace":replace]]
+            }
+            if calls > 1 {
+                let context = JSONText.encode(turns)
+                compact = compact && !context.contains("private-lesson") && !context.contains(String(repeating:" part of the original design ",count:50))
+            }
+            switch calls {
+            case 1:
+                let edit:[String:Any] = ["html":"<button data-word='Eau'>Sun</button><output>?</output>","css":css,
+                    "checks":[["selector":"button","text":"Soleil","resultSelector":"output"]]]
+                return invoke("present_ui",["appEdit":edit,"complete":true])
+            case 2:
+                let edit:[String:Any] = ["edits":delta("Sun"),"html":"<p>Discard</p>","checks":[["selector":"p","visibleText":"Discard"]]]
+                return invoke("repair_step",["changes":["appEdit":edit]])
+            case 3:
+                guard let draft = RequestRun.current?.agent.failedStep?.cardDraft else { throw PipelineFailure.execution }
+                base = draft.version
+                return invoke("control_task",["operation":"inspect","draft":["base":base,"part":"html","find":"Eau"]])
+            case 4:
+                let last = turns.last(where:{ $0["role"] as? String == "tool" })?["content"] as? String ?? ""
+                permittedRead = last.contains("data-word='Eau'") && !last.contains("Discard")
+                return invoke("present_ui",["appEdit":["base":"stale","edits":delta("Soleil")] as [String:Any]])
+            case 5:
+                return invoke("present_ui",["appEdit":["base":base,"edits":delta("Sol")] as [String:Any]])
+            case 6:
+                return invoke("repair_step",["changes":["$.appEdit.edits[0].replace":"Soleil"]])
+            default: throw PipelineFailure.execution
+            }
+        }
+        try await GoalProtocolCheck.enter("把这张词卡换成 Sun，点开显示法语 Soleil",model:model,launcher:launcher)
+        let run = model.commandRuns.first
+        await run?.job?.value
+        let disk = WorkRepository(defaults:model.preferences)
+        let app = disk.design(key)?.markup?.program
+        let events = model.preferences.array(forKey:"diagnostics.v1") as? [[String:Any]] ?? []
+        let budgets = events.filter { $0["event"] as? String == "draft_revision" }.compactMap { $0["budget"] as? Int }
+        let errors = events.filter { $0["event"] as? String == "tool_error" }.compactMap { $0["reasonCode"] as? String }
+        guard calls == 6, compact, permittedRead, budgets == [3,2,1], errors.contains("stale_draft"),
+              errors.contains("section_conflict"), app?.css == css, app?.checks.first?.text == "Soleil",
+              app?.html.contains("data-word='Soleil'") == true, disk.artifact(key)?.revision == before+1,
+              disk.artifact(key)?.values["lesson"] == "private-lesson",
+              model.messages.last?.receipt.flatMap({ disk.snapshot.goals[$0.goal]?.status }) == .completed else {
+            throw AppError.message("Vocabulary \(calls), read \(permittedRead), compact \(compact), budget \(budgets), \(model.messages.last?.text ?? "-")")
+        }
+        model.hideCommandPanel(restoreFocus:false)
+        let web = try await GoalProtocolCheck.deliveredWeb(id,model:model,launcher:launcher,containing:["Sun"])
+        try await CardAppProbe.click(web,"button")
+        try await GoalProtocolCheck.waitFor { try await web.evaluateJavaScript("document.querySelector('output').textContent") as? String == "Soleil" }
+        checks.append("Vocabulary preserves its stylesheet and checks across a conflict, a bounded read, a stale base and an indexed amendment. Five proposals share one budget. Sun reveals Soleil without resending the large stylesheet.")
+    }
+
     static func editingWhileInUse(_ checks: inout [String]) async throws {
+        try literalEdits(&checks)
+        try await continuingEdits(&checks)
+        try await reviseVocabulary(&checks)
         try await animatedEdit(&checks,succeedsOn:1)
         try await animatedEdit(&checks,succeedsOn:5)
         try await animatedEdit(&checks,succeedsOn:nil)
@@ -722,7 +1007,29 @@ enum GoalCompletionCheck {
                 failures.append("A missing edit was reported as verified")
             } catch is ToolArgumentError { checks.append("An undelivered project cannot close through finish") }
             let edit = try agent.prepareAction("present_ui",["title":"Track","appEdit":["css":"button{padding:8px}"],"complete":true])
+            guard let original = model.work.design(key)?.markup?.program else { throw PipelineFailure.execution }
+            let retained = ProgramWorkspace.CardDraft(request:agent.executionLedger.conflictScope,view:id,target:binding,program:original)
+            let otherRequest = ProgramWorkspace.CardDraft(request:UUID(),view:id,target:binding,program:original)
+            try retained.verify(retained.version,agent:agent)
+            check((try? retained.verify("expired",agent:agent)) == nil &&
+                  (try? otherRequest.verify(otherRequest.version,agent:agent)) == nil,
+                  "Stale draft tokens and draft handles from a different request have no authority")
+            var unsafe = original
+            unsafe.script = "const apiKey='fixture';"
+            unsafe.testState = ["x":"hidden-value"]
+            let sensitive = ProgramWorkspace.CardDraft(request:agent.executionLedger.conflictScope,view:id,target:binding,program:unsafe)
+            let source = try sensitive.inspect(["base":sensitive.version,"part":"script"],agent:agent)
+            check(source["source"] == nil && !JSONText.encode(sensitive.summary).contains("hidden-value"),
+                  "Draft inspection withholds sensitive literals and private test state")
+            agent.failedStep = FailedStep(name:"present_ui",arguments:args,cardDraft:retained)
+            agent.failedStep?.draftOnly = .definition
+            let operations = agent.offeredTools(for:agent.requestIntent)
+            let forbidden = RequestStep(tool:"control_task",arguments:#"{"operation":"invoke","action":"change"}"#)
+            check((try? agent.prepareBatch([forbidden.call],tools:operations)) == nil,
+                  "A read of a rejected draft cannot invoke a control or renew access")
             run.context?.submittedTaskID = UUID()
+            check((try? retained.verify(retained.version,agent:agent)) == nil,
+                  "Changing the selected card invalidates a retained patch")
             do {
                 try agent.verifyDestination(binding,for:edit,in:agent.executionLedger)
                 failures.append("The active task overrode the actual presentation destination")
@@ -734,6 +1041,7 @@ enum GoalCompletionCheck {
             guard let view = model.work.view(id), let patch = try LocalCardPatch(&draft,agent:agent) else { throw PipelineFailure.execution }
             var candidate = try model.surfaceForView(view)
             try model.work.saveAppChanges(["x":"77"],surface:candidate,view:view,item:item)
+            try retained.verify(retained.version,agent:agent)
             try agent.verifyDestination(binding,for:edit,in:agent.executionLedger)
             do {
                 try agent.verifyDestination(binding,tool:.controlTask,arguments:["operation":"interact"],in:agent.executionLedger)
@@ -743,6 +1051,8 @@ enum GoalCompletionCheck {
             }
             candidate.title = "Trail"
             let applied = try patch.commit(candidate,agent:agent)
+            check((try? retained.verify(retained.version,agent:agent)) == nil,
+                  "Concurrent program changes invalidate an existing draft even after compatible value-only saves")
             let stored = WorkRepository(defaults:model.preferences)
             check(stored.artifact(key)?.values["x"] == "77" && stored.view(id)?.title == "Trail" &&
                   applied.before.values["x"] == "77", "A user save during validation survives publication and reload")

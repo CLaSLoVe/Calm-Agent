@@ -132,7 +132,7 @@ enum DeviceCapability: String, CaseIterable {
 }
 
 enum CameraStatus: String {
-    case permissionNeeded = "system_permission_needed", projectApproval = "project_confirmation_needed"
+    case permissionNeeded = "system_permission_needed", systemAuthorized = "system_authorized"
     case denied, restricted, noHardware = "no_hardware", unavailable
 }
 
@@ -147,7 +147,7 @@ extension AppModel {
         case .authorized, .notDetermined:
             guard let device = AVCaptureDevice.default(for:.video) else { return .noHardware }
             guard device.isConnected, !device.isSuspended, !device.isInUseByAnotherApplication else { return .unavailable }
-            return AVCaptureDevice.authorizationStatus(for:.video) == .authorized ? .projectApproval : .permissionNeeded
+            return AVCaptureDevice.authorizationStatus(for:.video) == .authorized ? .systemAuthorized : .permissionNeeded
         @unknown default: return .unavailable
         }
     }
@@ -156,7 +156,7 @@ extension AppModel {
         guard cameraStatus == .permissionNeeded else { return }
         #if DEBUG
         if isLiveTest || MemoryDatabase.runsChecks {
-            simulatedCameraStatus = .projectApproval
+            simulatedCameraStatus = .systemAuthorized
             return
         }
         #endif

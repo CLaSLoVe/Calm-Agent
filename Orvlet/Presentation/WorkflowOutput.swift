@@ -73,7 +73,7 @@ extension WorkflowOutput {
 
     fileprivate var fileExtension: String { (filename as NSString).pathExtension.lowercased() }
 
-    @MainActor private var clipboardFormat:ClipboardFormat? {
+    @MainActor var clipboardFormat:ClipboardFormat? {
         switch fileExtension {
         case "svg": .svg
         case "png": .png
@@ -113,12 +113,25 @@ extension WorkflowOutput {
             return .image(pixels, type)
         case .text:
             guard let text = String(data: data, encoding: .utf8) else { throw invalid }
+            if data.count <= CardProgram.storageBudget { return .text(text) }
             let sample = text.prefix(16_384)
             return .text(sample.endIndex < text.endIndex ? String(sample) + "…" : text)
         case nil:
             guard !data.isEmpty else { throw invalid }
             return .file
         }
+    }
+
+    @MainActor static func exported(name:String, base64:String) -> Self? {
+        guard !name.isEmpty, name.utf8.count <= 200, !name.hasPrefix("."),
+              !name.contains(where: { "/:\\".contains($0) || $0.isNewline }),
+              name.rangeOfCharacter(from:.controlCharacters) == nil,
+              base64.utf8.count <= ((CardAppSession.exportLimit + 2) / 3) * 4,
+              let data = Data(base64Encoded:base64), !data.isEmpty, data.count <= CardAppSession.exportLimit
+        else { return nil }
+        let output = Self(filename:name,data:data)
+        do { try output.verifyPreview(); return output }
+        catch { return nil }
     }
 
     @MainActor func savePanel() -> NSSavePanel {

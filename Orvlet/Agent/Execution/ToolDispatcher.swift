@@ -1,6 +1,7 @@
 import Foundation
 
 struct PreparedAction {
+    let gestureID = UUID()
     let tool: AgentToolName
     let arguments: [String: Any]
     let goal: Int?
@@ -9,6 +10,9 @@ struct PreparedAction {
     let method: (version: String, kind: SideTaskKind)?
     var programVersions: Set<String> = []
     var additionalGoals: [Int] = []
+    var readback: ServiceReadback?
+    var reviewedRead: OperationReview.NextRead?
+    var amendingCardPatch = false
 }
 
 @MainActor
@@ -48,14 +52,15 @@ extension AgentController {
         }
         do {
             var versions = Set<String>()
-            let arguments = try programs.resolve(name, ToolContract.arguments(name, payload), library:model.work) { versions.insert($0) }
+            var arguments = try programs.resolve(name, ToolContract.arguments(name, payload), library:model.work) { versions.insert($0) }
             try authorizeTool(tool, arguments:arguments)
+            let readback = try ServiceReadback(tool,arguments:&arguments,agent:self)
             let recipe = tool == .reuseSavedUi
                 ? try model.interfaceMemory.recipe(arguments["id"] as? String ?? "") : nil
             return PreparedAction(tool: tool, arguments: arguments, goal: goal ?? rawGoal as? Int,
                                   revision: steeringRevision, request: executionLedger,
                                   method: recipe.map { (SavedMethod.digest($0), $0.kind) },
-                                  programVersions:versions, additionalGoals:additional as? [Int] ?? [])
+                                  programVersions:versions, additionalGoals:additional as? [Int] ?? [],readback:readback)
         } catch {
             invalidatePendingInterface(name)
             throw error
@@ -72,7 +77,9 @@ extension AgentController {
         if nativeRequestActive { try bindExecutionRequirements(name, arguments) }
         let ledger = requestScoped ? executionLedger : RequestExecutionLedger()
         let nested = ToolExecutionScope.current != nil
-        let mutation = action.tool.capability.writes(arguments)
+        let resolved = try HostOperation.resolve(action.tool,arguments:arguments,agent:self)
+        let mutation = resolved.writes
+        let identity = resolved.identity(action.readback?.original ?? arguments,gestureID:action.gestureID)
         // A patch of the explicitly bound version has an unambiguous delivery index.
         // A preview, independent write or intermediate read has no such binding.
         let single = ledger.deliveries.count == 1 ? ledger.deliveries.first : nil
@@ -82,7 +89,12 @@ extension AgentController {
             single?.binding?.artifact == presentationDestination().flatMap { model.work.view($0)?.selected }
         let implicit = !nested && single != nil && ledger.fulfilled.isEmpty &&
             (boundEdit || (action.tool.declaresCompletion(arguments) && (mutation || (single?.binding == nil && single?.operation == nil))))
-        let requestedGoal = nested && action.goal == nil ? nil : try ledger.resolveGoal(action.goal ?? (implicit ? 0 : nil))
+        // A plain final message is converted to finish(answer). Bind it only
+        // when the declared answer is the sole outstanding result.
+        let finalAnswer = !nested && action.tool == .finish && arguments["outcome"] as? String == "answer" &&
+            ledger.fulfilled.count + 1 == ledger.deliveries.count
+            ? ledger.deliveries.indices.first { ledger.deliveries[$0].evidence == .answer && ledger.fulfilled[$0] == nil } : nil
+        let requestedGoal = nested && action.goal == nil ? nil : try ledger.resolveGoal(action.goal ?? finalAnswer ?? (implicit ? 0 : nil))
         // Validate any supplied index, but a question or status report never delivers
         // a project. The completion tool checks the actual receipts before closing.
         let reporting = action.tool == .finish && ["needs_input","blocked","verified"].contains(arguments["outcome"] as? String ?? "")
@@ -108,13 +120,19 @@ extension AgentController {
             throw ToolArgumentError(path:"$.goal", issue:"Deliver the conversational answer last, after verifying the other results.", reasonCode:"answer_pending")
         }
         let ticket = steeringRevision
-        let signature = RequestExecutionLedger.signature(name, arguments, goal: goal)
-        func publish(_ receipt: RequestExecutionLedger.Receipt) -> [String: Any] {
+        let signature = RequestExecutionLedger.signature(name, identity, goal: goal)
+        if mutation, let step = arguments["stepID"] as? String, let previous = ledger.logicalSteps[step], previous != signature {
+            throw ToolArgumentError(path:"$.stepID",issue:"This ID belongs to a different operation. Inspect its receipt before choosing a separate step.")
+        }
+        func publish(_ receipt: RequestExecutionLedger.Receipt) throws -> [String: Any] {
+            if let wanted = action.readback?.signature, wanted != receipt.readbackSignature {
+                throw ToolArgumentError(path:"$.readback",issue:"This submission already ran with different verification. Inspect its receipt or use a separate read. No new request was sent.")
+            }
             if ticket == steeringRevision && requestScoped && !nested { lastToolVerification = receipt.verification }
             return receipt.result
         }
         if mutation, goal == nil, ledger.fulfilled.contains(where: { index, receipt in
-            receipt.signature == RequestExecutionLedger.signature(name, arguments, goal:index)
+            receipt.signature == RequestExecutionLedger.signature(name, identity, goal:index)
         }) {
             throw ToolArgumentError(path:"$.goal",issue:"This operation is already verified. Use the pending goal index only for a separate requested action.",reasonCode:"already_verified")
         }
@@ -123,14 +141,14 @@ extension AgentController {
                 throw ToolArgumentError(path:"$.goal", issue:"This goal was already delivered by a different operation. Keep its receipt.",reasonCode:"goal_already_delivered")
             }
             Diagnostics.record("effect_reused", ["name": name, "goal": goal, "revision": ticket])
-            return publish(receipt)
+            return try publish(receipt)
         }
         if mutation, let entry = ledger.entries[signature] {
             switch entry {
-            case .running(let work): return publish(try await work.value)
+            case .running(let work): return try publish(await work.value)
             case .succeeded(let receipt):
                 Diagnostics.record("effect_reused", ["name": name, "revision": ticket])
-                return publish(receipt)
+                return try publish(receipt)
             }
         }
         let output = goal.map { ledger.deliveries[$0] }
@@ -141,8 +159,13 @@ extension AgentController {
             }
             if let binding = item.binding { try verifyDestination(binding,for:action,in:ledger) }
         }
+        if mutation, (action.tool == .httpRequest || action.tool == .callTool), !outputs.isEmpty,
+           (action.readback == nil || outputs.count != 1 || output?.evidence != .effect) {
+            throw ToolArgumentError(path:"$.goal",issue:"Only an independently checked service effect can deliver this goal. Declare readback or leave a preparatory submission unnumbered. No operation ran.")
+        }
         let existing: Set<UUID> = outputs.contains(where:{ $0.target == "new" }) ? Set(model.work.snapshot.artifacts.keys) : []
         let resultScope: RequestExecutionLedger.EffectScope = {
+            if action.tool == .calendarEvents { return .capability(.calendarCreate) }
             if action.tool.capability.domain == .native { return .capability(action.tool) }
             guard name == "operate_result", let raw = arguments["result"] as? String,
                   let id = UUID(uuidString:raw), let target = model.work.artifact(id), target.native == nil,
@@ -159,10 +182,14 @@ extension AgentController {
         }
         invalidatePendingInterface(name)
         let scope = ToolExecutionContext()
+        scope.amendingCardPatch = action.amendingCardPatch
+        scope.reviewedRead = action.reviewedRead
         scope.deliveryTarget = outputs.compactMap(\.binding).first
         scope.deliveryEvidence = output?.evidence
+        scope.fileGoals = outputs.filter { $0.evidence == .file }
         let signals = outputs.compactMap(\.signals)
         if !signals.isEmpty { scope.requiredSignals = Set(signals.joined()) }
+        scope.requiredInteractions = Set(outputs.flatMap { $0.interactions ?? [] })
         scope.requiredClipboard = Set(outputs.compactMap(\.clipboard))
         scope.requiredOutputClipboard = Set(outputs.compactMap(\.outputClipboard))
         scope.programVersions = action.programVersions
@@ -181,6 +208,7 @@ extension AgentController {
             }
         }
         let reservation = mutation ? ledger.reserve(resultScope) : nil
+        if mutation, let step = arguments["stepID"] as? String { ledger.logicalSteps[step] = signature }
         let expires = timeLeft.map { ContinuousClock.now + .seconds($0) }
         let operation = Task { @MainActor in
             do {
@@ -188,11 +216,17 @@ extension AgentController {
                     try Task.checkCancellation()
                     guard ticket == self.steeringRevision else { throw CancellationError() }
                     try self.authorizeTool(action.tool, arguments:arguments)
+                    guard try HostOperation.resolve(action.tool,arguments:arguments,agent:self) == resolved else {
+                        throw PipelineFailure.targetUnavailable
+                    }
                     #if DEBUG
                     try ToolExecutionContext.beforeExecutionCheck?(name)
                     #endif
                     defer { scope.edit = nil }
-                    let value = try await self.dispatch(action)
+                    let value:[String:Any]
+                    if let readback = action.readback {
+                        value = try await readback.run(action,agent:self) { try await self.dispatch(action) }
+                    } else { value = try await self.dispatch(action) }
                     #if DEBUG
                     if mutation && scope.effectStarted { try await ToolExecutionContext.afterIssuedCheck?() }
                     #endif
@@ -207,6 +241,7 @@ extension AgentController {
                     }
                     if let reservation { ledger.settle(reservation, uncertain: false) }
                     ledger.entries.removeValue(forKey: signature)
+                    if let step = arguments["stepID"] as? String { ledger.logicalSteps.removeValue(forKey:step) }
                     return RequestExecutionLedger.Receipt(result: result, verification: nil)
                 }
                 let readBack = scope.readBackViews.isEmpty ? nil : ToolVerification(reply:self.model.userText("已保存。","Saved."))
@@ -219,7 +254,7 @@ extension AgentController {
                 }
                 if !nested && action.tool != .finish, let proof, !proof.needsInput { ledger.latestVerifiedStep = proof }
                 let receipt = RequestExecutionLedger.Receipt(result:result,verification:goal == nil ? scope.verification : proof,
-                                                             signature:signature)
+                                                             signature:signature,readbackSignature:action.readback?.signature)
                 if !["develop", "run_python", "run_command"].contains(name), let run = RequestRun.current { self.model.work.record(runID: run.runID, operation: name) }
                 let priorCount = ledger.fulfilled.count
                 if !indexes.isEmpty {
@@ -236,7 +271,8 @@ extension AgentController {
                     ledger.settle(reservation, uncertain: false)
                     ledger.entries[signature] = .succeeded(receipt)
                 }
-                if requestScoped, self.recovery.observed(action.tool, signature: signature, result: result, proof: scope.verification, facts:scope.observations) {
+                let draftRead = action.tool == .controlTask && arguments["draft"] != nil
+                if requestScoped, !draftRead, self.recovery.observed(action.tool, signature: signature, result: result, proof: scope.verification, facts:scope.observations) {
                     DecisionLimit.budget?.advance()
                     owner?.submission?.continuation.advance()
                 }
@@ -257,6 +293,9 @@ extension AgentController {
                     ledger.settle(reservation, uncertain: scope.effectStarted && !(error is ConfirmedOperationFailure))
                     if scope.effectStarted, !(error is ConfirmedOperationFailure) { ledger.uncertainGoals.formUnion(indexes) }
                     ledger.entries.removeValue(forKey: signature)
+                    if !scope.effectStarted || error is ConfirmedOperationFailure, let step = arguments["stepID"] as? String {
+                        ledger.logicalSteps.removeValue(forKey:step)
+                    }
                 }
                 if reservation != nil, scope.effectStarted,
                    !(error is ConfirmedOperationFailure) {
@@ -289,7 +328,7 @@ extension AgentController {
         } catch is CancellationError where !Task.isCancelled && expires.map({ ContinuousClock.now >= $0 }) == true {
             throw ExplorationLimit()
         }
-        return publish(try await operation.value)
+        return try publish(await operation.value)
     }
 
     func unavailableReason(_ name:String) -> String {
@@ -307,6 +346,9 @@ extension AgentController {
     private func authorizeTool(_ tool: AgentToolName, arguments: [String:Any]? = nil) throws {
         let name = tool.rawValue
         if tool == .handoffCodex && !model.codexHandoffEnabled { throw CodexCommand.disabled }
+        if tool == .screenshot && !canReviewPage {
+            throw AppError.message("The current task needs its own WebKit page and a vision-enabled model. Use observe for page contents.")
+        }
         if tool == .previewCard && requestConnection?.endpoint.vision != true {
             throw AppError.message("This model cannot inspect images. Continue with the card definition and interaction checks.")
         }

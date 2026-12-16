@@ -5,6 +5,7 @@ enum AgentToolName: String, CaseIterable {
     case deviceCapabilities = "device_capabilities"
     case discoverTools = "discover_tools"
     case callTool = "call_tool"
+    case readToolResource = "read_tool_resource"
     case loadTools = "load_tools"
     case cardLibrary = "card_library"
     case manageTask = "manage_task"
@@ -34,6 +35,7 @@ enum AgentToolName: String, CaseIterable {
     case reuseSavedUi = "reuse_saved_ui"
     case timerStart = "timer_start"
     case calendarCreate = "calendar_create"
+    case calendarEvents = "calendar_events"
     case findMusic = "find_music"
     case observe
     case reuseUi = "reuse_ui"
@@ -48,9 +50,9 @@ enum AgentToolName: String, CaseIterable {
     case handoffCodex = "handoff_codex"
     case controlMedia = "control_media"
 
-    enum Effect { case read, write, fileAccess, taskControl, http }
+    enum Effect { case read, write, fileAccess, taskControl, http, server, calendar, pageAction }
     enum Access { case agent, bridge, observedPage, human, humanInstruction }
-    enum ProgramAccess { case publicRead, localRead, projectAction }
+    enum ProgramAccess { case publicRead, localRead, projectAction, reviewed }
     enum ReferenceKind: String { case publicURL, project }
     struct Export {
         let kind: ReferenceKind
@@ -67,6 +69,7 @@ enum AgentToolName: String, CaseIterable {
         let export: Export?
         let selection: Selection?
         let programAccess: ProgramAccess?
+        let delegatedEvidence: DeliveryGoal.Evidence?
         let domain: Domain
         let effect: Effect
         let access: Access
@@ -74,10 +77,12 @@ enum AgentToolName: String, CaseIterable {
         let publishesInterface: Bool
 
         init(_ domain: Domain, _ effect: Effect, _ access: Access = .agent,
-             page: Bool = false, interface: Bool = false, program: ProgramAccess? = nil, export:Export? = nil, selection:Selection? = nil) {
+             page: Bool = false, interface: Bool = false, program: ProgramAccess? = nil, evidence:DeliveryGoal.Evidence? = nil,
+             export:Export? = nil, selection:Selection? = nil) {
             self.export = export
             self.selection = selection
             programAccess = program
+            delegatedEvidence = evidence
             self.domain = domain
             self.effect = effect
             self.access = access
@@ -86,16 +91,6 @@ enum AgentToolName: String, CaseIterable {
         }
 
         var bridgeEnabled: Bool { access == .bridge || access == .observedPage }
-        func writes(_ input: [String: Any]) -> Bool {
-            switch effect {
-            case .http: return input["method"] as? String != "GET" || input["service"] != nil || input["upload"] != nil
-            case .read: return false
-            case .write: return true
-            case .fileAccess: return input["code"] != nil
-            case .taskControl: return input["operation"] as? String != "inspect"
-            }
-        }
-
     }
 
     func declaresCompletion(_ input: [String: Any]) -> Bool {
@@ -107,11 +102,13 @@ enum AgentToolName: String, CaseIterable {
     var capability: Capability {
         switch self {
         case .loadTools, .develop, .previewCard: return .init(.workspace, .read)
-        case .callTool: return .init(.workspace, .write, .humanInstruction)
+        case .readToolResource: return .init(.workspace,.read,.humanInstruction,program:.reviewed)
+        case .callTool: return .init(.workspace, .server, .humanInstruction, program:.reviewed,evidence:.effect)
         case .deviceCapabilities: return .init(.workspace, .read, .human, program:.localRead)
-        case .discoverTools, .runPython, .runCommand: return .init(.workspace, .read, .human)
+        case .discoverTools: return .init(.workspace,.read,.human,program:.reviewed)
+        case .runPython, .runCommand: return .init(.workspace, .read, .human)
         case .publishFiles: return .init(.workspace, .write, .human)
-        case .workspaceFiles: return .init(.workspace, .fileAccess)
+        case .workspaceFiles: return .init(.workspace, .fileAccess, program:.reviewed,evidence:.file)
         case .programLibrary: return .init(.workspace, .taskControl, .human)
         case .cardLibrary: return .init(.workspace, .taskControl, .humanInstruction)
         case .manageTask: return .init(.workspace, .write, .agent)
@@ -124,7 +121,7 @@ enum AgentToolName: String, CaseIterable {
         case .readPublic: return .init(.data, .read, program:.publicRead,
             export:.init(kind:.publicURL,rows:"documents",key:"url"),
             selection:.init(kind:.publicURL,parameter:"urls",conflicts:["observation"]))
-        case .httpRequest: return .init(.data,.http,.humanInstruction)
+        case .httpRequest: return .init(.data,.http,.humanInstruction,program:.reviewed,evidence:.effect)
         case .searchPublic: return .init(.data,.read,program:.publicRead,
             export:.init(kind:.publicURL,rows:"results",key:"url"))
         case .inspectApi: return .init(.data, .read, program: .publicRead)
@@ -133,13 +130,16 @@ enum AgentToolName: String, CaseIterable {
             selection:.init(kind:.project,parameter:"valuesFor"))
         case .readValue, .queryApi, .buildDataTool, .presentResults: return .init(.data, .write, .agent)
         case .showReadings: return .init(.data, .write, .agent)
-        case .operateResult: return .init(.data, .write, program: .projectAction)
-        case .calendarCreate, .timerStart: return .init(.native, .write, .humanInstruction)
+        case .operateResult: return .init(.data, .write, program:.projectAction,evidence:.project)
+        case .calendarEvents: return .init(.native,.calendar,.humanInstruction,program:.reviewed,evidence:.effect)
+        case .calendarCreate: return .init(.native,.write,.humanInstruction,program:.reviewed,evidence:.effect)
+        case .timerStart: return .init(.native, .write, .humanInstruction)
         case .findMusic: return .init(.browser, .write, .agent)
         case .controlMedia: return .init(.browser, .write, page: true)
-        case .observe, .screenshot: return .init(.browser, .read, .bridge, page: true)
+        case .observe: return .init(.browser, .read, .bridge, page: true)
+        case .screenshot: return .init(.browser, .read, .humanInstruction, page: true)
         case .navigate: return .init(.browser, .write, .bridge, page: true)
-        case .act: return .init(.browser, .write, .observedPage, page: true)
+        case .act: return .init(.browser, .pageAction, .observedPage, page: true)
         case .composeUi, .reuseUi: return .init(.browser, .write, .observedPage, page: true, interface: true)
         case .visibility, .restore: return .init(.browser, .write, .bridge)
         case .history: return .init(.browser, .read, .bridge)

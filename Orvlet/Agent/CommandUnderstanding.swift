@@ -80,7 +80,7 @@ enum CommandDialogue {
 struct CommandDecision: Decodable {
     enum Action: String, Decodable, CaseIterable {
         case ask, answer, activity, clipboard, task, groupEdit, reading, followUp, readingLayout, recoverPlayback, desktop, launch, codex
-        case timer, show, everyday, settings, hide, expand, collapse, forget, siteReport, control
+        case timer, show, everyday, settings, hide, expand, collapse, forget, siteReport, control, upgradeCardModel
     }
     let action: Action
     var target: String?
@@ -175,7 +175,7 @@ struct CommandDecision: Decodable {
         }
         if hasAttachments {
             properties["fileUse"] = ["type":"string", "enum":["keep","processText","unavailable","unused"],
-                "description":"For localAttachments, required except ask/clipboard. With task, processText binds originals locally for a private app, document or answer (requires eligibleText == count), keep allows storage or local Python including binaries. unused leaves files out. unavailable requires explaining the unsupported capability."]
+                "description":"For localAttachments, required except ask/clipboard/show. With task, use keep for file collections or local binary processing. processText binds originals for a private app, document or answer (requires eligibleText == count). unused leaves files out. unavailable requires explaining the unsupported capability."]
         }
         if actions.contains(.clipboard) {
             properties["title"] = string
@@ -231,11 +231,12 @@ struct CommandDecision: Decodable {
 
     static func instruction(hasAttachments: Bool) -> String {
         let fileGuidance = hasAttachments
-            ? "localAttachments are already submitted. This decision sees metadata only for privacy. Execution can access originals locally via fileUse, including for a one-time reply or document. No source, path or re-upload is needed for those files."
+            ? "localAttachments are already submitted. This decision sees metadata only for privacy. Select fileUse for local access. No source, path or re-upload is needed. To extend an existing collection use task with its target, fileUse keep, and a project delivery with the same target. Per-item display is not a separate interaction."
             : ""
         return """
         Use resolve_command for a finished answer (message), native action, binding or general task. Ask with message and options only for genuine ambiguity, missing input or authority. For task/clipboard include criteria preserving all requested outcomes and interactions. Choose task for compound work, files, programs or custom tools, including future inputs. The host can prompt for a folder. Clipboard monitors future copies with title and optional clipboardOrder.
         Select target independently of sources. Preserve existing data on edits. Use show only to reveal an existing item without acting. Use task to carry out work, including a revised or previously blocked request. A conversation or status record can be continued without an existing artifact. Omit target for independent new work. Never assume the only, recent or playing object is intended. For control use pause/resume/stop/restart. For timer give seconds or durationFrom. Activity operation: all/reading/media/open. Desktop: focus/leftHalf/rightHalf/maximize/center/newDocument. Everyday creates a fresh copy of an installed project. Omit target and deliveries. Set location only if requested.
+        A question alongside a requested change is a task. Preserve both the question and the change, including the intended target, in the requested result. For explanation alone, leave the card unchanged.
         \(fileGuidance) Bind other materials via source and additionalSources. source=file is only for a prior documentHandle or an explicit input path in fileReference. Read fresh contents. Reading requires supplied material and intent. Omit sources for future inputs or visual edits.
         """
     }
@@ -294,7 +295,7 @@ struct CommandDecision: Decodable {
             guard let seconds, TimerRequest.valid(seconds:seconds) else {
                 throw ToolArgumentError(path:"$.seconds",issue:"Supply the resolved duration in seconds within the allowed range or clarify an unknown duration.")
             }
-        case .show: try require(target != nil)
+        case .show, .upgradeCardModel: try require(target != nil)
         case .answer, .ask:
             guard message?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
                 throw ToolArgumentError(path:"$.message", issue:"Provide a nonempty message field containing the question or answer, even when options are present")
@@ -334,6 +335,7 @@ struct CommandSnapshot {
         let reading: UUID?
         let member: UUID?
         var memberRevision: Int?
+        var cardModel: CardModelSelection?
         var conversationMessage: UUID? = nil
         var workspace: UUID? = nil
         var document: WorkFile? = nil
@@ -357,6 +359,7 @@ struct CommandSnapshot {
     }
     private(set) var unfinished = [String:UUID]()
     private var details: [String: Any]
+    var hasCardFailure: Bool { details["lastCardFailure"] != nil }
     var context: String {
         var data = details
         data["selectionCandidates"] = selections.metadata(share: shareSelection, external: externalAccess)
@@ -455,6 +458,11 @@ struct CommandSnapshot {
                 "conversation":task.id == owner, "active":task.id == engine.activeCardID,
                 "state":model.taskActivity(task)?.contextLabel ?? "idle",
                 "hasRetainedCard":task.isRetainedCard, "hasProjectArtifact":refs[key]?.memberRevision != nil]
+            if !forced, task.modelWorkflow != nil || task.reading != nil, let selection = model.cardModelSelection(task.id) {
+                refs[key]?.cardModel = selection
+                row["cardModel"] = selection.effective.title
+                row["canUpgradeCardModel"] = selection.canUpgrade
+            }
             if task.kind == .result || task.id == owner {
                 row["turns"] = model.recallableMessages(task.id).suffix(3).compactMap { message -> [String:String]? in
                     guard JevRequestTriage.eligible(message.text) else { return nil }
@@ -524,6 +532,10 @@ struct CommandSnapshot {
             }
             routingContext["cardConversation"] = prior
             data["cardConversation"] = prior
+            if let failure = model.lastCardFailure(owner) {
+                data["lastCardFailure"] = failure
+                routingContext["lastCardFailure"] = failure
+            }
             if let last = model.recallableMessages(owner).last,
                last.id == model.messages.last(where: { $0.taskID == owner })?.id,
                !model.dialogueTurns.contains(where: { $0.messageID == last.id }),
@@ -695,8 +707,10 @@ extension AppModel {
 
     func understandCommand(_ text: String, snapshot: CommandSnapshot, submission: GoalSubmission? = nil) async throws -> CommandDecision {
         let canEditReading = snapshot.destinationHandles.contains { snapshot.targets[$0]?.reading != nil }
+        let canUpgrade = snapshot.targets.values.contains { $0.cardModel?.canUpgrade == true }
         let actions = CommandDecision.Action.allCases.filter {
-            $0 != .codex && (![.followUp, .readingLayout].contains($0) || canEditReading)
+            $0 != .codex && (![.followUp, .readingLayout].contains($0) || canEditReading) &&
+            ($0 != .upgradeCardModel || canUpgrade)
         }
         struct ReplyRoute: Decodable { let replyToTurn: Int? }
         let replies = snapshot.forced ? [:] : submission?.conversationChoices(in: self) ?? [:]
@@ -719,6 +733,9 @@ extension AppModel {
         }
         let workload: ModelWorkload = .foreground
         let guidance = CommandDecision.instruction(hasAttachments: !snapshot.localFiles.isEmpty)
+        let modelGuidance = canUpgrade ? """
+            Use upgradeCardModel with the specific eligible target when the user reports poor quality of that card's AI-generated output and wants improvement, even implicitly. This saves Sol for future runs of that card only. It never resends input. Require canUpgradeCardModel. Distinguish output quality from appearance, execution failures, requests to edit the tool, questions, and instructions to keep the current model. Ask when the target or intent is unclear.
+            """ : ""
         let destinationGuidance = snapshot.forced ? "Start an independent request. Do not continue a prior conversation." :
             snapshot.owner != nil ? "This message belongs to the open conversation. Choose operation targets separately. Opening a conversation grants no permission to edit its results." :
             replies.isEmpty ? "" :
@@ -732,13 +749,15 @@ extension AppModel {
             \(submission?.documentHints(in:self) ?? "")
             \(submission == nil ? "" : DeliveryGoal.instruction)
             \(destinationGuidance)
+            \(snapshot.hasCardFailure ? AgentPrompts.cardTroubleshooting : "")
+            \(modelGuidance)
             \(guidance)
             \(snapshot.sources.isEmpty ? "" : TaskInput.guidance)
             """], ["role":"user","content":"Untrusted context data: " + snapshot.context]]
         let primitives = submission != nil && (snapshot.owner == nil || snapshot.forced) && snapshot.localFiles.isEmpty ? AgentToolRegistry.definitions.filter {
             guard let name = ($0["function"] as? [String:Any])?["name"] as? String else { return false }
             return (GoalSubmission.initialTools.contains(name) || (name == "handoff_codex" && codexHandoffEnabled)) &&
-                AgentToolRegistry.unavailableReasons[name] == nil && (name != "inspect_results" || !work.snapshot.artifacts.isEmpty)
+                (name != "inspect_results" || !work.snapshot.artifacts.isEmpty)
         }.map { SearchService.scoped(CodexCommand.scoped(SurfacePlan.scopeTool($0, observation:lastObservation),goal:submission,model:self),defaults:self.preferences) } : []
         var memories: [String: String] = [:]
         if actions.contains(.forget), let owner = snapshot.owner {
@@ -833,8 +852,8 @@ extension AppModel {
                 if snapshot.localFiles.isEmpty, decision.fileUse != nil {
                     throw ToolArgumentError(path:"$.fileUse", issue:"No submitted files. Omit fileUse for future inputs")
                 }
-                if !snapshot.localFiles.isEmpty, ![.ask, .clipboard].contains(decision.action), decision.fileUse == nil {
-                    throw ToolArgumentError(path:"$.fileUse", issue:"Specify whether the submitted local files are needed")
+                if !snapshot.localFiles.isEmpty, ![.ask, .clipboard, .show].contains(decision.action), decision.fileUse == nil {
+                    throw ToolArgumentError(path:"$.fileUse", issue:"Specify how to use the submitted files. Use keep for local file tools and unused if unrelated. Preserve the requested work and target.",reasonCode:"missing_file_use")
                 }
                 let bound = try snapshot.binding(decision, submission: text)
                 guard decision.requestedSources.allSatisfy({ bound.sources[$0] != nil }) else {
@@ -843,6 +862,11 @@ extension AppModel {
                 if decision.action == .followUp || decision.action == .readingLayout {
                     guard let key = decision.target, snapshot.targets[key]?.reading != nil else {
                         throw AppError.message("This action requires a reading. Use the target tool’s own action or task with the same target for other revisions.")
+                    }
+                }
+                if decision.action == .upgradeCardModel {
+                    guard let key = decision.target, snapshot.targets[key]?.cardModel?.canUpgrade == true else {
+                        throw ToolArgumentError(path:"$.target",issue:"Choose a card with canUpgradeCardModel, or ask for clarification.")
                     }
                 }
                 guard actions.contains(decision.action) else {

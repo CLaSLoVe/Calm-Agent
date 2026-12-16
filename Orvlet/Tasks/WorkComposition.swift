@@ -51,7 +51,7 @@ struct WorkComposition: Codable, Equatable {
                 "type":"object","required":["name","result","action"],"properties":[
                     "name":["type":"string"],"result":["type":"string"],"action":["type":"string"],
                     "inputs":["type":"object","additionalProperties":["type":"string"],
-                              "description":"Map destination field names to value aliases. Local code may combine public readings across sources. Remote actions accept only their own editable fields."] as [String:Any]
+                              "description":"Map destination field names to value aliases. Local calculations can combine public readings. A field workflow or host-bound button needs an explicit click and fresh review. Never transfer attachments, credentials or history."] as [String:Any]
                 ] as [String:Any]
             ] as [String:Any]] as [String:Any]
         ]
@@ -72,21 +72,25 @@ struct WorkComposition: Codable, Equatable {
             guard let target = work.artifact(link.result),
                   let operation = target.definition.actions.first(where: { $0.id == link.action }),
                   link.name != "selectWorkResult", markup.boundControlIDs.contains(link.name),
-                  operation.workflow == nil, operation.kind != .agent, operation.kind != .view,
+                  operation.workflow == nil || operation.workflow?.source == .field,
+                  operation.folder == nil, operation.kind != .agent, operation.kind != .view,
                   target.native.map({ $0.kind == .timer || $0.mediaActions[link.action] != nil }) ?? true else {
-                throw ToolArgumentError(path:"$.composition.controls",issue:"Bind an executable result action to a visible control. Use the owning view for AI, files and agent handoffs.")
+                throw ToolArgumentError(path:"$.composition.controls",issue:"Bind an executable result action to a visible control. Use field workflows for reviewed transfers. Open the owning view for private files and agent handoffs.")
             }
-            if operation.kind != .code {
+            if operation.kind != .code || operation.requiresInteraction {
                 let escaped = NSRegularExpression.escapedPattern(for:link.name)
                 let automatic = #"\bdata-(?:change|input)\s*=\s*["']"# + escaped + #"["']"#
                 guard (markup.html + markup.compactHTML).range(of:automatic,options:[.regularExpression,.caseInsensitive]) == nil else {
                     throw ToolArgumentError(path:"$.markup.html",issue:"Use an explicit click for a resource or network operation. Only local computations may run while typing.")
                 }
             }
+            if operation.workflow != nil, link.inputs?["input"] == nil {
+                throw ToolArgumentError(path:"$.composition.controls.inputs",issue:"Choose an explicit public field for the workflow input.")
+            }
             for (key,alias) in link.inputs ?? [:] {
                 guard target.definition.fields.contains(key), let field = values.first(where: { $0.name == alias }),
-                      operation.kind == .code || (field.result == link.result && field.key == key && field.editable == true) else {
-                    throw ToolArgumentError(path:"$.composition.controls.inputs",issue:"Cross-source input is local-only. For external operations bind only the destination's own editable fields.")
+                      operation.kind == .code || operation.workflow?.source == .field || (field.result == link.result && field.key == key && field.editable == true) else {
+                    throw ToolArgumentError(path:"$.composition.controls.inputs",issue:"Bind a public field to a calculation or a reviewed field workflow. For a direct remote control, bind its own editable fields.")
                 }
             }
             return TaskSurfaceAction(id:link.name,kind:.resource,operation:link.action)
@@ -110,6 +114,22 @@ extension AppModel {
             }
             let state = current.state.merging(fields) { _,new in new }
             let arguments = (link.inputs ?? [:]).compactMapValues { state[$0] }
+            guard let operation = target.definition.actions.first(where:{ $0.id == link.action }),
+                  arguments.count == (link.inputs ?? [:]).count else { throw PipelineFailure.targetUnavailable }
+            if operation.workflow != nil || operation.hostCalls != nil {
+                return Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let transfer = try await ProjectTransfer.authorize(model:self,source:view,target:target,owner:view.id,
+                            action:operation,fields:arguments,origin:view.title,aliases:Set((link.inputs ?? [:]).values))
+                        try Task.checkCancellation()
+                        guard let job = self.performWorkOperation(link.result,action:link.action,fields:arguments,owner:view.id,
+                                                                 userTitle:target.title,transfer:transfer) else { throw PipelineFailure.targetUnavailable }
+                        await withTaskCancellationHandler(operation:{ await job.value },onCancel:{ job.cancel() })
+                    } catch is CancellationError { return }
+                    catch { self.reportTaskIssue(view.id,source:.interface,detail:error.localizedDescription) }
+                }
+            }
             return performWorkOperation(link.result,action:link.action,fields:arguments,owner:view.id,userTitle:target.title)
         } catch {
             reportTaskIssue(view.id,source:.interface,detail:error.localizedDescription)

@@ -3,6 +3,115 @@ import Foundation
 @MainActor
 final class ProgramWorkspace {
     typealias Object = [String:Any]
+    // Held by a failed step, never by the library or continued(). Only source
+    // sections are versioned here. Live state, resources and undo stay on disk.
+    struct CardDraft {
+        let request: UUID
+        let view: UUID
+        let target: DeliveryGoal.Binding
+        let published: [String:String]
+        private(set) var version = String(UUID().uuidString.prefix(12))
+        private(set) var sections: [String:String]
+        private(set) var parent: [String:String]?
+        private(set) var applied = false
+
+        init(request: UUID, view: UUID, target: DeliveryGoal.Binding, program: CardProgram) {
+            self.request = request
+            self.view = view
+            self.target = target
+            self.published = program.sections
+            self.sections = published
+        }
+
+        @MainActor func verifyTarget(agent: AgentController) throws {
+            guard request == agent.executionLedger.conflictScope, agent.presentationDestination() == view,
+                  let current = agent.model.work.view(view), current.selected == target.artifact,
+                  current.closed != true, current.layout == .single,
+                  agent.model.work.completionRevision(for:target.artifact,since:target.revision) != nil else {
+                throw ToolArgumentError(path:"$.goal",issue:"The project or its saved program changed. The draft was not applied.",reasonCode:"project_version_changed")
+            }
+        }
+
+        @MainActor func verify(_ token: String, agent: AgentController) throws {
+            try verifyTarget(agent:agent)
+            guard token == version else { throw Self.stale }
+        }
+
+        static var stale: ToolArgumentError {
+            ToolArgumentError(path:"$.appEdit.base",issue:"Use the current draft ID for this project and request.",reasonCode:"stale_draft")
+        }
+
+        mutating func begin(amending: Bool) -> [String:String] {
+            applied = false
+            let basis = amending ? parent ?? sections : sections
+            parent = basis
+            return basis
+        }
+
+        mutating func accept(_ candidate: [String:String]) {
+            sections = candidate
+            version = String(UUID().uuidString.prefix(12))
+            applied = true
+        }
+
+        // Offsets refer to characters. Provide a small, inspectable diff even
+        // when a change replaces most of a long, single-line script.
+        @MainActor var summary: Object {
+            var diff = [Object]()
+            for part in CardProgram.editableParts {
+                guard let body = sections[part], body != published[part] else { continue }
+                let old = published[part] ?? ""
+                let start = body.commonPrefix(with:old,options:.literal).count
+                var end = 0
+                for (a,b) in zip(old.dropFirst(start).reversed(),body.dropFirst(start).reversed()) {
+                    guard a == b else { break }
+                    end += 1
+                }
+                var change:Object = ["part":part,"offset":start,"removed":old.count-start-end,"inserted":body.count-start-end]
+                if Self.canRead(body) {
+                    change["near"] = String(body.dropFirst(max(0,start-48)).prefix(180))
+                }
+                diff.append(change)
+            }
+            return ["base":version,"savedRevision":target.revision,"appliedToDraft":applied,"changesFromSaved":diff]
+        }
+
+        @MainActor private static func canRead(_ body:String) -> Bool {
+            !body.localizedCaseInsensitiveContains("data:") && !JevRequestTriage.containsSensitiveText(body)
+        }
+
+        static let readSchema: Object = ["type":"object","required":["base","part"],"properties":[
+            "base":["type":"string"],"part":["type":"string","enum":CardProgram.editableParts] as Object,
+            "find":["type":"string","minLength":1,"maxLength":256] as Object,
+            "offset":["type":"integer","minimum":0] as Object
+        ] as Object]
+
+        @MainActor func inspect(_ args: Object, agent: AgentController) throws -> Object {
+            try verify(args["base"] as? String ?? "",agent:agent)
+            guard let part = args["part"] as? String, let body = sections[part] else {
+                return ["base":version,"exists":false]
+            }
+            var start = args["offset"] as? Int ?? 0
+            guard start >= 0, start <= body.count, Self.canRead(body) else {
+                return ["base":version,"available":false]
+            }
+            var result:Object = ["base":version,"part":part,"length":body.count]
+            if let find = args["find"] as? String {
+                let lower = body.index(body.startIndex,offsetBy:start)
+                guard let range = body.range(of:find,options:.literal,range:lower..<body.endIndex) else {
+                    result["found"] = false
+                    return result
+                }
+                let match = body.distance(from:body.startIndex,to:range.lowerBound)
+                result["match"] = match
+                start = max(0,match-160)
+            }
+            result["offset"] = start
+            result["source"] = String(body.dropFirst(start).prefix(960))
+            return result
+        }
+    }
+
     private struct Draft {
         let code: String
         let cases: [Object]

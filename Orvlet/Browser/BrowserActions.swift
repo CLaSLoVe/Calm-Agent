@@ -11,7 +11,6 @@ extension AppModel {
         guard visibleWindowPlayer === source, source.address == url else { return }
         if state == .playing { controller?.setUserPlaybackPaused(true, origin: "external_open") }
         editingWebAddress = false
-        onParkCapsule?()
         collapse(keepingSource: true)
         if state == .playing {
             if let controller { await controller.applyPlaybackPolicy() }

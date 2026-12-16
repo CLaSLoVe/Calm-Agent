@@ -1,5 +1,5 @@
 import Darwin
-import Foundation
+import AppKit
 import UniformTypeIdentifiers
 
 struct UnavailableExecutable: LocalizedError {
@@ -17,17 +17,21 @@ final class LocalProgram {
 
     static let retainLocalFilesSchema: [String:Any] = [
         "type":"array","items":["type":"string","maxLength":200],"minItems":1,"maxItems":16,
-        "description":"Keep generated files private to this request. Returns opaque localResources handles, only usable via resourceBindings in the same Python workspace. Read from inputs['resources'][name] and deliver verified outputs with publish_files. Private content stays off the model, network, shared library and other projects."
+        "description":"Keep generated files private to this request. Returns opaque localResources handles, usable via resourceBindings in the same private Python workspace or explicit workspace_files saveResources. Read from inputs['resources'][name] and deliver verified outputs with publish_files. Private content stays off the model, network, shared library and other projects."
     ]
 
+    static let timeSchema:[String:Any] = [
+        "type":"integer","minimum":1,"maximum":ProgramProcess.maximumSeconds,
+        "description":"Execution budget in seconds. Default 12. Choose a bounded duration for this request's isolated computation. Prefer resumable steps in its private directory."
+    ]
     static let runSchema = ToolSchema.function("run_python", """
-        Run isolated bundled CPython 3.13 code in a private local directory. Files persist across calls in this request only. Use for custom algorithms, SQLite, ZIP archives, binary formats or multi-file generation. No shell, networking, desktop or ambient user files. Test with assertions, inspect exit status and output, then refine. Read supplied input, bindings, resultBindings and runBindings from the inputs dict. Read every bound name explicitly. Print results for an answer. A single JSON object on stdout can feed later tools using its returned run_id. Use publish_files after verifying actual deliverables. Set useAttachments only for explicitly submitted files needed now. Their read-only paths are in sys.argv[1:] in submission order and original names in inputs['names']. After access all console output stays private. Use synthetic data to debug first. Run one step at a time.
-        """, ["dependencies":ProgramDependency.schema,"code":["type":"string","minLength":1,"maxLength":32768], "useAttachments":["type":"boolean"],
+        Run isolated bundled CPython 3.13 code in a private local directory. Files persist across calls in this request only. Use for custom algorithms, SQLite, ZIP archives, binary formats or multi-file generation. No shell, networking, desktop or ambient user files. Test with assertions, inspect exit status and output, then refine. Read supplied input, bindings, resultBindings and runBindings from the inputs dict. Read every bound name explicitly. Print results for an answer. A single JSON object on stdout can feed later tools using its returned run_id. Use publish_files after verifying actual deliverables. Set useAttachments only for explicitly submitted files needed now. Their read-only paths are in sys.argv[1:] in submission order and original names in inputs['names']. After access all console output stays private. Use synthetic data to debug first. Without private inputs, print one JSON hostCalls request to suspend. On resume read inputs.get('host'). Current receipt files appear under inputs['resources']['host0'], host1 etc. They are staged only for that step. The same time budget covers all computing steps.
+        """, ["seconds":timeSchema, "dependencies":ProgramDependency.schema,"code":["type":"string","minLength":1,"maxLength":32768], "useAttachments":["type":"boolean"],
               "input":["type":"object"], "bindings":RequestObservations.bindingSchema,
               "runBindings":RequestObservations.runBindingSchema, "resultBindings":ResultBinding.schema], required:["code"])
     static let commandSchema = ToolSchema.function("run_command", """
         Execute one installed command from /bin, /usr/bin, /usr/local/bin or /opt/homebrew/bin (including Homebrew links into its Cellar) in the same private directory as run_python. Supply a command name or full executable path and literal arguments. No shell expansion by the host, subprocesses, network, system writes or personal files. Use one program at a time. Exchange data across steps through files. Inspect exit and console. Tools that require helpers or additional permissions may not work. For attachments first stage or transform them using run_python. Console stays private once attached. Verify deliverables with publish_files.
-        """, ["executable":["type":"string","minLength":1,"maxLength":240],
+        """, ["seconds":timeSchema, "executable":["type":"string","minLength":1,"maxLength":240],
               "arguments":["type":"array","maxItems":128,"items":["type":"string","maxLength":8192]] as [String:Any]],
         required:["executable","arguments"])
 
@@ -60,9 +64,23 @@ final class LocalProgram {
     var usedAttachments: Bool { !privateInputs.isEmpty }
     var localOnly: Bool { usedAttachments || withheld }
     func restrictOutputs() { withheld = true }
+    func invalidateRun() { passed = false }
 
     func resolve(_ input:[String:Any], in observations:RequestObservations) throws -> [String:BoundResource] {
         try observations.resources(input,local:privateOutputs)
+    }
+
+    func storePrivate(_ resource:BoundResource) throws -> String {
+        guard resource.data.count <= TemporaryResources.capacity - privateOutputs.values.reduce(0,{ $0 + $1.data.count })
+        else { throw CocoaError(.fileWriteOutOfSpace) }
+        let handle = "local-" + UUID().uuidString
+        privateOutputs[handle] = try TemporaryResources().snapshot(resource)
+        restrictOutputs()
+        return handle
+    }
+
+    func resourcesForSave(_ args:[String:Any], observations:RequestObservations) throws -> [String:BoundResource] {
+        try observations.resources(args,use:.save,local:privateOutputs)
     }
 
     func retainLocally(_ names:[String]) throws -> [[String:String]] {
@@ -94,7 +112,7 @@ final class LocalProgram {
     }
     deinit { try? FileManager.default.removeItem(at:root) }
 
-    func run(code: String, attachments: [URL], values: [String:Any] = [:], requiredReads: [String] = [], resources: [String:BoundResource] = [:]) async throws -> [String:Any] {
+    func run(code: String, attachments: [URL], values: [String:Any] = [:], requiredReads: [String] = [], resources: [String:BoundResource] = [:], seconds:Int = ProgramProcess.defaultSeconds) async throws -> [String:Any] {
         var values = values
         var staged = [String:String]()
         defer { for path in staged.values { try? FileManager.default.removeItem(atPath:path) } }
@@ -107,7 +125,7 @@ final class LocalProgram {
             }
             values["resources"] = staged
         }
-        return try await invoke(code:code, attachments:attachments, values:values, files:[], expressions:[], requiredReads:requiredReads)
+        return try await invoke(code:code, attachments:attachments, values:values, files:[], expressions:[], requiredReads:requiredReads, seconds:seconds)
     }
 
     private var moduleDirectory: URL?
@@ -169,7 +187,7 @@ final class LocalProgram {
 
     static func executable(_ path:String) -> String? { ProgramProcess.executable(path) }
 
-    func command(_ path: String, arguments: [String]) async throws -> [String:Any] {
+    func command(_ path: String, arguments: [String], seconds:Int = ProgramProcess.defaultSeconds) async throws -> [String:Any] {
         guard let target = Self.executable(path), !arguments.contains(where:{ $0.utf8.contains(0) }) else {
             if RequestRun.current?.agent.recovery.remainingExploration == 0 { throw ExplorationLimit() }
             let name = (path as NSString).lastPathComponent
@@ -179,7 +197,7 @@ final class LocalProgram {
             }
             throw ToolArgumentError(path:"$.executable",issue:"Choose an installed executable in /bin, /usr/bin, /usr/local/bin or /opt/homebrew/bin. External symlink targets are unavailable.")
         }
-        return try await invoke(code:"",attachments:[],values:[:],files:[],expressions:[],command:[target]+arguments, requestedPath:path)
+        return try await invoke(code:"",attachments:[],values:[:],files:[],expressions:[],command:[target]+arguments, requestedPath:path, seconds:seconds)
     }
 
     func readback(_ names: [String], setup: String, checks: [[String:String]], values: [String:Any] = [:]) async throws -> [String:String] {
@@ -195,7 +213,7 @@ final class LocalProgram {
         })
     }
 
-    private func invoke(code: String, attachments: [URL], values: [String:Any], files: [String], expressions: [String], requiredReads:[String] = [], command:[String]? = nil, requestedPath:String? = nil) async throws -> [String:Any] {
+    private func invoke(code: String, attachments: [URL], values: [String:Any], files: [String], expressions: [String], requiredReads:[String] = [], command:[String]? = nil, requestedPath:String? = nil, seconds:Int = ProgramProcess.defaultSeconds) async throws -> [String:Any] {
         guard Self.available, !running, code.utf8.count <= 32768 else {
             throw ToolArgumentError(path:"$.code", issue:"Local Python unavailable, busy or code exceeds 32 KiB.")
         }
@@ -238,7 +256,7 @@ final class LocalProgram {
         defer { try? stdin.close() }
         let output = try FileHandle(forUpdating:log)
         defer { try? output.close() }
-        let job = ProgramProcess(root:root, paths:privateInputs.map(\.path), command:command?.first, requestedPath:requestedPath, writable:files.isEmpty)
+        let job = ProgramProcess(root:root, paths:privateInputs.map(\.path), command:command?.first, requestedPath:requestedPath, writable:files.isEmpty, seconds:seconds)
         #if DEBUG
         let status:Int32
         do { status = try await job.execute(stdin:stdin,output:output) }
@@ -301,6 +319,22 @@ final class LocalProgram {
 extension AgentController {
     func executeLocalProgram(_ tool:String, _ input: [String:Any], revision: Int) async throws -> [String:Any] {
         guard nativeRequestActive else { throw PipelineFailure.targetUnavailable }
+        let seconds = input["seconds"] as? Int ?? ProgramProcess.defaultSeconds
+        guard (1...ProgramProcess.maximumSeconds).contains(seconds) else { throw PipelineFailure.interpretation }
+        if seconds > ProgramProcess.defaultSeconds {
+            let code = input["code"] as? String ?? input["executable"] as? String ?? ""
+            let request = executionLedger
+            let review = OperationReview("Local program",impact:hasHumanInstruction ? .boundLocal : .unknown,target:tool,operation:"\(seconds)s",
+                                         payload:Data(JSONText.encode(input).utf8))
+            try await review.authorize(model,alert:{
+                let alert = NSAlert()
+                alert.messageText = self.model.userText("允许本地程序运行最多 \(seconds) 秒？","Allow up to \(seconds) seconds of local computing?")
+                alert.informativeText = self.model.userText("运行期间可按 Esc 中断。","Press Esc to stop.") + "\n" + String(code.prefix(260))
+                alert.addButton(withTitle:self.model.userText("取消","Cancel"))
+                alert.addButton(withTitle:self.model.userText("允许一次","Allow Once"))
+                return alert
+            },current:{ self.nativeRequestActive && self.executionLedger === request && revision == self.steeringRevision })
+        }
         let workspace = try localProgram ?? LocalProgram()
         localProgram = workspace
         var files: [URL] = []
@@ -323,11 +357,52 @@ extension AgentController {
         if !files.isEmpty || workspace.usedAttachments { values["names"] = RequestRun.current?.localFiles.map(\.name) }
         var result: [String:Any]
         if tool == "run_command", let path = input["executable"] as? String, let args = input["arguments"] as? [String] {
-            result = try await workspace.command(path,arguments:args)
+            result = try await workspace.command(path,arguments:args,seconds:seconds)
         } else if let code = input["code"] as? String {
             let locks = try await observations.resolveDependencies(input["dependencies"],python:true)
             try await workspace.install(locks)
-            result = try await workspace.run(code:code,attachments:files,values:values,requiredReads:worker.requiredReads,resources:resources)
+            let calls = input["hostCalls"] as? [[String:Any]] ?? []
+            if calls.isEmpty {
+                result = try await workspace.run(code:code,attachments:files,values:values,requiredReads:worker.requiredReads,resources:resources,seconds:seconds)
+            } else {
+                guard files.isEmpty, !workspace.localOnly else {
+                    throw ToolArgumentError(path:"$.hostCalls",issue:"Resolve service inputs before using private files. No calls were made.")
+                }
+                var remaining = Double(seconds)
+                do {
+                    result = try await runHostProgram(worker:worker,calls:calls,isCurrent:{ self.localProgram === workspace }) { step in
+                        guard !workspace.localOnly else { throw PipelineFailure.targetUnavailable }
+                        var staged = resources
+                        if let host = step.values["host"] as? [String:Any], let response = host["result"] as? [String:Any] {
+                            let files = response["resources"] as? [[String:Any]] ?? [response]
+                            for (i,file) in files.enumerated() {
+                                guard let handle = file["resource"] as? String else { continue }
+                                let key = "host\(i)"
+                                guard staged[key] == nil else {
+                                    throw ToolArgumentError(path:"$.resourceBindings",issue:"Keep host0, host1, … free for resumed files.")
+                                }
+                                staged[key] = try self.observations.resources(["resourceBindings":[key:handle]])[key]
+                            }
+                        }
+                        let started = ProcessInfo.processInfo.systemUptime
+                        let budget = max(1,Int(remaining.rounded(.up)))
+                        let materials = staged
+                        let receipt = try await DecisionLimit.run(seconds:remaining) {
+                            try await workspace.run(code:code,attachments:[],values:step.values,
+                                requiredReads:step.requiredReads,resources:materials,seconds:budget)
+                        }
+                        remaining -= ProcessInfo.processInfo.systemUptime - started
+                        guard workspace.passed, receipt["truncated"] as? Bool == false,
+                              let text = receipt["console"] as? String,
+                              let yield = try? JSONSerialization.jsonObject(with:Data(text.utf8)) as? [String:Any],
+                              yield["request"] != nil else { return receipt }
+                        return yield
+                    }
+                } catch {
+                    workspace.invalidateRun()
+                    throw error
+                }
+            }
         } else { throw PipelineFailure.interpretation }
         guard revision == steeringRevision, workspace === localProgram else { throw CancellationError() }
         if workspace.passed, !restricted.isEmpty {

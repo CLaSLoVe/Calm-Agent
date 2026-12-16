@@ -4,6 +4,9 @@ struct TaskSurfaceAction: Codable {
     enum Kind: String, Codable { case workflow, code, agent, runtime, remote, openRecord, view, resource }
     var workflow: ProjectProgram? = nil
     var folder: FolderOperation? = nil
+    var hostCalls: [ProgramInvocation]? = nil
+    var requiresInteraction: Bool { folder != nil || hostCalls != nil || workflow?.usesModel == true }
+    var needsButton: Bool { requiresInteraction || workflow != nil }
     var id: String
     var kind: Kind
     var code: String?
@@ -13,6 +16,7 @@ struct TaskSurfaceAction: Codable {
 }
 
 struct TaskSurface: Codable {
+    var explicitActions: Set<String> { Set(actions.filter(\.needsButton).map(\.id)) }
     var capsuleAction: TaskSurfaceAction? {
         actions.first { $0.compactLabel != nil }
     }
@@ -111,7 +115,7 @@ struct TaskSurface: Codable {
     }
 
     func validated(formInputs: Bool = false) throws -> TaskSurface {
-        if let onCreate, journal != nil || !actions.contains(where: { $0.id == onCreate && $0.kind == .code && $0.folder == nil }) {
+        if let onCreate, journal != nil || !actions.contains(where: { $0.id == onCreate && $0.kind == .code && !$0.requiresInteraction }) {
             throw ToolArgumentError(path:"$.onCreate",issue:"Declare a local code action without a folder or journal.")
         }
         if preset == "clock", runtime != nil, fields.isEmpty, actions.isEmpty {
@@ -138,6 +142,15 @@ struct TaskSurface: Codable {
             }
         }
         for action in normalized {
+            if let calls = action.hostCalls {
+                try markup.validateExplicitButton(action.id)
+                guard !calls.isEmpty, action.kind == .code, action.folder == nil, !fields.contains("host"),
+                      markup.boundControlIDs.contains(action.id), action.compactLabel == nil,
+                      journal == nil, apiData == nil, runtime == nil, privateState != true, boundInputKey == nil,
+                      onCreate != action.id else {
+                    throw ToolArgumentError(path:"$.actions.hostCalls",issue:"Bind a user-operated code button with public fields, separate from private state, automatic runs, folders and journals.")
+                }
+            }
             if let folder = action.folder {
                 guard action.kind == .code, markup.boundControlIDs.contains(action.id),
                       !fields.contains("workspace"), Set(folder.readFields ?? []).isSubset(of:Set(fields)),
@@ -414,7 +427,7 @@ extension AppModel {
         guard accepts(ticket), let task = sideTasks.first(where: { $0.id == id }),
             let surface = task.taskSurface,
             let action = surface.actions.first(where: { $0.id == name && $0.kind == .code }),
-            action.folder == nil, let code = action.code, TaskValues.accepts(fields, declared: surface.fields)
+            !action.requiresInteraction, let code = action.code, TaskValues.accepts(fields, declared: surface.fields)
         else {
             throw AppError.message("Use this task's registered local action and input fields.")
         }

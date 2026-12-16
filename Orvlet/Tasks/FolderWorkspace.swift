@@ -1,12 +1,13 @@
 import Foundation
 import Darwin
+import CryptoKit
 
 nonisolated final class FolderWorkspace: @unchecked Sendable {
     enum Problem: String, LocalizedError {
         case path = "Choose a regular file in the working folder. Hidden paths, links and parent directories are unavailable."
         case changed = "The file or folder changed. Read it again before making changes."
-        case limit = "Too many files or too much data. Choose a smaller folder or fewer files."
-        case text = "Programs can read UTF-8 text only. Other files can still be copied or moved."
+        case limit = "Use the next directory page, a byte slice, or fewer files per operation."
+        case text = "This is not UTF-8 text. Read a local resource or copy the file."
         case conflict = "The destination exists or the changes conflict. Choose a different name or read the original before editing it."
         case denied = "Cannot access the selected folder. Check file permissions and free space."
         case invalid = "Missing file operation details. Check the action and filename."
@@ -20,12 +21,20 @@ nonisolated final class FolderWorkspace: @unchecked Sendable {
         let path: String
         var from: String?
         var content: String?
+        var resource: String?
     }
 
     struct Snapshot: Sendable {
         let entries: [String]
         let files: [String:String]
-        var input: [String:Any] { ["entries":entries, "files":files] }
+        var nextOffset:Int?
+        var directoryVersion:String?
+        var input: [String:Any] {
+            var result:[String:Any] = ["entries":entries, "files":files]
+            result["nextOffset"] = nextOffset
+            result["directoryVersion"] = directoryVersion
+            return result
+        }
     }
 
     struct Plan: Sendable {
@@ -33,10 +42,22 @@ nonisolated final class FolderWorkspace: @unchecked Sendable {
             let change: Change
             let prior: Stamp?
             let backup: String?
+            var material:BoundResource?
         }
         fileprivate let steps: [Step]
         fileprivate let inputs: [String:String]
         var count: Int { steps.count }
+        var fileNames:[String] {
+            steps.compactMap { step in
+                step.change.op == .mkdir ? nil : (step.change.path as NSString).lastPathComponent
+            }
+        }
+        var materialReceipts:[[String:Any]] {
+            steps.compactMap { step in
+                guard let file = step.material else { return nil }
+                return ["path":step.change.path,"bytes":file.data.count,"sha256":file.digest,"contentType":file.mime]
+            }
+        }
         var createsOnlyEmptyFolders:Bool { !steps.isEmpty && steps.allSatisfy { $0.change.op == .mkdir && $0.prior == nil } }
         var backups: [String] {
             steps.compactMap { step in
@@ -54,6 +75,9 @@ nonisolated final class FolderWorkspace: @unchecked Sendable {
                 case .copy: return "Copy  \(change.from!) → \(change.path)"
                 case .write:
                     let header = item.backup.map { "Replace  \(change.path)  ·  Keep original as \($0)" } ?? "Create  \(change.path)"
+                    if let file = item.material {
+                        return header + "  (\(file.data.count) B · \(file.mime))\nSHA-256  \(file.digest)"
+                    }
                     return header + "  (\(change.content!.utf8.count) B)"
                 }
             }.joined(separator:"\n")
@@ -73,6 +97,10 @@ nonisolated final class FolderWorkspace: @unchecked Sendable {
         let bytes: off_t
         let seconds: Int
         let nanos: Int
+        var version:String {
+            let key = "\(device):\(inode):\(bytes):\(seconds):\(nanos)"
+            return Data(SHA256.hash(data:Data(key.utf8)).prefix(16)).base64EncodedString()
+        }
         init(_ info: stat) {
             device = info.st_dev; inode = info.st_ino; bytes = info.st_size
             seconds = info.st_mtimespec.tv_sec; nanos = info.st_mtimespec.tv_nsec
@@ -139,16 +167,63 @@ nonisolated final class FolderWorkspace: @unchecked Sendable {
         return data
     }
 
-    func snapshot(read paths: [String]) throws -> Snapshot {
+    struct Slice:Sendable {
+        let data:Data
+        let total:Int
+        let version:String
+    }
+
+    func slice(_ path:String, offset:Int, length:Int, version:String?) throws -> Slice {
         try checkRoot()
-        guard paths.count <= 32, Set(paths).count == paths.count else { throw Problem.limit }
+        guard offset >= 0, (1...TemporaryResources.capacity).contains(length) else { throw Problem.limit }
+        return try at(path) { fd,name in
+            guard let stamp = try info(fd,name), stamp.bytes >= offset,
+                  version == nil || version == stamp.version else { throw Problem.changed }
+            let file = openat(fd,name,O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard file >= 0 else { throw Problem.denied }
+            let handle = FileHandle(fileDescriptor:file,closeOnDealloc:true)
+            defer { try? handle.close() }
+            var value = stat()
+            guard fstat(file,&value) == 0, Stamp(value) == stamp else { throw Problem.changed }
+            try handle.seek(toOffset:UInt64(offset))
+            let count = min(length,Int(stamp.bytes) - offset)
+            let data = try handle.read(upToCount:count) ?? Data()
+            try Task.checkCancellation()
+            try checkRoot()
+            guard data.count == count, try info(fd,name) == stamp else { throw Problem.changed }
+            return Slice(data:data,total:Int(stamp.bytes),version:stamp.version)
+        }
+    }
+
+    func snapshot(read paths:[String], list:Bool = true, offset:Int = 0, pageSize:Int = 1024,
+                  version:String? = nil) throws -> Snapshot {
+        try checkRoot()
+        guard paths.count <= 32, Set(paths).count == paths.count, offset >= 0, (1...1024).contains(pageSize) else { throw Problem.limit }
+        var files = [String:String]()
+        var remaining = 128 * 1024
+        for path in paths {
+            try Task.checkCancellation()
+            let data = try at(path) { try bytes($0,$1,limit:remaining) }
+            guard let text = String(data:data,encoding:.utf8), !text.contains("\0") else { throw Problem.text }
+            files[path] = text
+            remaining -= data.count
+        }
+        guard list else { return Snapshot(entries:[],files:files) }
         let fd = openat(root,".",Self.directoryFlags)
         guard fd >= 0 else { throw Problem.denied }
         guard let dir = fdopendir(fd) else { close(fd); throw Problem.denied }
         defer { closedir(dir) }
-        var entries = [String]()
-        var remaining = 128 * 1024
+        var before = stat(), after = stat()
+        guard fstat(fd,&before) == 0 else { throw Problem.denied }
+        let key = Stamp(before).version
+        guard version == nil || version == key else { throw Problem.changed }
+        var names = [String]()
+        var index = 0, size = 0
+        // Use the directory stream order within one version. Sort only the page
+        // for display, and keep memory independent of total directory size.
+        var next:Int?
         while true {
+            try Task.checkCancellation()
             errno = 0
             guard let entry = readdir(dir) else {
                 if errno != 0 { throw Problem.denied }
@@ -160,32 +235,37 @@ nonisolated final class FolderWorkspace: @unchecked Sendable {
             guard fstatat(root,name,&item,AT_SYMLINK_NOFOLLOW) == 0 else { throw Problem.changed }
             let kind = item.st_mode & S_IFMT
             guard kind == S_IFDIR || kind == S_IFREG && item.st_nlink == 1 else { continue }
-            remaining -= name.utf8.count
-            guard entries.count < 1024, remaining >= 0 else { throw Problem.limit }
-            entries.append(name + (kind == S_IFDIR ? "/" : ""))
+            if index < offset { index += 1; continue }
+            if names.count == pageSize || size + name.utf8.count > 131072 { next = index; break }
+            names.append(name + (kind == S_IFDIR ? "/" : ""))
+            size += name.utf8.count
+            index += 1
         }
-        var files = [String:String]()
-        for path in paths {
-            let data = try at(path) { try bytes($0,$1,limit:remaining) }
-            guard let text = String(data:data,encoding:.utf8), !text.contains("\0") else { throw Problem.text }
-            files[path] = text
-            remaining -= data.count
-        }
-        return Snapshot(entries:entries.sorted(),files:files)
+        try checkRoot()
+        guard fstat(fd,&after) == 0, Stamp(after) == Stamp(before) else { throw Problem.changed }
+        return Snapshot(entries:names.sorted(),files:files,nextOffset:next,directoryVersion:key)
     }
 
-    func prepare(_ changes: [Change], snapshot: Snapshot) throws -> Plan {
+    func prepare(_ changes: [Change], snapshot: Snapshot, resources:[String:BoundResource] = [:]) throws -> Plan {
         try checkRoot()
         guard changes.count <= 32 else { throw Problem.limit }
         var destinations = Set<String>(), moved = Set<String>(), sources = Set<String>()
         var steps = [Plan.Step]()
-        var budget = 32 * 1024 * 1024
+        var budget = TemporaryResources.capacity
         for change in changes {
             let key = change.path.lowercased()
             guard destinations.insert(key).inserted else { throw Problem.conflict }
             let exists = try at(change.path,info)
             var prior: Stamp?
             var backup: String?
+            if let binding = change.resource {
+                guard let file = resources[binding], change.op == .write, change.content == nil, change.from == nil,
+                      exists == nil, snapshot.files[change.path] == nil else { throw Problem.conflict }
+                guard file.data.count <= budget else { throw Problem.limit }
+                budget -= file.data.count
+                steps.append(.init(change:change,prior:nil,backup:nil,material:file))
+                continue
+            }
             switch change.op {
             case .write:
                 guard change.from == nil, let text = change.content, !text.contains("\0"), text.utf8.count <= 131072 else { throw Problem.invalid }
@@ -224,6 +304,7 @@ nonisolated final class FolderWorkspace: @unchecked Sendable {
         try handle.write(contentsOf:data)
         try handle.synchronize()
         try handle.close()
+        try Task.checkCancellation()
         guard try info(fd,name) == prior else { throw Problem.changed }
         let flags = prior == nil ? RENAME_EXCL : RENAME_SWAP
         guard renameatx_np(fd,staging,fd,name,UInt32(flags)) == 0 else { throw Problem.conflict }
@@ -258,7 +339,7 @@ nonisolated final class FolderWorkspace: @unchecked Sendable {
                         guard fstatat(fd,name,&item,AT_SYMLINK_NOFOLLOW) == 0,
                               item.st_mode & S_IFMT == S_IFDIR else { throw Problem.partial }
                     case .write:
-                        try store(Data(change.content!.utf8),in:fd,name:name,prior:step.prior,backup:step.backup)
+                        try store(step.material?.data ?? Data(change.content!.utf8),in:fd,name:name,prior:step.prior,backup:step.backup)
                     case .move, .copy:
                         try at(change.from!) { source,original in
                             guard let prior = step.prior, try info(source,original) == prior else { throw Problem.changed }
@@ -266,7 +347,7 @@ nonisolated final class FolderWorkspace: @unchecked Sendable {
                                 guard renameatx_np(source,original,fd,name,UInt32(RENAME_EXCL)) == 0 else { throw Problem.conflict }
                                 guard try info(source,original) == nil, let current = try info(fd,name), current.inode == prior.inode, current.device == prior.device else { throw Problem.partial }
                             } else {
-                                let data = try bytes(source,original,limit:32*1024*1024)
+                                let data = try bytes(source,original,limit:TemporaryResources.capacity)
                                 try store(data,in:fd,name:name,prior:nil,backup:nil)
                             }
                         }

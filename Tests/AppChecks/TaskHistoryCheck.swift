@@ -129,13 +129,19 @@
                 && relaunch.visibleConversation.suffix(2).map(\.text) == ["Play a movement","Which movement?"]
                 && relaunch.visibleConversation.suffix(2).map(\.isUser) == [true,false],
                 "An unanswered clarification is visible in the normal transcript and reloads in order", &checks)
+            defaults.set("ask",forKey:OperationReview.modeKey)
             try await pressButton("delete-history-tasks")
             try await pressButton("cancel-history-deletion")
             try StateMachineCheck.require(model.visibleConversation.count == 6, "Cancelling keeps the task and its full conversation", &checks)
+            defaults.set("automatic",forKey:OperationReview.modeKey)
+            try StateMachineCheck.require(model.trashReview([tea]).policy(defaults) == .ask &&
+                model.trashReview([item.id,tea]).policy(defaults) == .ask &&
+                model.trashReview(InstalledProject.ids).policy(defaults) == .ask,
+                "Running tasks, mixed selections and permanent removals still require a decision", &checks)
             try await pressButton("delete-history-tasks")
-            try await pressButton("confirm-history-deletion")
-            try StateMachineCheck.require(model.conversationTaskID == nil && model.taskHistoryItems.map(\.id) == [tea],
-                "Confirming the thread trash removes only that card and thread and returns to History", &checks)
+            try StateMachineCheck.require(model.conversationTaskID == nil && model.taskHistoryItems.map(\.id) == [tea]
+                && model.libraryDeletion == [item.id],
+                "One click moves only the idle card and thread to recoverable Trash and returns to History", &checks)
 
             try await pressButton("open-task-trash")
             try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-trash-dark.png")
@@ -146,7 +152,6 @@
                 && displays("Which movement?", in:host) && model.trashedTasks.isEmpty,
                 "Restore opens the complete original transcript including the clarification", &checks)
             try await pressButton("delete-history-tasks")
-            try await pressButton("confirm-history-deletion")
 
             let artifact = model.work.view(tea)!.selected
             let other = UUID()

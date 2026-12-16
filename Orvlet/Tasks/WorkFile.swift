@@ -11,7 +11,7 @@ struct FileVersion: Codable, Equatable {
         digest = Data(SHA256.hash(data:data))
     }
 
-    func check(_ url:URL) throws {
+    nonisolated func check(_ url:URL) throws {
         let handle = try FileHandle(forReadingFrom:url)
         defer { try? handle.close() }
         guard try handle.seekToEnd() == UInt64(size) else { throw EffectUnconfirmed() }

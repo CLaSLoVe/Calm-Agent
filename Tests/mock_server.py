@@ -13,8 +13,46 @@ HTML='''<!doctype html><html><head><title>Test library</title></head><body>
 </body></html>'''
 class Handler(BaseHTTPRequestHandler):
  fresh_reads=0
+ submissions=0
+ observations=0
+ sample_polls=0
+ sample_items=[]
+ tickets={}
+ ticket_submissions=0
  def log_message(self,*args): pass
  def do_GET(self):
+  if self.path.startswith('/ticket/'):
+   code=self.path.split('/')[-1]
+   if code=='audit':
+    body=dict(writes=Handler.ticket_submissions,polls=sum(Handler.tickets.values()))
+   elif code in Handler.tickets:
+    Handler.tickets[code]+=1
+    body=dict(reference=code,stage='reserved' if Handler.tickets[code]>=2 else 'pending')
+   else:self.send_error(404);return
+   data=json.dumps(body).encode()
+   self.send_response(200);self.send_header('Content-Type','application/json')
+   self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
+  if self.path in ('/measurements/task/status','/measurements/task/data'):
+   self.send_response(200)
+   if self.path.endswith('status'):
+    Handler.sample_polls+=1
+    data=json.dumps(dict(complete=Handler.sample_polls>=2)).encode()
+    if Handler.sample_polls>=2:self.send_header('Location','/measurements/task/data')
+    self.send_header('Content-Type','application/json')
+   else:
+    data=bytes(Handler.sample_items)
+    self.send_header('Content-Type','application/octet-stream')
+   self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
+  if self.path in ('/conversion/status','/conversion/result','/conversion/redirect'):
+   if self.path.endswith('redirect'):
+    self.send_response(302);self.send_header('Location','/conversion/result');self.end_headers();return
+   if self.path.endswith('result'):
+    data=bytes([0,21,255,1,2,3]);kind='application/octet-stream'
+   else:
+    Handler.observations+=1
+    data=json.dumps(dict(stage='ready' if Handler.observations>1 else 'queued',requests=Handler.submissions)).encode()
+    kind='application/json'
+   self.send_response(200);self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
   if self.path == '/site-memory/reset':
    self.send_response(200);self.send_header('Set-Cookie','orvlet_memory_fixture=; Max-Age=0; Path=/site-memory');self.end_headers()
    self.wfile.write(b'<html><body>Ready</body></html>');return
@@ -63,6 +101,29 @@ class Handler(BaseHTTPRequestHandler):
   if kind=='audio/wav':self.send_header('Accept-Ranges','bytes')
   self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
  def do_POST(self):
+  if self.path=='/ticket':
+   body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+   if body.get('seat')!='B6' or not isinstance(body.get('code'),str):self.send_error(422);return
+   Handler.tickets[body['code']]=0
+   Handler.ticket_submissions+=1
+   # Simulate loss of the acknowledgement after the service committed.
+   self.close_connection=True
+   self.connection.shutdown(2)
+   self.connection.close()
+   return
+  if self.path == '/measurements/task':
+   items=json.loads(self.rfile.read(int(self.headers['Content-Length']))).get('samples')
+   if not isinstance(items,list) or not items or not all(type(n)==int and 0<=n<256 for n in items):self.send_error(422);return
+   Handler.sample_polls=0;Handler.sample_items=items
+   self.send_response(202);self.send_header('Location','/measurements/task/status')
+   self.send_header('Content-Length','0');self.end_headers();return
+  if self.path == '/conversion/start':
+   payload=self.rfile.read(int(self.headers['Content-Length']))
+   if not json.loads(payload).get('items'):self.send_error(422);return
+   Handler.submissions+=1;Handler.observations=0
+   data=json.dumps(dict(accepted=Handler.submissions)).encode()
+   self.send_response(202);self.send_header('Location','/conversion/status');self.send_header('Retry-After','0')
+   self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
   request=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
   if self.path == '/local-tools':
    method=request['method']

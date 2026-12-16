@@ -15,13 +15,54 @@ struct UserActivity: Identifiable, Equatable {
 }
 
 struct WorkJobToken: Equatable {
+    enum Progress {
+        case global(String), card, silent
+    }
+
     let id = UUID()
-    let userTitle: String?
+    let progress: Progress
     let workflowOwner: UUID?
     let action: String
     var protected = false
+    var activityTitle: String? {
+        guard case .global(let title) = progress else { return nil }
+        return title
+    }
+
+    enum Failure {
+        case model(CardModelFailure.Diagnosis), operation, storage
+
+        // Only stable categories and host-authored messages may enter the card.
+        @MainActor func details(_ language: CommandBarLanguage) -> [String:Any] {
+            switch self {
+            case .operation:
+                return ["cause":"operation","message":language.text("操作未完成，请检查输入后重试。","The action failed. Check the input and retry.")]
+            case .storage:
+                return ["cause":"storage","message":language.text("结果未保存，请检查存储空间。","Result not saved. Check available storage.")]
+            case .model(let diagnosis):
+                let message: String
+                switch diagnosis.cause {
+                case .inputProtection:
+                    message = diagnosis.risk.map { CardInference.blockedInput($0,language:language).detail }
+                        ?? language.text("输入未发送，请检查后重试。","Input not sent. Check it and retry.")
+                case .contextOverflow:
+                    message = language.text("内容超出模型容量，请缩短输入。","The model context is full. Shorten the input.")
+                case .instruction:
+                    message = language.text("卡片指令不可用，请在对话中修复。","Invalid card instruction. Ask to repair it in chat.")
+                case .outputFormat:
+                    message = language.text("结果格式不符，请重试。","Unexpected result format. Try again.")
+                case .generation:
+                    message = language.text("生成未完成，请检查模型设置后重试。","Generation failed. Check model settings and retry.")
+                }
+                var detail: [String:Any] = ["cause":diagnosis.cause.rawValue,"message":message]
+                detail["step"] = diagnosis.step
+                detail["inputCategory"] = diagnosis.risk?.rawValue
+                return detail
+            }
+        }
+    }
     enum Event {
-        case started, progress(String), completed(String), failed, cancelled
+        case started, progress(String), completed(String), failed(Failure), cancelled
     }
     let events = CurrentValueSubject<Event, Never>(.started)
 
@@ -81,7 +122,7 @@ extension AppModel {
             }
         }
         for (key, token) in workJobTokens where workJobs[key] != nil {
-            if let title = token.userTitle {
+            if let title = token.activityTitle {
                 rows.append(UserActivity(id: token.id, title: title, detail: language.text("正在更新卡片", "Updating card")))
             }
         }
@@ -136,7 +177,7 @@ extension AppModel {
                 }
             }
             recordTaskOutcome(key, .stopped, edit: ticket.lane == .interface)
-        } else if let key = workJobTokens.first(where: { $0.value.id == id && $0.value.userTitle != nil })?.key {
+        } else if let key = workJobTokens.first(where: { $0.value.id == id && $0.value.activityTitle != nil })?.key {
             workJobTokens[key] = nil
             workJobs.removeValue(forKey: key)?.cancel()
             if let item = work.artifact(key), work.update(key, expecting: item.revision, { $0.status = "Stopped" }) {

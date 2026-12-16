@@ -71,7 +71,7 @@ enum LocalProgramCheck {
                          "ambiguous":"http://127.0.0.1@evil.invalid:8080/"],forKey:"localMCPServers.v1")
         let servers = LocalToolServer.configured(preferences)
         guard let url = servers["test"], servers.count == 1 else { throw PipelineFailure.execution }
-        let prompt = model.agent.localToolConfirmation(alias:"Test",url:url,name:"fixture_scale",arguments:["n":6])
+        let prompt = model.agent.localToolConfirmation(alias:"Test",url:url,name:"fixture_scale",arguments:["n":6],query:false)
         prompt.layout()
         guard let content = prompt.window.contentView, let rep = content.bitmapImageRepForCachingDisplay(in:content.bounds) else { throw PipelineFailure.presentation }
         content.cacheDisplay(in:content.bounds,to:rep)
@@ -84,7 +84,7 @@ enum LocalProgramCheck {
         let wrong = try? await tools.call(name,arguments:["n":"six"]) { approvals += 1 }
         let cancelled = try? await tools.call(name,arguments:["n":6]) { throw CancellationError() }
         let output = try await tools.call(name,arguments:["n":6]) { approvals += 1 }
-        try verify(approvals == 1 && wrong == nil && cancelled == nil && output["output"] as? Int == 42,
+        try verify(approvals == 1 && wrong == nil && cancelled == nil && output.fields["output"] as? Int == 42,
                    "Discover unknown MCP operations, validate their schemas and require approval before a call")
         preferences.removeObject(forKey:"localMCPServers.v1")
         var resolutions = 0, steps = 0

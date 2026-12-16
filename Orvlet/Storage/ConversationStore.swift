@@ -2,7 +2,7 @@ import Foundation
 
 extension ChatMessage {
     var recallableChoices: [DialogueChoice]? {
-        guard !isUser, let choices = try? DialogueChoice.validated(replyChoices),
+        guard !isUser, issueResolved != true, let choices = try? DialogueChoice.validated(replyChoices),
               choices.allSatisfy({ TaskMemory.safe($0.title) && TaskMemory.safe($0.detail) }) else { return nil }
         return choices
     }
@@ -101,11 +101,17 @@ extension AppModel {
     }
 
     func resumeChatNavigation() {
-        guard let destination = pendingNavigation, dialogue?.deciding != true,
-              selectionConsent == nil, dialogue?.choices.first?.decision == nil else { return }
+        guard let destination = pendingNavigation, dialogue?.deciding != true else { return }
+        // A question, permission prompt or retry owns the newly available bar.
+        if destination == .shortcut, selectionConsent != nil || (dialogue != nil && !commandThinking) {
+            pendingNavigation = nil
+            return
+        }
+        guard selectionConsent == nil, dialogue?.choices.first?.decision == nil else { return }
         if case .approval = dialogue { return }
         pendingNavigation = nil
         switch destination {
+        case .shortcut: selectChat(true, automatic: true)
         case .history: openTaskHistory()
         case .conversation(let id, let message):
             if let message, !messages.contains(where: { $0.id == message && $0.taskID == id }) { return }
@@ -132,6 +138,8 @@ extension AppModel {
            let choices = try? DialogueChoice.validated(last.replyChoices) {
             dialogueTurns = pendingExchanges(for: id, endingAt: last)
             dialogue = .exchange(last.text, choices)
+            // A private turn can be shown locally even when it cannot enter model context.
+            displayedQuestionID = last.id
         }
         onCommandResize?(commandWindowHeight)
     }
@@ -641,8 +649,18 @@ extension AppModel {
         if error is SourceReadFailure || field?.hasPrefix("$.source") == true {
             return userText("未能从数据来源读取并核实所需内容。", "I couldn’t read and verify the requested data from the source.")
         }
+        if field == "$.appEdit.base" {
+            return userText("这次修改引用了过期的草稿，卡片保持原样。", "This edit referred to an outdated draft. Your card is unchanged.")
+        }
         if field?.hasPrefix("$.appEdit.edits") == true {
-            return userText("修改内容与当前卡片的代码不匹配，已保留原版。", "The edit did not match the current card code. The original is intact.")
+            switch (error as? ToolArgumentError)?.reasonCode {
+            case "fragment_ambiguous":
+                return userText("有多处相同的代码，无法确定该改哪一处。卡片保持原样。", "Several code fragments matched. Your card is unchanged.")
+            case "section_conflict":
+                return userText("同一段代码收到了冲突的修改，卡片保持原样。", "Two edits conflicted in the same section. Your card is unchanged.")
+            default:
+                return userText("找不到要修改的代码片段，卡片保持原样。", "The code fragment to change could not be located. Your card is unchanged.")
+            }
         }
         if let issue = (error as? ToolArgumentError)?.checkFailure {
             return issue.message + " Your request is saved."

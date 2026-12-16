@@ -37,6 +37,7 @@ enum DetailViewportCheck {
         let anchor = NSRect(x: screen.maxX - 380, y: screen.maxY - 180,
                             width: model.compactSize.width, height: model.compactSize.height)
         let delegate = AppDelegate(model: model)
+        delegate.capsuleDisplays = { [PresentationDisplay(frame: screen, visible: screen, identifier: "reader")] }
         let panel = ShellPanel(contentRect: anchor, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         delegate.panel = panel
         panel.delegate = delegate
@@ -47,7 +48,6 @@ enum DetailViewportCheck {
             browser.dispose()
             model.taskRuntime.stopAll()
         }
-        model.onParkCapsule = { [weak delegate] in delegate?.parkCapsuleInCorner(in: screen) }
         model.onResize = { [weak delegate] size in delegate?.resize(to: size, in: screen) }
         delegate.resize(to: model.windowSize, in: screen)
         var externalOpen: URL?
@@ -165,19 +165,25 @@ enum DetailViewportCheck {
             try check(panel.frame.origin == point && model.detailControlsVisible,
                       "Revealing pinned controls keeps the drop position")
         }
-        func clickPinnedTasks(y: CGFloat) throws {
-            hosting.layoutSubtreeIfNeeded()
-            let point = NSPoint(x: hosting.bounds.maxX - 22, y: hosting.isFlipped ? y : hosting.bounds.height - y)
-            guard let button = hosting.hitTest(hosting.convert(point, to: hosting.superview)) as? WindowDragArea.DragView,
-                  let click = button.onClick else { throw AppError.message("Pinned tasks button is unreachable") }
-            click()
+        try FloatingTaskWindowsCheck.hover(panel, true)
+        try await Task.sleep(for: .milliseconds(120))
+        hosting.layoutSubtreeIfNeeded()
+        // The pinned card now exposes Tasks in More. Invoke its bound action without popping a desktop menu.
+        guard DebugHarness.accessibleElement("card-more", in: hosting) != nil,
+              let tasks = DetailContentView(model: model).pinnedTasksAction else {
+            throw AppError.message("Missing the pinned card's Tasks action in More")
         }
+        let parkedCard = panel.frame
+        tasks.perform()
+        try check(model.taskShelfVisible && panel.frame.maxX == parkedCard.maxX && panel.frame.maxY == parkedCard.maxY,
+                  "Tasks opens the quick list without moving the pinned card")
         try await Task.sleep(for: .milliseconds(100))
-        try clickPinnedTasks(y: 15)
-        try check(model.taskShelfVisible && panel.frame.maxX == screen.maxX, "Tasks opens the quick list without moving the pinned card")
-        try await Task.sleep(for: .milliseconds(100))
-        try clickPinnedTasks(y: 23)
-        try check(!model.taskShelfVisible && panel.frame.maxX == screen.maxX, "Closing the quick list keeps the pinned card in place")
+        hosting.layoutSubtreeIfNeeded()
+        let close = NSPoint(x: hosting.bounds.maxX - 22, y: hosting.isFlipped ? 23 : hosting.bounds.height - 23)
+        guard let closeButton = hosting.hitTest(hosting.convert(close, to: hosting.superview)) as? WindowDragArea.DragView,
+              let closeShelf = closeButton.onClick else { throw AppError.message("The quick list close button is unreachable") }
+        closeShelf()
+        try check(!model.taskShelfVisible && panel.frame == parkedCard, "Closing the quick list keeps the pinned card in place")
 
         model.openTaskFromDoubleClick(task.id)
         try await Task.sleep(for: .milliseconds(200))
@@ -324,16 +330,14 @@ enum DetailViewportCheck {
                   let open = button.onClick else { throw AppError.message("The external browser button is unreachable") }
             open()
         }
+        let beforeHandoff = model.shellLayout.compact
         try openExternally()
         for _ in 0..<50 where !model.collapsed || !browser.userPausedPlayback { try await Task.sleep(for: .milliseconds(50)) }
         let paused = try await web.evaluateJavaScript("track.paused && originalPlayer.firstChild === originalVideo")
-        let safe = screen.insetBy(dx: 8, dy: 8)
-        let inCorner = (panel.frame.maxX == safe.maxX || panel.frame.minX == safe.minX)
-                    && (panel.frame.maxY == safe.maxY || panel.frame.minY == safe.minY)
         try check(externalOpen == beforeURL && externalOpen?.fragment == "saved" && web.url == beforeURL
-                  && model.selectedTaskID == sourceID && model.collapsed && !model.pinned && inCorner
+                  && model.selectedTaskID == sourceID && model.collapsed && !model.pinned && model.shellLayout.compact == beforeHandoff
                   && panel.frame.size == model.compactSize && paused as? Bool == true && browser.userPausedPlayback,
-                  "Opening externally preserves the URL and live document, pauses playback and parks the unpinned capsule in a corner")
+                  "Opening externally preserves the URL and live document, pauses playback and returns to the parked capsule")
         model.openTaskFromDoubleClick(task.id)
         model.pinned = true
         model.pointerChanged(true)

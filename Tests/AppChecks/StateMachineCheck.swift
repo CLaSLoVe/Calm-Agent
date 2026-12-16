@@ -63,6 +63,8 @@
                     } catch { failures.append(error.localizedDescription) }
                     do { checks += try await FloatingTaskWindowsCheck.run() }
                     catch { failures.append(error.localizedDescription) }
+                    do { checks += try await DetailViewportCheck.run() }
+                    catch { failures.append(error.localizedDescription) }
                     do { checks += try await CapsuleMotionCheck.run() }
                     catch { failures.append(error.localizedDescription) }
                     if !failures.isEmpty { throw AppError.message(failures.joined(separator: " / ")) }
@@ -118,6 +120,8 @@
                     try await GoalCompletionCheck.editingWhileInUse(&checks)
                 }
                 if coreOnly {
+                    checks += try await AttachmentCheck.collectionEdits()
+                    try await GoalCompletionCheck.escapeQuestion(&checks)
                     checks += try await DeliveryPerformanceCheck.run()
                     checks += try await SetupCheck.quietLaunch()
                     checks += try await TaskLifecycleCheck.requestCompletionChecks()
@@ -262,7 +266,97 @@
                 try require(m.settings.preferredInterfaceLanguage == "English" && m.settings.commandBarLanguage.text("设置", "Settings") == "Settings" &&
                     m.userText("已保存", "Saved") == "Saved", "English controls survive old preferences and a Chinese conversation.", &checks)
             }
+            try await shortcutDuringDelivery(&checks)
             return checks
+        }
+
+        private static func shortcutDuringDelivery(_ checks: inout [String]) async throws {
+            let trial = FreshExperiment(), model = trial.model
+            model.settings.main = Endpoint(baseURL: "https://example.invalid/v1", model: AcceptanceModel.name)
+            model.settings.useFast = false
+            model.settings.reduceMotion = true
+            model.settings.messageSound = .silent
+            let app = GoalProtocolCheck.launcher(model)
+            var release = false
+            defer {
+                release = true
+                model.cancelDialogue()
+                for task in model.sideTasks { model.removePresentation(task.id) }
+                app.commandPanel?.orderOut(nil)
+                app.panel.orderOut(nil)
+                trial.finish()
+            }
+            func summon() {
+                app.shortcut.receive(pressed: true)
+                app.shortcut.receive(pressed: false)
+            }
+            model.commandUnderstandingCheck = { _ in
+                #"{"action":"task","deliveries":[{"result":"Walking suggestion","evidence":"answer"}]}"#
+            }
+            model.agent.completionOverride = { _ in
+                while !release { try await Task.sleep(for: .milliseconds(15)) }
+                return ["tool_calls": [GoalSubmission.answerCall("Walk along the coast.")]]
+            }
+            try await GoalProtocolCheck.enter("Where can I walk in Xiamen?", model: model, launcher: app)
+            try await GoalProtocolCheck.waitFor { model.commandParked && model.commandRuns.count == 1 }
+            summon()
+            try await Task.sleep(for: .milliseconds(200))
+            try require(model.commandPanelVisible && model.command.isEmpty && !model.commandThinking &&
+                model.composerField?.isEditable == true && model.commandRuns.count == 1,
+                "Option-Space opens an editable bar during delivery (parked=\(model.commandParked), busy=\(model.commandThinking), editable=\(model.composerField?.isEditable == true))", &checks)
+            guard let panel = app.commandPanel, let bar = panel.contentView else { throw PipelineFailure.presentation }
+            let stopID = "stop-conversation-request"
+            try require(DebugHarness.accessibleElement(stopID, in: bar) == nil, "A fresh bar cannot stop a background request", &checks)
+            try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-second-command.png")
+            model.commandUnderstandingCheck = { _ in #"{"action":"timer","seconds":720}"# }
+            try await GoalProtocolCheck.enter("提醒我十二分钟后喝水", model: model, launcher: app)
+            try require(model.sideTasks.contains { $0.kind == .timer } && model.commandRuns.count == 1,
+                "The second instruction starts a timer before the first reply arrives", &checks)
+            summon()
+            try await GoalProtocolCheck.waitFor { model.commandPanelVisible && model.composerField?.isEditable == true }
+            guard let field = model.composerField, app.commandPanel?.makeFirstResponder(field) == true,
+                  let editor = field.currentEditor() as? NSTextView else { throw PipelineFailure.presentation }
+            let draft = "Plan a bike trip"
+            editor.insertText(draft, replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
+            release = true
+            for run in model.commandRuns { await run.job?.value }
+            try await Task.sleep(for: .milliseconds(180))
+            try require(model.command == draft && editor.string == draft && model.commandPanelVisible &&
+                model.messages.contains { $0.text == "Walk along the coast." && !$0.isUser },
+                "The original reply is saved and leaves the new draft in its editor", &checks)
+            model.commandUnderstandingCheck = { _ in
+                try await GoalProtocolCheck.waitFor { model.commandParked }
+                summon()
+                return #"{"action":"task","deliveries":[{"result":"Cycling route","evidence":"answer"}]}"#
+            }
+            model.agent.completionOverride = { _ in
+                while !release { try await Task.sleep(for: .milliseconds(15)) }
+                return ["tool_calls": [GoalSubmission.answerCall("Cobalt blue.")]]
+            }
+            release = false
+            try await GoalProtocolCheck.enter(draft, model: model, launcher: app)
+            try await GoalProtocolCheck.waitFor { model.commandPanelVisible && !model.commandThinking && model.composerField?.isEditable == true }
+            try require(model.commandRuns.count == 1 && model.command.isEmpty && model.messages.contains { $0.isUser && $0.text == draft },
+                "An early shortcut is honored as soon as the first request has its own message", &checks)
+            guard let cycling = model.commandRuns.first, let owner = cycling.context?.placeholderID else { throw PipelineFailure.presentation }
+            model.commandUnderstandingCheck = { _ in
+                #"{"action":"task","deliveries":[{"result":"Color suggestion","evidence":"answer"}]}"#
+            }
+            try await GoalProtocolCheck.enter("Suggest a paint color for a vase", model: model, launcher: app)
+            try await GoalProtocolCheck.waitFor { model.commandParked && model.commandRuns.count == 2 }
+            model.openTaskConversation(owner)
+            try await GoalProtocolCheck.waitFor { DebugHarness.accessibleElement(stopID, in: bar) != nil }
+            let press = #selector(NSAccessibilityProtocol.accessibilityPerformPress)
+            guard let stop = DebugHarness.accessibleElement(stopID, in: bar), stop.responds(to: press) else { throw PipelineFailure.presentation }
+            _ = stop.perform(press)
+            try await GoalProtocolCheck.waitFor { model.commandRuns.count == 1 }
+            try require(model.commandRuns.first !== cycling && !model.commandRuns[0].stopping,
+                "Two model tasks overlap and the older conversation stops only its own request", &checks)
+            release = true
+            for run in model.commandRuns { await run.job?.value }
+            try require(model.commandPanelVisible && model.conversationTaskID == owner &&
+                model.messages.contains { $0.text == "Cobalt blue." && $0.taskID != owner },
+                "The remaining request delivers to its own conversation without replacing the open one", &checks)
         }
 
         private static func goalLoopChecks() async throws -> [String] {

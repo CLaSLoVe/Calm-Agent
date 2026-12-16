@@ -34,10 +34,49 @@ struct RequestObservations {
         return window
     }
 
+    // The server's URI is private to this request. Charge link metadata to
+    // the same budget as other tool receipts and keep a handle stable on reread.
+    private struct ServerLink: Hashable {
+        let registration:UUID
+        let uri:String
+    }
+    private var links = [String:ServerLink]()
+    private var handles = [ServerLink:String]()
+
+    mutating func retainLinks(_ values:[String], registration:UUID) throws -> [[String:String]] {
+        var rows = [[String:String]]()
+        for uri in values {
+            let link = ServerLink(registration:registration,uri:uri)
+            let key = handles[link] ?? UUID().uuidString
+            if links[key] == nil {
+                try reserve([key,registration.uuidString,uri])
+                links[key] = link
+                handles[link] = key
+            }
+            rows.append(["link":key])
+        }
+        try reserve(rows)
+        return rows
+    }
+
+    func serverURI(_ handle:String, registration:UUID) -> String? {
+        guard let entry = links[handle], entry.registration == registration else { return nil }
+        return entry.uri
+    }
+
     private var retainedBytes = 0
     private var storage: TemporaryResources?
-    enum ResourceUse: String, Hashable { case read, preview, save, dependency, upload }
+    enum ResourceUse: String, Hashable { case read, preview, save, dependency, upload, requestTransfer }
     private var materials: [(handle:String, resource:BoundResource, metadata:[String:Any], uses:Set<ResourceUse>)] = []
+
+    /// This lookup only prepares the one-time transfer review. It never
+    /// upgrades a resource or admits material from a local-only workspace.
+    func transferCandidate(_ handle:String) -> (file:BoundResource, origin:String)? {
+        guard let item = materials.first(where:{ $0.handle == handle }),
+              item.uses.contains(.upload) || item.uses.contains(.requestTransfer),
+              let source = item.metadata["source"] as? String else { return nil }
+        return (item.resource,source)
+    }
 
     mutating func retainPublicFile(_ resource:BoundResource, source:String) throws -> [String:Any] {
         _ = try PublicDataClient.url(source)

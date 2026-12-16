@@ -8,14 +8,16 @@ struct CollectionDesign: Codable, Equatable {
     var spacing = 8
     var radius = 9
     var showNames = false
+    var detail: CollectionDetail?
 
-    var embeddedHeight: CGFloat { CGFloat(min(260, max(140, tileHeight + (showNames ? 42 : 24)))) }
+    var embeddedHeight: CGFloat { CGFloat(min(300, max(140, tileHeight + (showNames ? 42 : 24) + (detail?.height ?? 0)))) }
 
     var description: String {
         "empty=\(empty.rawValue), columns=\(columns), tileHeight=\(tileHeight), spacing=\(spacing), radius=\(radius), showNames=\(showNames)"
     }
 
     func visibleChange(from old: Self, isEmpty: Bool) -> Bool {
+        if detail != old.detail { return true }
         if isEmpty { return empty != old.empty }
         return columns != old.columns || tileHeight != old.tileHeight || showNames != old.showNames
             || spacing != old.spacing || radius != old.radius
@@ -34,11 +36,27 @@ struct CollectionDesign: Codable, Equatable {
         return fields
     }
 
-    static let standalone = "Optional persistent file pane. Standalone with title and fileView (evidence effect). Native picker, paste, drop, preview, copy, removal, drag out and live count. Set columns to 0 for adaptive width."
+    static let standalone = "Persistent collection. Use title and fileView alone to create or edit it in place, including fileView.detail for custom per-file output. Native picker, paste, drop, preview, copy, removal, drag out and live count. Columns 0 adapts to width."
 
     static var componentSchema: [String:Any] {
-        ToolSchema.closed(["type":"object", "description":standalone + " Alternatively embed alongside a workflow, form, app, scene or markup. The panel owns its own data.",
-                           "properties":layoutFields,"required":layoutFields.keys.sorted()])
+        var fields = layoutFields
+        fields["detail"] = CollectionDetail.schema
+        fields["removeDetail"] = ["type":"boolean","description":"True to remove the existing per-file drawing."]
+        return ToolSchema.closed(["type":"object", "description":standalone + " Omitted fields retain the current layout and behavior. Alternatively embed alongside a workflow, form, app, scene or markup.",
+                           "properties":fields])
+    }
+
+    static func applying(_ fields:[String:Any], to previous:CollectionDesign?) throws -> Self {
+        let data = try JSONEncoder().encode(previous ?? CollectionDesign())
+        guard var merged = try JSONSerialization.jsonObject(with:data) as? [String:Any] else { throw PipelineFailure.presentation }
+        merged.merge(fields) { _, next in next }
+        if fields["removeDetail"] as? Bool == true {
+            guard fields["detail"] == nil else {
+                throw ToolArgumentError(path:"$.fileView.detail",issue:"Provide either detail or removeDetail, not both.")
+            }
+            merged["detail"] = nil
+        }
+        return try JSONDecoder().decode(Self.self,from:JSONSerialization.data(withJSONObject:merged))
     }
 
     @MainActor static var schema: [String: Any] {
@@ -81,7 +99,8 @@ extension AppModel {
                 }
                 try ToolContract.validate(value, schema: parameters)
                 if (value as? [String: Any])?["needsExecution"] as? Bool == true { return nil }
-                let next = try JSONDecoder().decode(CollectionDesign.self, from: data)
+                var next = try JSONDecoder().decode(CollectionDesign.self, from: data)
+                next.detail = current.detail
                 guard next.visibleChange(from: current, isEmpty: isEmpty) else {
                     throw ToolArgumentError(path: "$.layout", issue: "The visible gallery layout is unchanged. Revise its current state.")
                 }
@@ -94,7 +113,12 @@ extension AppModel {
               proposed.visibleChange(from: current, isEmpty: attachments(for: id).isEmpty) else {
             throw PipelineFailure.targetUnavailable
         }
-        sideTasks[index].collectionDesign = proposed
+        var revised = sideTasks[index]
+        revised.collectionDesign = proposed
+        if revised.isFileCollection {
+            _ = try work.publishCollection(revised,goalID:RequestRun.current?.goalID)
+        }
+        sideTasks[index] = revised
         commitTaskChanges()
         Diagnostics.record("interface_applied", ["taskID": id.uuidString, "layout": "native_gallery"])
     }
@@ -181,7 +205,6 @@ extension RequestRun {
         acceptanceCriteria = message.acceptanceCriteria ?? []
         attachments = next
         localFiles = items
-        localFileSource = message.localFileSource
     }
 
     func localTexts() throws -> String {
@@ -216,6 +239,7 @@ extension RequestRun {
               task.kind == .workspace || task.attachmentCollection == true, attachments.isEmpty || task.workFile != nil || ownsLocalProject(id) else {
             throw AppError.message(model.userText("这次没有交付可使用附件的工具，原文件已保留。", "No usable tool received these attachments. Your files are saved."))
         }
+        let localFileSource = submittedDraft?.localFileSource
         if let owner = localFileSource, owner != AppModel.newTaskDraft {
             if submittedDraft?.processTextFiles == false {
                 try model.copyAttachments(localFiles,from:owner,to:id)
@@ -227,19 +251,32 @@ extension RequestRun {
 }
 
 extension AgentController {
-    func installFileView(title: String, design: CollectionDesign?, files: [URL], request: TaskRequestContext, localOnly: Bool = false) throws -> [String:Any] {
+    func installFileView(title: String, design: CollectionDesign?, files: [URL], request: TaskRequestContext,
+                         localOnly: Bool = false, editReply:String? = nil) throws -> [String:Any] {
         let selected = request.owner.flatMap { owner in model.sideTasks.first { $0.id == owner.id } }
-        let append = selected?.attachmentCollection == true && selected?.clipboardOrder == nil
+        let existing = selected.flatMap { $0.isFileCollection ? $0 : nil }
+        let append = existing != nil
         guard !files.isEmpty || selected == nil || append || (selected?.kind == .result && (selected?.status == "Task failed" || request.placeholderID == selected?.id)) else { throw PipelineFailure.targetUnavailable }
-        let id = !files.isEmpty && !append && selected != nil && selected?.id != request.placeholderID ? UUID() : (request.placeholderID ?? selected?.id ?? activeTaskID)
+        let separate = !files.isEmpty && selected != nil && selected?.id != request.placeholderID
+        let id = existing?.id ?? (separate ? UUID() : request.placeholderID ?? selected?.id ?? activeTaskID)
         var label = title
         let existingNames = Set(model.listedTasks.filter { $0.id != id }.map(\.title))
         var n = 1
         while existingNames.contains(label) { n += 1; label = "\(n) " + title }
-        var card = SideTask(id:id,kind:.result,title:label)
-        card.intent = currentRequest
-        card.generated = true
-        card.attachmentCollection = true
+        var card = existing ?? SideTask(id:id,kind:.result,title:label)
+        if !append {
+            card.intent = currentRequest
+            card.generated = true
+            card.attachmentCollection = true
+        }
+        if let design {
+            if append, design == selected?.gallery {
+                throw ToolArgumentError(path:"$.fileView",issue:"The current file view is unchanged. Apply the requested change to this collection.")
+            }
+            card.collectionDesign = design
+            try ToolExecutionScope.current?.bindNewViews?([id])
+            _ = try model.work.publishCollection(card,goalID:RequestRun.current?.goalID)
+        }
         ToolExecutionScope.current?.effectStarted = true
         if !files.isEmpty {
             let previous = Set(model.attachments(for:id).map(\.id))
@@ -249,10 +286,8 @@ extension AgentController {
                 ToolExecutionScope.current?.outcomes.append(.file(item.id,name:item.name))
             }
         }
-        card.collectionDesign = design
         if let i = model.sideTasks.firstIndex(where: { $0.id == id }) {
-            if !append { model.sideTasks[i] = card }
-            else if let design { model.sideTasks[i].collectionDesign = design }
+            if !append || design != nil { model.sideTasks[i] = card }
         }
         else { model.sideTasks.append(card) }
         model.adoptRequestTask(.init(id:id,kind:.result), keepingPreviousResult:!files.isEmpty)
@@ -260,10 +295,17 @@ extension AgentController {
         activeTaskID = id
         taskSurfaceReady = true
         if design != nil {
-            guard model.sideTasks.contains(where: { $0.id == id && $0.attachmentCollection == true && $0.collectionDesign == design }) else { throw EffectUnconfirmed() }
-            ToolExecutionScope.current?.outcomes.append(.presentation(id))
+            guard model.sideTasks.contains(where: { $0.id == id && $0.isFileCollection && $0.gallery == design }),
+                  let view = model.work.view(id), model.work.artifact(view.selected)?.definition.fileView == design else { throw EffectUnconfirmed() }
+            try RequestRun.current?.confirmPresentation([view])
+            let reply = append ? editReply ?? model.userText("已更新收藏，原文件已保留。","Updated the collection and kept its files.") : model.userText("工具已就绪。","Your tool is ready.")
+            if ToolExecutionScope.current?.deliveryEvidence == .effect && ToolExecutionScope.current?.deliveryTarget == nil {
+                verifyPresentation([view],reply)
+            } else { try verifyProject(view.selected,reply,cardEdit:append) }
+            if append, let run = RequestRun.current, run.editingCards.isEmpty { run.verifiedCardEdits.insert(id) }
+        } else {
+            verifyEffect(model.userText("已生成 \(files.count) 个文件。","Created \(files.count) file(s)."))
         }
-        verifyEffect(files.isEmpty ? model.userText("工具已就绪。","Your tool is ready.") : model.userText("已生成 \(files.count) 个文件。","Created \(files.count) file(s)."))
         return ["verified":true,"count":files.count]
     }
 }

@@ -66,16 +66,19 @@ extension AppModel {
     }
 
     func closeShownAnswer() {
-        let id: UUID
         switch answerPreview.page {
         case .compact:
-            guard let latest = answerPreviewRows.first?.message else { return }
-            id = latest.id
-        case .answer(let current, _): id = current
-        case .conversations: dismissAnswerPreview(); return
+            if let id = answerPreviewRows.first?.message.id { closeAnswer(id) }
+        case .answer(let id, _): closeAnswer(id)
+        case .conversations: dismissAnswerPreview()
         }
+    }
+
+    // A newer answer can arrive between rendering the button and handling its click.
+    func closeAnswer(_ id: UUID, read: Bool = false) {
         guard let owner = messages.first(where: { $0.id == id })?.taskID,
               let end = answerPreview.entries.firstIndex(where: { $0.id == id }) else { return }
+        if read { unreadReplyIDs.remove(id) }
         let earlier = Set(answerPreview.entries[...end].map(\.id))
         let removed = Set(messages.filter { $0.taskID == owner && earlier.contains($0.id) }.map(\.id))
         var preview = answerPreview
@@ -117,11 +120,15 @@ extension AppModel {
 @MainActor
 final class AnswerPreviewWindow {
     unowned let model: AppModel
+    private let pasteboard: NSPasteboard?
     private(set) var panel: NSPanel?
     private let motion = CalmMotionDriver()
     private var targetFrame: NSRect?
 
-    init(model: AppModel) { self.model = model }
+    init(model: AppModel, pasteboard: NSPasteboard? = nil) {
+        self.model = model
+        self.pasteboard = pasteboard
+    }
 
     func owns(_ window: NSWindow?) -> Bool {
         guard let panel else { return false }
@@ -220,7 +227,7 @@ final class AnswerPreviewWindow {
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = true
-        let hosting = AnswerHostingView(rootView: AnswerPreviewView(model: model))
+        let hosting = AnswerHostingView(rootView: AnswerPreviewView(model: model, pasteboard: pasteboard))
         hosting.sizingOptions = []
         hosting.autoresizingMask = [.width, .height]
         window.contentView = hosting
@@ -241,7 +248,18 @@ private final class AnswerHostingView: NSHostingView<AnswerPreviewView> {
 private struct AnswerPreviewView: View {
     @ObservedObject var model: AppModel
     @Environment(\.colorScheme) private var scheme
-    @State private var copied: UUID?
+    let pasteboard: NSPasteboard?
+
+    private func copy(_ message: ChatMessage) {
+        guard model.copyAnswer(message.id, to: pasteboard ?? .general) else { return }
+        model.closeAnswer(message.id, read: true)
+    }
+
+    private func followUp(_ message: ChatMessage) {
+        guard let owner = message.taskID else { return }
+        model.openTaskConversation(owner, showing: message.id)
+        model.closeAnswer(message.id, read: true)
+    }
 
     private var fill: Color { CalmVisualStyle.windowFill(scheme) }
     private var ink: Color { CalmVisualStyle.tint(model.accent, scheme: scheme) }
@@ -291,12 +309,11 @@ private struct AnswerPreviewView: View {
                 }
                 .buttonStyle(.plain).accessibilityIdentifier("answer-preview-latest")
                 .help(model.userText("展开全文", "Expand answer"))
-                icon(copied == message.id ? "checkmark" : "document.on.document",
-                     label: model.userText("复制回答", "Copy answer")) {
-                    if model.copyAnswer(message.id) { copied = message.id }
+                icon("document.on.document", label: model.userText("复制回答", "Copy answer")) {
+                    copy(message)
                 }.accessibilityIdentifier("answer-preview-copy")
                 icon("arrowshape.turn.up.left", label: model.userText("追问", "Follow up")) {
-                    if let owner = message.taskID { model.openTaskConversation(owner, showing: message.id) }
+                    followUp(message)
                 }.accessibilityIdentifier("answer-preview-open")
                 closeButton
             }
@@ -366,17 +383,16 @@ private struct AnswerPreviewView: View {
             Divider().opacity(0.45).padding(.horizontal, 14)
             HStack {
                 Button {
-                    if let owner = message.taskID { model.openTaskConversation(owner, showing: message.id) }
+                    followUp(message)
                 } label: {
                     Label(model.userText("打开对话", "Open chat"), systemImage: "arrow.up.right")
                 }
                 .accessibilityIdentifier("answer-preview-open")
                 Spacer(minLength: 6)
                 Button {
-                    if model.copyAnswer(message.id) { copied = message.id }
+                    copy(message)
                 } label: {
-                    Label(copied == message.id ? model.userText("已复制", "Copied") : model.userText("复制回答", "Copy answer"),
-                          systemImage: copied == message.id ? "checkmark" : "document.on.document")
+                    Label(model.userText("复制回答", "Copy answer"), systemImage: "document.on.document")
                 }.accessibilityIdentifier("answer-preview-copy")
             }
             .buttonStyle(.borderless).font(.system(size: 11, weight: .medium))
@@ -387,7 +403,6 @@ private struct AnswerPreviewView: View {
     private func header(_ title: String, back: AnswerPreview.Page, symbol: String, unread: Bool = false) -> some View {
         HStack(spacing: 8) {
             icon(symbol, label: back == .compact ? model.userText("收起", "Collapse") : model.userText("最近答复", "Recent answers")) {
-                copied = nil
                 model.showAnswerPreviewPage(back)
             }
             Text(title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
@@ -404,7 +419,6 @@ private struct AnswerPreviewView: View {
 
     private var closeButton: some View {
         icon("xmark", label: model.userText("关闭", "Close")) {
-            copied = nil
             model.closeShownAnswer()
         }.accessibilityIdentifier("answer-preview-close")
     }

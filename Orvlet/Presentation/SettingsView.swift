@@ -428,6 +428,13 @@ struct SettingsView: View {
             if draft.modelProvider == .gpt {
                 card {
                     GPTModePicker(mode: $draft.main.gptMode, accent: draft.theme.color, reducedMotion: model.motionReduced)
+                    HStack {
+                        Text("Default card model").font(.system(size: 13, weight: .medium))
+                        Spacer()
+                        CardModelPicker(model: draft.defaultCardModel, label: "Default card model") { choice in
+                            if let choice { draft.defaultCardModel = choice }
+                        }.frame(width: 106)
+                    }
                 }
                 card {
                     keyEntry("OpenAI API Key", value: $mainKey, account: draft.mainConnection.keyAccount)

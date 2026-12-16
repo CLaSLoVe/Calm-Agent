@@ -1,10 +1,23 @@
+import Combine
 import Foundation
 
-nonisolated enum CardModelFailure: LocalizedError {
-    case message(String)
-    var errorDescription: String? {
-        switch self { case .message(let reason): reason }
+nonisolated struct CardModelFailure: LocalizedError {
+    struct Diagnosis: Codable {
+        enum Cause: String, Codable { case inputProtection, contextOverflow, instruction, outputFormat, generation }
+        let cause: Cause
+        var risk: JevRequestTriage.ContentRisk?
+        var step: Int?
     }
+    var diagnosis: Diagnosis
+    var detail: String
+    var errorDescription: String? { detail }
+
+    init(_ cause: Diagnosis.Cause, _ detail: String, risk: JevRequestTriage.ContentRisk? = nil) {
+        diagnosis = Diagnosis(cause: cause, risk: risk)
+        self.detail = detail
+    }
+
+    static func message(_ text: String) -> Self { Self(.generation, text) }
 }
 
 indirect enum CardField: Codable, Equatable {
@@ -84,28 +97,102 @@ struct CardTurn: Codable, Equatable {
     }
 }
 
+struct CardModelSelection: Equatable {
+    enum Source: Equatable {
+        case workflow(UUID, revision: Int)
+        case reading(message: UUID)
+    }
+    let source: Source
+    let pinned: CardModel?
+    let fallback: CardModel
+    let hasOutput: Bool
+
+    var effective: CardModel { pinned ?? fallback }
+    var canUpgrade: Bool { hasOutput && pinned == nil && effective == .luna }
+}
+
+extension AppModel {
+    func cardModelSelection(_ id: UUID) -> CardModelSelection? {
+        guard settings.modelProvider == .gpt,
+              let task = sideTasks.first(where: { $0.id == id && $0.terminalLabel == nil }) else { return nil }
+        if let reading = task.reading {
+            guard reading.phase != .streaming else { return nil }
+            return CardModelSelection(source: .reading(message: reading.messageID), pinned: reading.cardModel,
+                fallback: settings.defaultCardModel, hasOutput: reading.phase == .complete && !reading.answer.isEmpty)
+        }
+        guard let view = work.view(id),
+              view.closed != true, view.layout != .together, view.resourceOnly != true,
+              let item = work.artifact(view.selected), workJobs[item.id] == nil,
+              item.definition.actions.contains(where: { $0.workflow?.usesModel == true }) else { return nil }
+        return CardModelSelection(source: .workflow(item.id, revision: item.revision), pinned: item.cardModel,
+            fallback: settings.defaultCardModel,
+            hasOutput: item.workflowOutput != nil && item.outputPredatesWorkflow != true && item.issue == nil)
+    }
+
+    func setCardModel(_ choice: CardModel?, in id: UUID, expecting selection: CardModelSelection) throws {
+        guard cardModelSelection(id) == selection else { throw PipelineFailure.targetUnavailable }
+        guard choice != selection.pinned else { return }
+        switch selection.source {
+        case .workflow(let id, let revision):
+            guard work.update(id, expecting: revision, { $0.cardModel = choice }) else {
+                throw AppError.message(userText("未能保存卡片模型。", "Couldn’t save the card model."))
+            }
+            objectWillChange.send()
+        case .reading:
+            guard let index = sideTasks.firstIndex(where: { $0.id == id }) else { throw PipelineFailure.targetUnavailable }
+            sideTasks[index].reading?.cardModel = choice
+            commitTaskChanges()
+        }
+    }
+}
+
 @MainActor
 enum CardInference {
     #if DEBUG
     static var completionCheck: (([[String: Any]], ((String) -> Void)?) async throws -> [String: Any])?
+    static var checkWorkload: ((ModelWorkload) -> Void)?
     #endif
 
     static func canShare(_ text: String) -> Bool {
-        guard !JevRequestTriage.containsSensitiveText(text) else { return false }
-        guard let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) else { return true }
-        func safe(_ value: Any) -> Bool {
-            if let string = value as? String { return !JevRequestTriage.containsSensitiveText(string) }
-            if let array = value as? [Any] { return array.allSatisfy { safe($0) } }
-            if let object = value as? [String:Any] { return object.allSatisfy { safe($0.key) && safe($0.value) } }
-            return true
-        }
-        return safe(json)
+        risk(in: text) == nil
     }
 
-    static func generate(_ value: ProjectProgram.Value, step: ProjectProgram.Step, model: AppModel,
-                         history: [CardTurn], onStream: ((String) -> Void)?) async throws -> String {
+    static func risk(in text: String, submitted: Bool = false) -> JevRequestTriage.ContentRisk? {
+        func check(_ value: String) -> JevRequestTriage.ContentRisk? {
+            JevRequestTriage.sensitiveContent(in: value, submittedCardInput: submitted)
+        }
+        if let risk = check(text) { return risk }
+        guard let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) else { return nil }
+        func inspect(_ value: Any) -> JevRequestTriage.ContentRisk? {
+            if let string = value as? String { return check(string) }
+            if let array = value as? [Any] {
+                for item in array { if let risk = inspect(item) { return risk } }
+            }
+            if let object = value as? [String:Any] {
+                for (key, item) in object { if let risk = check(key) ?? inspect(item) { return risk } }
+            }
+            return nil
+        }
+        return inspect(json)
+    }
+
+    static func blockedInput(_ risk: JevRequestTriage.ContentRisk, language: CommandBarLanguage) -> CardModelFailure {
+        let category = switch risk {
+        case .address: language.text("网址、邮箱或文件路径", "a link, email or file path")
+        case .credential: language.text("凭据或验证码", "a possible credential or verification code")
+        case .personal: language.text("个人信息", "possible personal information")
+        case .number: language.text("敏感号码", "a possible private number")
+        case .opaque: language.text("长串编码", "a long encoded string")
+        }
+        return CardModelFailure(.inputProtection, language.text("未发送。输入中可能包含\(category)，请检查后重试。",
+            "Not sent. Check for \(category) before retrying."), risk: risk)
+    }
+
+    static func generate(_ value: ProjectProgram.Value, step: ProjectProgram.Step, model: AppModel, workload: ModelWorkload,
+                         userInitiated: Bool, history: [CardTurn], onStream: ((String) -> Void)?) async throws -> String {
+        try ProgramAuthority.check()
         let connection = model.settings.mainConnection
-        var endpoint = connection.endpoint
+        let endpoint = connection.endpoint
         let language = model.settings.commandBarLanguage
         let text: String
         let images: [Data]
@@ -120,10 +207,13 @@ enum CardInference {
             throw CardModelFailure.message(language.text("当前主模型未启用视觉。请在设置中选择支持图片的模型，启用视觉后重试。",
                                                  "Select a vision model in Settings, enable image input and retry."))
         }
-        guard let instruction = step.instruction, text.utf8.count <= 65536,
-              canShare(text), !JevRequestTriage.containsSensitiveText(instruction) else {
-            throw CardModelFailure.message(language.text("未发送。请移除敏感信息，并将文本缩短至 64 KB 以内再试。",
-                                                 "Nothing sent. Remove sensitive content and keep text within 64 KB."))
+        guard let instruction = step.instruction, !JevRequestTriage.containsSensitiveText(instruction) else {
+            throw CardModelFailure(.instruction, language.text("卡片的模型指令不可用。请在对话中修复卡片。",
+                "The card needs a valid model instruction. Ask to repair it in chat."))
+        }
+        // The wire encoder budgets the complete request for the selected model.
+        if let risk = risk(in: text, submitted: userInitiated) {
+            throw blockedInput(risk, language: language)
         }
         var parts: [[String:Any]] = []
         if !text.isEmpty { parts.append(["type":"text","text":text]) }
@@ -146,6 +236,7 @@ enum CardInference {
         }
         #if DEBUG
         if let completionCheck {
+            checkWorkload?(workload)
             let message = try await completionCheck(messages, onStream)
             try Task.checkCancellation()
             return try decode(message, tool: tool, language: language)
@@ -163,20 +254,10 @@ enum CardInference {
         guard endpoint.options.authentication == .none || !key.isEmpty else {
             throw CardModelFailure.message(language.text("请在设置里填写主模型密钥后重试。","Set the main model key in Settings and retry."))
         }
-        try Task.checkCancellation()
-        try CardRuntime.shared.chargeInference(language)
+        try ProgramAuthority.check()
+        try CardRuntime.shared.chargeInference(language, userInitiated: userInitiated)
         let message: [String:Any]
         do {
-            let limit = min(Int(endpoint.options.outputTokens) ?? 4096, 4096)
-            endpoint.options.outputTokens = String(limit)
-            var parameters = try endpoint.options.requestParameters
-            for name in ["max_tokens","max_completion_tokens","max_output_tokens",endpoint.options.tokenParameter] {
-                if let requested = parameters[name] as? Int, requested > 0 {
-                    endpoint.options.outputTokens = String(min(requested, Int(endpoint.options.outputTokens) ?? limit))
-                }
-                parameters[name] = nil
-            }
-            endpoint.options.parameters = JSONText.encode(parameters)
             let preview: ((String, String?) -> Void)? = onStream.map { paint in
                 { text, toolName in
                     guard !Task.isCancelled, toolName == nil, let visible = publicPreview(text, key: key) else { return }
@@ -187,9 +268,12 @@ enum CardInference {
                 try await ModelClient.$streamFullText.withValue(true) {
                     try await ModelClient.complete(endpoint:endpoint, key:key, messages:messages,
                         tools:tool.map { [$0] } ?? [], reasoning:false, requiredTool:tool == nil ? nil : "return_card_result",
-                        maximumWait:45, workload:.background, responseByteLimit:1_048_576, onStream: preview)
+                        workload:workload, responseByteLimit:CardProgram.storageBudget, onStream: preview)
                 }
             }
+        } catch is ModelWire.ContextOverflow {
+            throw CardModelFailure(.contextOverflow, language.text("本次内容超过模型的上下文容量。请分段发送，或选择上下文更大的模型。",
+                "This request exceeds the model’s context window. Split it or select a model with a larger window."))
         } catch {
             try Task.checkCancellation()
             if let stop = error as? ProviderStop { throw CardModelFailure.message(stop.message(language)) }
@@ -206,7 +290,7 @@ enum CardInference {
             }
             if let transport = error as? URLError {
                 if transport.code == .dataLengthExceedsMaximum {
-                    throw CardModelFailure.message(language.text("模型响应超过 1 MiB，请缩小输出后重试。","Response exceeds 1 MiB. Request less output and retry."))
+                    throw CardModelFailure.message(language.text("模型响应超过卡片容量，请分段处理。","Response exceeds card capacity. Process it in parts."))
                 }
                 let reason = transport.code == .timedOut ? language.text("模型请求超时。","Model timed out. ") :
                     language.text("模型连接失败（\(transport.errorCode)）。","Model connection failed (\(transport.errorCode)). ")
@@ -224,7 +308,6 @@ enum CardInference {
     }
 
     static func publicPreview(_ text: String, key: String) -> String? {
-        guard text.utf8.count <= 65_536 else { return nil }
         guard !key.isEmpty else { return text }
         guard !text.contains(key) else { return nil }
         for start in text.suffix(key.count - 1).indices where key.hasPrefix(text[start...]) {
@@ -234,7 +317,7 @@ enum CardInference {
     }
 
     static func decode(_ message: [String:Any], tool: [String:Any]?, language: CommandBarLanguage) throws -> String {
-        let invalid = CardModelFailure.message(language.text("模型未返回约定格式。请重试，或换用支持结构化输出的模型。",
+        let invalid = CardModelFailure(.outputFormat, language.text("模型未返回约定格式。请重试，或换用支持结构化输出的模型。",
                                                      "Invalid output. Retry or select a model supporting structured output."))
         if let tool {
             guard let calls = message["tool_calls"] as? [[String:Any]], calls.count == 1,
@@ -245,9 +328,8 @@ enum CardInference {
             return JSONText.encode(object)
         }
         let text = ModelWire.text(message["content"])
-        guard !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
-              text.utf8.count <= 65536 else {
-            throw CardModelFailure.message(language.text("模型没有返回可用文本。请缩短输入后重试。","No usable text. Shorten input and retry."))
+        guard !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
+            throw CardModelFailure.message(language.text("模型返回了空白内容，请重试。","The model returned an empty response. Try again."))
         }
         return text
     }

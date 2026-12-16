@@ -5,7 +5,9 @@ import CryptoKit
 /// Constructed by the executor after it resolves the actual destination and payload.
 /// Only the host can classify effects. A model can resolve intent for reversible actions.
 @MainActor struct OperationReview {
-    enum Impact { case publicRead, authorized, reversible, external, sensitive, unknown }
+    // boundLocal is reserved for a concrete host operation invoked by its own
+    // control or by an active instruction. It never covers a new recipient.
+    enum Impact { case publicRead, authorized, boundLocal, reversible, external, sensitive, unknown }
     enum Decision: String { case direct, remembered, automatic, ask }
     enum Mode: String { case automatic, ask }
     static let modeKey = "review.mode.v1"
@@ -16,6 +18,60 @@ import CryptoKit
     let scope: String
     let label: String
 
+    /// One explicitly covered read in this request. Neither a task title nor
+    /// a tool's authorization argument can manufacture or inherit this grant.
+    @MainActor final class NextRead {
+        private weak var ledger:RequestExecutionLedger?
+        private let revision:Int
+        private let epoch:String?
+        private let tool:AgentToolName
+        private let fields:Data
+        private let operation:HostOperation
+        private let parent:UUID?
+
+        init(agent:AgentController, tool:AgentToolName, arguments:[String:Any]) throws {
+            ledger = agent.executionLedger
+            revision = agent.steeringRevision
+            epoch = agent.model.preferences.string(forKey:OperationReview.epochKey)
+            self.tool = tool
+            fields = try Self.signature(arguments)
+            operation = try HostOperation.resolve(tool,arguments:arguments,agent:agent)
+            guard operation.effect == .query else { throw PipelineFailure.targetUnavailable }
+            parent = ProgramAuthority.context?.invocation
+        }
+
+        private static func signature(_ fields:[String:Any]) throws -> Data {
+            return Data(SHA256.hash(data:try JSONSerialization.data(withJSONObject:fields,options:.sortedKeys)))
+        }
+
+        func request(agent:AgentController, tool:AgentToolName, arguments:[String:Any]) -> Read {
+            Read { model in
+                defer { self.ledger = nil }
+                return model === agent.model && self.matches(agent:agent,tool:tool,arguments:arguments)
+            }
+        }
+
+        func matches(agent:AgentController, tool:AgentToolName, arguments:[String:Any]) -> Bool {
+            return ledger === agent.executionLedger && revision == agent.steeringRevision &&
+                epoch == agent.model.preferences.string(forKey:OperationReview.epochKey) &&
+                self.tool == tool && parent == ProgramAuthority.context?.invocation &&
+                (try? Self.signature(arguments)) == fields &&
+                (try? HostOperation.resolve(tool,arguments:arguments,agent:agent)) == operation
+        }
+    }
+
+    struct Read {
+        fileprivate let consume:@MainActor (AppModel) -> Bool
+    }
+
+    #if DEBUG
+    static var checkConsent:((OperationReview) -> Bool)?
+    static func simulating(_ model:AppModel) -> Bool {
+        model.isLiveTest && CommandLine.arguments.contains("--host-tools") &&
+            CommandLine.arguments.contains("--background-checks") && checkConsent != nil
+    }
+    #endif
+
     init(_ category:String, impact:Impact, target:String, operation:String, payload:Data = Data(), version:String = "", registration:UUID? = nil) {
         self.category = category
         self.impact = impact
@@ -23,6 +79,26 @@ import CryptoKit
         var bytes = (try? JSONEncoder().encode([category, target, operation, version])) ?? Data()
         bytes.append(payload)
         scope = (registration.map { $0.uuidString + "." } ?? "") + SHA256.hash(data:bytes).map { String(format:"%02x",$0) }.joined()
+    }
+
+    static func preview(_ model:AppModel,title:String,detail:String,contents:String) -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        let scroll = NSScrollView(frame:NSRect(x:0,y:0,width:440,height:180))
+        scroll.hasVerticalScroller = true
+        let text = NSTextView(frame:scroll.bounds)
+        text.isEditable = false
+        text.isRichText = false
+        text.isVerticallyResizable = true
+        text.textContainer?.widthTracksTextView = true
+        text.font = .monospacedSystemFont(ofSize:12,weight:.regular)
+        text.string = contents
+        scroll.documentView = text
+        alert.accessoryView = scroll
+        alert.addButton(withTitle:model.userText("取消","Cancel"))
+        alert.addButton(withTitle:model.userText("允许一次","Allow Once"))
+        return alert
     }
 
     static func mode(_ defaults:UserDefaults) -> Mode {
@@ -44,12 +120,26 @@ import CryptoKit
         defaults.set(UUID().uuidString,forKey:epochKey)
     }
 
+    // Synchronous controls and asynchronous tools have the same policy.
+    // A fresh review has precedence unless this exact read was just approved.
+    func policy(_ defaults:UserDefaults) -> Decision {
+        policy(defaults,coveredRead:false)
+    }
+
+    private func policy(_ defaults:UserDefaults, coveredRead:Bool) -> Decision {
+        guard Self.mode(defaults) == .automatic else { return .ask }
+        if coveredRead || impact == .boundLocal { return .direct }
+        if ProgramAuthority.requiresReview { return .ask }
+        if impact == .authorized || impact == .publicRead { return .direct }
+        if impact != .sensitive, Self.grants(defaults)[scope] != nil { return .remembered }
+        return .ask
+    }
+
     func decide(_ defaults:UserDefaults, judge:() async throws -> Bool = { false }) async throws -> Decision {
         try Task.checkCancellation()
-        if impact == .publicRead || impact == .authorized { return .direct }
-        guard Self.mode(defaults) == .automatic else { return .ask }
-        if impact != .sensitive, Self.grants(defaults)[scope] != nil { return .remembered }
-        guard impact == .reversible else { return .ask }
+        let decision = policy(defaults)
+        guard decision == .ask, impact == .reversible, !ProgramAuthority.requiresReview,
+              Self.mode(defaults) == .automatic else { return decision }
         let start = ContinuousClock.now
         let epoch = defaults.string(forKey:Self.epochKey)
         let approved = (try? await judge()) == true
@@ -86,24 +176,39 @@ import CryptoKit
         Diagnostics.record("operation_review",["category":category,"outcome":outcome])
     }
 
-    func authorize(_ model:AppModel, remember:Bool = false, intent:String = "", action:String = "", alert:() -> NSAlert,
+    func authorize(_ model:AppModel, remember:Bool = false, intent:String = "", action:String = "",
+                   read:Read? = nil, alert:() -> NSAlert,
                    current:() -> Bool = { true }) async throws {
         let defaults = model.preferences
         let epoch = defaults.string(forKey:Self.epochKey)
         let start = ContinuousClock.now
-        let decision = try await evaluate(model,intent:intent,action:action)
+        let decision:Decision
+        if let read {
+            guard read.consume(model) else { throw PipelineFailure.targetUnavailable }
+            decision = policy(defaults,coveredRead:true)
+        } else { decision = try await evaluate(model,intent:intent,action:action) }
         func check() throws {
-            try Task.checkCancellation()
+            try ProgramAuthority.check()
             guard current(), epoch == defaults.string(forKey:Self.epochKey), ContinuousClock.now < start + .seconds(90)
             else { throw CancellationError() }
         }
         try check()
         if decision == .ask {
+            #if DEBUG
+            if Self.simulating(model), let consent = Self.checkConsent {
+                guard consent(self) else { throw PipelineFailure.targetUnavailable }
+                try check()
+                return
+            }
+            #endif
             guard !model.isLiveTest, !MemoryDatabase.runsChecks, !CommandLine.arguments.contains("--background-checks") else {
                 throw PipelineFailure.targetUnavailable
             }
             let dialog = alert()
-            let canRemember = remember && impact != .sensitive && Self.mode(defaults) == .automatic
+            if let context = ProgramAuthority.context, !context.purpose.isEmpty {
+                dialog.informativeText = String(context.purpose.prefix(120)) + "\n" + dialog.informativeText
+            }
+            let canRemember = remember && !ProgramAuthority.requiresReview && impact != .sensitive && Self.mode(defaults) == .automatic
             if canRemember { dialog.addButton(withTitle:"Always Allow This Exact Request") }
             record("Awaiting approval",model:model)
             let answer = dialog.runModal()

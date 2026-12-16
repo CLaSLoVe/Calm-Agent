@@ -258,6 +258,11 @@ struct DetailContentView: View {
     @State private var usageVisible = false
     @State private var showingExitHint = false
 
+    var pinnedTasksAction: CardCommands.Action? {
+        guard model.compactRailTucked, !model.taskShelfVisible else { return nil }
+        return CardCommands.Action(id: model.userText("任务", "Tasks")) { model.taskShelfVisible = true }
+    }
+
     private var toolbarHeight: CGFloat { model.hasWebAddressBar ? 52 : 30 }
     private var toolbarVisible: Bool { model.usesCardTitle ? cardTitle.visible : model.detailControlsVisible }
     private var reservedHeight: CGFloat {
@@ -372,9 +377,7 @@ struct DetailContentView: View {
                         }
                     }
                     CardMoreMenu(model: model, task: card, pin: pin, showingCard: !showing) {
-                        if model.compactRailTucked && !model.taskShelfVisible {
-                            Button(model.userText("任务", "Tasks")) { model.taskShelfVisible = true }
-                        }
+                        if let tasks = pinnedTasksAction { Button(tasks.id, action: tasks.perform) }
                         if card.kind == .web || model.visibleHandoff != nil || model.libraryHasOriginal(card.id) {
                             Button(showing ? model.userText("显示卡片", "Show card") : model.userText("打开原件", "Show source")) {
                                 if showing {
@@ -536,7 +539,7 @@ struct CommandPanelView: View {
     private struct HistoryDeletion {
         enum Action {
             case clearChats([UUID: Set<UUID>])
-            case trashTask(UUID)
+            case trashTask(UUID,String)
             case purge([UUID: Date])
         }
         let title: String
@@ -629,10 +632,14 @@ struct CommandPanelView: View {
     }
 
     @ViewBuilder private var composerControls: some View {
-        if model.busy && (model.conversationTaskID == nil || model.conversationTaskID.flatMap(model.runOwning) != nil) {
-            Button { model.cancel() } label: {
+        if let owner = model.conversationTaskID, let run = model.runOwning(owner), !run.stopping {
+            Button {
+                guard model.conversationTaskID == owner, model.runOwning(owner) === run else { return }
+                model.cancelUserActivity(run.runID)
+            } label: {
                 Image(systemName: "stop.circle").font(.system(size: 18))
             }.help(label("停止当前请求", "Stop current request"))
+                .accessibilityIdentifier("stop-conversation-request")
         }
         if continuing {
             Button { model.attachWorkFiles(to: model.commandAttachmentTarget) } label: {
@@ -777,7 +784,11 @@ struct CommandPanelView: View {
                             self.deletion = nil
                             switch deletion.action {
                             case .clearChats(let chats): model.clearHistoryChats(chats)
-                            case .trashTask(let id): Task { await model.deleteHistoryTasks([id]) }
+                            case .trashTask(let id,let scope): Task {
+                                guard model.trashReview([id]).scope == scope else { return }
+                                if InstalledProject.ids.contains(id) { await model.trashLibraryCards([id]) }
+                                else { await model.moveCardsToTrash([id]) }
+                            }
                             case .purge(let entries): model.permanentlyDelete(entries)
                             }
                         }
@@ -945,13 +956,26 @@ struct CommandPanelView: View {
 
     private func canConfirm(_ deletion: HistoryDeletion) -> Bool {
         if case .clearChats = deletion.action { return model.canClearChatMessages }
+        if case .trashTask(let id,let scope) = deletion.action {
+            return model.permitsCardDeletion([id]) && model.trashReview([id]).scope == scope
+        }
         return true
     }
     private func requestDeletion(_ item: TaskHistoryItem) {
         guard model.permitsCardDeletion([item.id]) else { return }
-        deletion = HistoryDeletion(title: label("将“" + item.title + "”移入回收站？", "Move “" + item.title + "” to Trash?"),
-            detail: label("可在任务历史的回收站中恢复。", "You can restore these items from Trash in Task history."),
-            button: label("移入回收站", "Move to Trash"), action: .trashTask(item.id))
+        let review = model.trashReview([item.id])
+        if review.policy(model.preferences) == .direct {
+            Task {
+                guard model.trashReview([item.id]).scope == review.scope else { return }
+                await model.moveCardsToTrash([item.id])
+            }
+            return
+        }
+        let permanent = InstalledProject.ids.contains(item.id)
+        deletion = HistoryDeletion(title: permanent ? label("删除预制卡片“" + item.title + "”？","Delete built-in card “" + item.title + "”?")
+            : label("将“" + item.title + "”移入回收站？", "Move “" + item.title + "” to Trash?"),
+            detail: model.trashWarning([item.id]),
+            button: permanent ? label("删除","Delete") : label("移入回收站", "Move to Trash"), action: .trashTask(item.id,review.scope))
     }
     private func requestPurge(_ items: [TrashedTask]) {
         guard let first = items.first else { return }

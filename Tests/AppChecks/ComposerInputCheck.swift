@@ -8,6 +8,7 @@ import EventKit
 enum ComposerInputCheck {
     static func run() async {
         if CommandLine.arguments.contains("--public-assets") { await PublicAssetCheck.run(live:true) }
+        if CommandLine.arguments.contains("--host-tools") { await HostToolCheck.run() }
         if CommandLine.arguments.contains("--project-runtime") { await PublicAssetCheck.run(live:false) }
         if CommandLine.arguments.contains("--confirmation-only") { await checkConfirmation(); return }
         let status = await execute()

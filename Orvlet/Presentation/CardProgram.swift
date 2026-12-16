@@ -36,7 +36,10 @@ struct CardProgram: Codable, Hashable {
     var live: Bool?
     var signals: [ProjectSignal]?
     var compactHTML, compactCSS: String?
-    private static let editableParts = ["html","script","css","compactHTML","compactCSS"]
+    static let editableParts = ["html","script","css","compactHTML","compactCSS"]
+    var sections: [String:String] {
+        ["html":html, "script":script, "css":css, "compactHTML":compactHTML, "compactCSS":compactCSS].compactMapValues { $0 }
+    }
 
     @MainActor func readings(in work: WorkRepository, excluding ownID: UUID?) throws -> [String:String] {
         var readings = [String:String]()
@@ -55,12 +58,16 @@ struct CardProgram: Codable, Hashable {
         state.count <= TaskValues.keyLimit && state.reduce(0) { $0 + $1.key.utf8.count + $1.value.utf8.count } <= storageBudget
     }
 
-    static let imagePasteGuidance = """
-    For image paste, handle the document paste event, accept clipboardData.files and preventDefault() when consuming them. For a button call navigator.clipboard.read() synchronously during the click. On approval it returns image/png items only. Handle cancellation and empty results. Test that button with sampleFile and an image data URL in value.
+    static let pasteGuidance = """
+    Prefer local direct editing. Text inputs keep native selection and undo. File input accept/multiple routes picker, paste and drop to one change handler. For image areas use canvas data-source="fileInputID". Add data-region on a canvas, image or plane for drag/resize, arrows and undo. Optional data-aspect ratio and data-preview="outputCanvasID". Listen for regionchange detail {x,y,width,height,transient}. Bump data-version on custom redraw. Use data-export="name.png" on the result canvas, output for text or a[download] for local files to drag, copy or save the latest result. Lists with data-reorder emit reorder detail {from,to}. Keep edits local until explicit submission. For a dedicated data-paste="text" or "image" button call navigator.clipboard.readText() or read() synchronously in its click. Keep drafts on cancel. Check buttons with sampleFile and fictional text or image data URL in value. Samples only test the card.
+    """
+    static let receiptGuidance = """
+    save(patch) updates state immediately. Await it before claiming success. On rejection state rolls back, keep the draft and offer retry. Call exportFile(name,blobOrPromise) inside a data-download click. Await "saved" for a verified write ("generated" only in checks). Catch AbortError silently on cancellation, handle other errors. With live:true, onUpdate receives e.error on failed (cause, message, optional step and inputCategory). Match runID, preserve input and previous output. Respect HTML validation on submit and process. Use type=button for other actions. Declare modified keyboard activation in aria-keyshortcuts.
     """
     static let guidance = """
-    For custom interaction use present_ui with title, state, app and complete:true. Build the actual interaction, including direct manipulation when useful. app.html is a body fragment, app.css styles it, optional app.script is a JS function body after DOM creation. DOM, SVG, canvas and event listeners are available. Use top-level resourceBindings for retained files, available as data URLs in resources[name]. For client libraries declare app.dependencies using pinned public JS files or single-file npm packages. They run in order before app.script. Use the library global or require(name). Resource data URLs are not executable. Network, navigation, external assets and inline handlers are unavailable. state holds strings. Restore the UI on load. Call save({key:value}) to persist declared local keys, then update the DOM. For a primary reading, set optional app.valueKey to a declared, non-reserved state key (title, status and detail are reserved). For a read-only display verify the actual initial content with a selector and visibleResource (bound name) or visibleText (exact text). These checks do not click or verify controls. By default the capsule shows the title and this reading. Optionally author a read-only app.compactHTML with data-bind for declared keys and app.compactCSS for its styles. Keep your object recognizable at capsule size. Use input type=file for explicit selections. Task attachments belong to the host. Optional fileView provides persistent native file management. For exports use a visible button with data-download="operationID". Keep the ID stable across redraws and change it when the operation changes. In its click handler call exportFile(filename, blobOrPromise) synchronously. The Blob or local data: URL may resolve later (up to 32 MiB). A direct a[download] with a local URL also works. Exercise every export control in checks with download set to its filename. This proves file generation only. The host prompts for a destination. Keep data-copy on a visible button updated before clicking. For feedback listen for copyresult on that button. event.detail is the actual success boolean. Default text/plain. For images set data-copy-type to the image MIME and data-copy to matching base64 data URL or serialized SVG for image/svg+xml. Alternatively call navigator.clipboard.write with one ClipboardItem containing exactly one supported representation synchronously in a real button click. Test each button with copiedType (defaults to text/plain) and copied for a literal or copiedFrom for a separate visible result. Use copiedAs source for an image data URL. For host operations combine with top-level actions, fields, workflow, runtime or attachments. Bind buttons with data-action="id" and host inputs with data-field="key". You own the controls, layout and result presentation. Icons and SVG are allowed. Name icon buttons with aria-label. The native shell discloses AI data scope separately, so omit duplicate notices. A host action needs a deliberate user gesture. For Enter on a declared text field, use data-enter="actionID" to activate its visible control. Shift+Enter keeps the normal newline. For custom keyboard logic, handle Enter on the focused field or declare a modified shortcut on the control with aria-keyshortcuts. Ignore composition and repeats, preventDefault(), then call the bound control.click() synchronously. Keep other input behavior intact. Only advertise shortcuts you implement. Workflow uses process and input. Use app.sources to read public fields from inspect_results by alias in state. Changes refresh the card. Keep these aliases and host outputs read-only. Use fluid layout from 300px wide, scroll if needed. Optional theme tokens are --accent, --ink, --paper, --muted, --soft, --line, --space and --radius. Prefer clear hierarchy and uncluttered controls. Adapt the composition to the task. Test each requested interaction in order, including copy, from fictional testState (defaults to initial state). On edits use appEdit for changed sections or patch:true with a revised app. Preserve existing data. When visual judgment matters, present_ui with preview:true renders the prepared design with fictional data before publication.
-    \(imagePasteGuidance)
+    For custom interaction use present_ui with title, state, app and complete:true. Build the actual interaction, including direct manipulation when useful. app.html is a body fragment, app.css styles it, optional app.script is a JS function body after DOM creation. DOM, SVG, canvas and event listeners are available. Use top-level resourceBindings for retained files, available as data URLs in resources[name]. For client libraries declare app.dependencies using pinned public JS files or single-file npm packages. They run in order before app.script. Use the library global or require(name). Resource data URLs are not executable. Network, navigation, external assets and inline handlers are unavailable. state holds strings. Restore the UI on load. Persist declared local keys with save({key:value}). For a primary reading, set optional app.valueKey to a declared, non-reserved state key (title, status and detail are reserved). For a read-only display verify the actual initial content with a selector and visibleResource (bound name) or visibleText (exact text). These checks do not click or verify controls. By default the capsule shows the title and this reading. Optionally author a read-only app.compactHTML with data-bind for declared keys and app.compactCSS for its styles. Keep your object recognizable at capsule size. Use input type=file for explicit selections. Task attachments belong to the host. Optional fileView provides persistent native file management. For exports use a visible button with data-download="operationID". Keep the ID stable across redraws and change it when the operation changes. In its click handler call exportFile(filename, blobOrPromise) synchronously. The Blob or local data: URL may resolve later (up to 32 MiB). A direct a[download] with a local URL also works. Exercise every export control in checks with download set to its filename. This proves file generation only. The host prompts for a destination. Keep data-copy on a visible button updated before clicking. For feedback listen for copyresult on that button. event.detail is the actual success boolean. Default text/plain. For images set data-copy-type to the image MIME and data-copy to matching base64 data URL or serialized SVG for image/svg+xml. Alternatively call navigator.clipboard.write with one ClipboardItem containing exactly one supported representation synchronously in a real button click. Test each button with copiedType (defaults to text/plain) and copied for a literal or copiedFrom for a separate visible result. Use copiedAs source for an image data URL. For host operations combine with top-level actions, fields, workflow, runtime or attachments. Bind buttons with data-action="id" and host inputs with data-field="key". You own the controls, layout and result presentation. Icons and SVG are allowed. Name icon buttons with aria-label. The native shell discloses AI data scope separately, so omit duplicate notices. A host action needs a deliberate user gesture. For Enter on a declared text field, use data-enter="actionID" to activate its visible control. Shift+Enter keeps the normal newline. For custom keyboard logic, handle Enter on the focused field or declare a modified shortcut on the control with aria-keyshortcuts. Ignore composition and repeats, preventDefault(), then call the bound control.click() synchronously. Keep other input behavior intact. Only advertise shortcuts you implement. Workflow uses process and input. Use app.sources to read public fields from inspect_results by alias in state. Changes refresh the card. Keep these aliases and host outputs read-only. Use fluid layout from 300px wide, scroll if needed. Optional theme tokens are --accent, --ink, --paper, --muted, --soft, --line, --space and --radius. Prefer clear hierarchy and uncluttered controls. Adapt the composition to the task. Test each requested interaction in order, including copy, from fictional testState (defaults to initial state). On edits use appEdit for changed sections or patch:true with a revised app. Preserve existing data. When visual judgment matters, present_ui with preview:true renders the prepared design with fictional data before publication.
+    \(receiptGuidance)
+    \(pasteGuidance)
     \(ProjectSignal.guidance)
     \(DeviceCapability.previewContract)
     Use await artifact.read() on load and after a completed process to render this open project’s own last verified file. It returns {status:"available",name,sha256,url} with a data URL or {status:"unavailable"}. Do not copy private file contents into saved state. For asynchronous interaction set app.live:true. In app.script register onUpdate(e=>{...}) once and render the initial state on load. The same document receives state changes and host operation events. e.phase is state, started, progress, completed, failed or cancelled. e.action and e.runID identify the operation. e.text replaces the previous preview and contains the final text on completion. Read updated state and turns (successful {input,output} pairs for workflow.history:true). Keep previews temporary. Use textContent for external text. A button with data-stop cancels the current job. To stream model text use a final plain generate step. Preserve drafts during updates.
@@ -71,13 +78,13 @@ struct CardProgram: Codable, Hashable {
         return ["type":"object", "required":["selector"], "properties":[
             "selector":string, "x":coordinate,"y":coordinate,"toX":coordinate,"toY":coordinate,
             "resultSelector":["type":"string","minLength":1,"description":"On an interaction, target one visible output. With text, compare its exact displayed result. With visual:true compare that region before and after, independently of the clicked control."],
-            "value":string,"key":["type":"string","description":"Press the named key on the focused control, e.g. Enter, Shift+Enter, Meta+Enter or Escape."],"goal":string,"visual":["type":"boolean"],
+            "value":string,"key":["type":"string","description":"Press the named key on the focused control, e.g. Enter, Shift+Enter, Meta+Enter or Escape."],"goal":["type":"string","description":"ID of the distinct changed outcome tested here. Match the declared project interaction ID."],"visual":["type":"boolean"],
             "visibleResource":["type":"string","minLength":1,"description":"Verify an initially visible decoded resource on this element by binding name, without clicking." ] as [String:Any],
             "visibleText":["type":"string","minLength":1,"description":"Verify the exact text of this visible element without clicking. Do not use for controls." ] as [String:Any],
             "waitForChange":["type":"number","minimum":0.1,"maximum":5,"description":"Observe an autonomous visual change without clicking. Set the maximum wait in seconds and a visible selector."] as [String:Any],
             "action":["type":"string","description":"In app.checks, require this exact host action ID on click or key press. Use $stop for cancellation."],
             "submitted":["type":"object","additionalProperties":string,"description":"In app.checks, assert the exact enabled fields delivered to the operation, using fictional values."] as [String:Any],
-            "sampleFile":["type":"string","minLength":1,"description":"Click a visible picker or image paste button with a fictional filename and value containing UTF-8 text or a base64 data URL. Assert a new result or saved state. No user files."] as [String:Any],
+            "sampleFile":["type":"string","minLength":1,"description":"Click a visible picker or paste button with a fictional filename and value containing UTF-8 text or a base64 data URL. Assert a new result or saved state. No user files."] as [String:Any],
             "sampleProgress":["type":"string","maxLength":1024,"description":"On a live process control, simulate a fictional progress event without any actual service call. Assert the newly rendered text with text."] as [String:Any],
             "expect":["type":"object","additionalProperties":string] as [String:Any],
             "text":string,"copied":string,"copiedType":ClipboardFormat.schema,
@@ -105,6 +112,7 @@ struct CardProgram: Codable, Hashable {
             "find":["type":"string"], "replace":["type":"string"]
         ] as [String:Any]]
         props["edits"] = ["type":"array","items":edit,"minItems":1] as [String:Any]
+        props["base"] = ["type":"string","description":"Current local draft ID from a rejected edit. Omit for the published app in present_ui or the latest draft in repair_step."]
         return ["type":"object","properties":props,"description":"Use the supplied current app directly when sufficient. Prefer the smallest change that satisfies the request. Use edits for unique literal fragments in order or replace affected sections. Preserve working behavior and state. Omit unchanged checks. Update checks when their selectors or expected behavior change. A full app is available for a redesign."]
     }
 
@@ -128,7 +136,54 @@ struct CardProgram: Codable, Hashable {
         return markup
     }
 
-    @MainActor static func expand(_ input: inout [String:Any], previous: Self? = nil, resources: [String:BoundResource]? = nil) throws {
+    // All replacements run in order on a value copy. A failed suffix must not
+    // change the basis of the next correction, even within a single section.
+    static func applying(_ changes: [String:Any], to original: [String:String]) throws -> [String:String] {
+        var sections = original
+        for part in editableParts {
+            if let value = changes[part] as? String { sections[part] = value }
+        }
+        guard let raw = changes["edits"] else { return sections }
+        guard let edits = raw as? [[String:String]], !edits.isEmpty else {
+            throw ToolArgumentError(path:"$.appEdit.edits",issue:"Supply a nonempty list of literal replacements.",reasonCode:"invalid_edits")
+        }
+        for (index,edit) in edits.enumerated() {
+            let path = "$.appEdit.edits[\(index)]"
+            guard let part = edit["part"], editableParts.contains(part) else {
+                throw ToolArgumentError(path:path+".part",issue:"Select an editable section.",reasonCode:"invalid_section")
+            }
+            guard changes[part] == nil else {
+                throw ToolArgumentError(path:path+".part",issue:"\(part) also has a full replacement. Supply just one form in this change.",reasonCode:"section_conflict")
+            }
+            guard let body = sections[part] else {
+                throw ToolArgumentError(path:path+".part",issue:"No \(part) section exists. Supply the whole section.",reasonCode:"missing_section")
+            }
+            guard let find = edit["find"], !find.isEmpty, let replacement = edit["replace"] else {
+                throw ToolArgumentError(path:path,issue:"Supply a nonempty find and a replacement.",reasonCode:"invalid_edit")
+            }
+            let text = body as NSString
+            let first = text.range(of:find,options:.literal)
+            guard first.location != NSNotFound else {
+                throw ToolArgumentError(path:path+".find",issue:"0 literal matches in \(part). Inspect the current section or replace it.",reasonCode:"fragment_missing")
+            }
+            // Advance one UTF-16 unit so overlapping occurrences count as ambiguous.
+            var count = 1, next = first.location + 1
+            while next < text.length && count < 1000 {
+                let match = text.range(of:find,options:.literal,range:NSRange(location:next,length:text.length-next))
+                if match.location == NSNotFound { break }
+                count += 1
+                next = match.location + 1
+            }
+            guard count == 1 else {
+                throw ToolArgumentError(path:path+".find",issue:"\(count == 1000 ? "1000+" : String(count)) literal matches in \(part). Include unique surrounding code.",reasonCode:"fragment_ambiguous")
+            }
+            sections[part] = text.replacingCharacters(in:first,with:replacement)
+        }
+        return sections
+    }
+
+    @MainActor static func expand(_ input: inout [String:Any], previous: Self? = nil, resources: [String:BoundResource]? = nil,
+                                  prepared: [String:String]? = nil) throws {
         let removals = input.removeValue(forKey:"removeResources") as? [String] ?? []
         let editingFiles = resources != nil || !removals.isEmpty
         if editingFiles, previous != nil, input["app"] == nil, input["appEdit"] == nil, input["patch"] as? Bool == true {
@@ -146,15 +201,12 @@ struct CardProgram: Codable, Hashable {
                   var source = try JSONSerialization.jsonObject(with:JSONEncoder().encode(definition)) as? [String:Any] else {
                 throw ToolArgumentError(path:"$.appEdit",issue:"Resolve the existing app and send only the desired changes.")
             }
-            for edit in changes.removeValue(forKey:"edits") as? [[String:String]] ?? [] {
-                guard let part = edit["part"], editableParts.contains(part), changes[part] == nil,
-                      var body = source[part] as? String, let find = edit["find"], !find.isEmpty, let replacement = edit["replace"],
-                      let range = body.range(of:find,options:.literal), range == body.range(of:find,options:[.literal,.backwards]) else {
-                    throw ToolArgumentError(path:"$.appEdit.edits",issue:"Match one unique current fragment. Alternatively replace that whole section in appEdit. Do not edit and replace the same section together.")
-                }
-                body.replaceSubrange(range,with:replacement)
-                source[part] = body
+            guard changes.removeValue(forKey:"base") == nil || prepared != nil else {
+                throw ToolArgumentError(path:"$.appEdit.base",issue:"No current draft for this edit.",reasonCode:"stale_draft")
             }
+            let sections = try prepared ?? applying(changes,to:definition.sections)
+            changes["edits"] = nil
+            for part in editableParts { source[part] = sections[part] }
             source.merge(changes) { _,new in new }
             input["app"] = source
             input["patch"] = true

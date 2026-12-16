@@ -4,7 +4,7 @@
 
 <p align="center">A new paradigm for human–agent interaction.</p>
 
-<p align="center">macOS · <a href="https://github.com/CLaSLoVe/Calm-Agent/releases/download/v1.14.5/Ferrila-WebKit-1.14.5-59.zip">Download for Mac</a> · <a href="https://claslove.github.io/Calm-Agent/?lang=en">Explore Ferrila</a> · <a href="#get-started">Get started</a> · <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center">macOS · <a href="https://github.com/CLaSLoVe/Calm-Agent/releases/download/v1.15.0/Ferrila-WebKit-1.15.0-78.zip">Download for Mac</a> · <a href="https://claslove.github.io/Calm-Agent/?lang=en#watch">Watch the 57-second demo</a> · <a href="https://claslove.github.io/Calm-Agent/?lang=en">Explore Ferrila</a> · <a href="#get-started">Get started</a> · <a href="README.zh-CN.md">简体中文</a></p>
 
 ## Turn one sentence into an interactive desktop card
 
@@ -15,27 +15,25 @@ Tasks keep running in the background. Cards sit quietly at the edge of your scre
 
 ---
 
-**Make me a floating tool that turns LaTeX into SVG.**
+**Play some jazz, bring up a color wheel and start a 40-second focus timer.**
 
 <p align="center">
-  <img src="docs/assets/ferrila-create.gif" width="600" alt="Ferrila builds a formula converter beside a PowerPoint slide">
+  <a href="https://claslove.github.io/Calm-Agent/?lang=en#watch"><img src="docs/assets/ferrila-create.gif" width="720" alt="Ferrila opens a music player, a color wheel and a focus timer on the same desktop."></a>
 </p>
 
-**Make it prettier.**<br>
-Drag the updated tool beside your slides. Paste an equation, copy the image, repeat.
+**Frame a concert photo for a poster and a square thumbnail at the same time.**
 
 <p align="center">
-  <img src="docs/assets/ferrila-refine.gif" width="600" alt="The converter gets a larger editor and a new preview. The user converts two equations and places them side by side.">
+  <a href="https://claslove.github.io/Calm-Agent/?lang=en#watch-14"><img src="docs/assets/ferrila-refine.gif" width="720" alt="As the photo moves, Live Crop updates the festival poster and thumbnail together."></a>
 </p>
 
-**Find the paper behind this claim.**<br>
-Keep working on your slides while Ferrila looks up the citation.
+**Keep working in PowerPoint while Ferrila finds the source of a quote.**
 
 <p align="center">
-  <img src="docs/assets/ferrila-source.gif" width="600" alt="A sentence is selected on a slide. Ferrila finds the paper and its source link.">
+  <a href="https://claslove.github.io/Calm-Agent/?lang=en#watch-30"><img src="docs/assets/ferrila-source.gif" width="720" alt="Ferrila finds Mark Weiser’s 1991 article. The citation goes back onto the slide."></a>
 </p>
 
-*Clips from a simulated desktop session. Timing is condensed.*
+*Sped-up clips from the [57-second simulated desktop demo](https://claslove.github.io/Calm-Agent/?lang=en#watch). Click a clip to watch that scene with sound.*
 
 ## Why Calm Agent?
 
@@ -46,11 +44,11 @@ Your attention is intermittent. Your intentions evolve. You can change how you a
 <details>
 <summary>Set up Ferrila on your Mac</summary>
 
-The WebKit edition requires macOS 14 or later. Unzip the package and drag `Ferrila-WebKit.app` into Applications.
+The WebKit edition requires macOS 14 or later. Unzip the package and drag `Ferrila-WebKit.app` into Applications. This build is signed locally and has not been notarized by Apple.
 
 1. Open **Settings → Models** in Ferrila and enter your OpenAI API key. If the key field is missing, hold <kbd>⌥</kbd> and select **GPT**. Choose **Custom** for other providers.
 2. Click **Test connection**. Once it succeeds, click **Save changes**.
-3. Press <kbd>⌥</kbd> + <kbd>Space</kbd>. Enter the request for the equation card above and press Return. When the card is ready, paste `E = mc^2` to try it.
+3. Press <kbd>⌥</kbd> + <kbd>Space</kbd>. Type “Make a color wheel that shows the hex value” and press Return. Pick a color in the new card to see its value.
 
 </details>
 

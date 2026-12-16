@@ -204,7 +204,13 @@ extension AgentController {
                     for result in view.artifacts { run?.retainResult(result) }
                 }
                 if outcome == .saved { run?.verifiedCardEdits.insert(edit.id) }
-                if outcome == .unchanged { unchanged.append(title) } else { successes.append(title) }
+                if outcome == .unchanged {
+                    unchanged.append(title)
+                } else if let proof = receipt?.verification, proof.cardEdit {
+                    successes.append(title + " · " + proof.reply)
+                } else {
+                    successes.append(model.userText("已核对「\(title)」的修改。", "Verified the changes to \(title)."))
+                }
             }
         }
         var lines = [String]()
@@ -214,9 +220,7 @@ extension AgentController {
         if !saved.isEmpty {
             lines.append(model.userText("已保存修改，尚未确认是否符合要求：" + saved.joined(separator: "、") + "。", "Changes saved, goal not verified for " + saved.joined(separator: ", ") + "."))
         }
-        if !successes.isEmpty {
-            lines.append(model.userText("已更新并核对 " + successes.joined(separator: "、") + "。", "Updated and checked " + successes.joined(separator: ", ") + "."))
-        }
+        lines.append(contentsOf:successes)
         if !unchanged.isEmpty {
             lines.append(model.userText("已符合要求：" + unchanged.joined(separator: "、") + "。", "Already configured as requested: " + unchanged.joined(separator: ", ") + "."))
         }
@@ -278,11 +282,15 @@ extension AgentController {
         }
         if capability.effect == .http {
             guard let arguments else { return true }
-            return !capability.writes(arguments) && arguments["listServices"] as? Bool != true
+            guard let request = try? ServiceAccess.resolve(arguments,defaults:model.preferences) else { return false }
+            return request.method == "GET" && !request.local && request.service == nil && arguments["waitFor"] == nil
         }
         switch tool {
         case .programLibrary, .manageTask, .controlTask:
             return true
+        case .operateResult:
+            guard let arguments else { return true }
+            return arguments["object"] != nil && (arguments["result"] as? String).flatMap(UUID.init(uuidString:)) == model.work.view(id)?.selected
         case .presentResults: return model.work.view(id)?.layout == .together
         case .queryApi, .buildDataTool, .readValue:
             return model.work.view(id)?.layout == .single
@@ -296,7 +304,7 @@ extension AgentController {
     }
 
     func scopedEditContext(_ id: UUID) -> [[String: Any]] {
-        var turns: [[String: Any]] = [["role": "system", "content": "The host selected all cards in the human's edit scope. This pass handles exactly the following existing card. Apply the requested revision to its own subject, content, bindings and actions. Keep its unrelated behavior and data. Other cards and future rules are handled separately. For app edits use appEdit for just the affected code or supply a complete revised app with tested interactions on the same card. Use only the operations offered for this object. Preserve unmodified actions and state. Use query_api to revise a source-bound card. Acknowledging or refreshing alone does not apply an edit."]]
+        var turns: [[String: Any]] = [["role": "system", "content": "The host selected all cards in the human's edit scope. This pass handles exactly the following existing card. Apply the requested revision to its own subject, content, bindings and actions. Keep its unrelated behavior and data. Other cards and future rules are handled separately. For the current selection, inspect_results(objectsFor: the view ID) and operate_result on the returned object. For app edits use appEdit for just the affected code or supply a complete revised app with tested interactions on the same card. Use only the operations offered for this object. Preserve unmodified actions and state. Use query_api to revise a source-bound card. Acknowledging or refreshing alone does not apply an edit."]]
         guard let card = model.sideTasks.first(where: { $0.id == id }), let spec = card.taskSurface?.apiData,
             let encoded = try? JSONSerialization.jsonObject(with: JSONEncoder().encode(spec)) as? [String: Any],
             let properties = APIDataSpec.schema["properties"] as? [String: Any] else { return turns }
@@ -472,7 +480,7 @@ struct LocalCardPatch {
             if let plan = action.workflow {
                 return plan.source == .field && plan.steps.allSatisfy { $0.op == .transform } ? action.id : nil
             }
-            return action.kind == .code && action.folder == nil ? action.id : nil
+            return action.kind == .code && !action.requiresInteraction ? action.id : nil
         })
         let retained = (saved["actions"] as? [[String: Any]] ?? []).filter {
             let id = $0["id"] as? String ?? ""
@@ -500,6 +508,34 @@ struct LocalCardPatch {
         let before: WorkArtifact
         let installed: WorkArtifact
         let target: WorkView
+    }
+
+    // Older model responses can omit the explanation. Compare the committed
+    // components without quoting the user's data or inferring their intent.
+    func changeDescription(_ change: Publication, surface: TaskSurface, model: AppModel) -> String {
+        let old = change.before, new = change.installed
+        let previous = checkpoint.markup, current = surface.markup
+        var parts = [String]()
+        if old.title != new.title { parts.append(model.userText("名称", "name")) }
+        if old.definition.actions.compactMap(\.workflow) != new.definition.actions.compactMap(\.workflow) {
+            parts.append(model.userText("处理步骤", "processing steps"))
+        }
+        if previous.program?.script != current.program?.script ||
+            old.definition.actions.compactMap(\.code) != new.definition.actions.compactMap(\.code) ||
+            old.definition.actions.map(\.id) != new.definition.actions.map(\.id) {
+            parts.append(model.userText("交互逻辑", "interactive behavior"))
+        }
+        if previous.html != current.html || previous.css != current.css ||
+            previous.program?.html != current.program?.html || previous.program?.css != current.program?.css {
+            parts.append(model.userText("布局和样式", "layout and styling"))
+        }
+        if previous.compactHTML != current.compactHTML { parts.append(model.userText("折叠预览", "compact preview")) }
+        if previous.usage != current.usage { parts.append(model.userText("使用说明", "instructions")) }
+        if old.definition.runtime != new.definition.runtime { parts.append(model.userText("运行设置", "runtime settings")) }
+        if parts.isEmpty, old.values != new.values { parts.append(model.userText("卡片数据", "saved values")) }
+        if parts.isEmpty { return model.userText("已保存并核对「\(new.title)」的配置。", "Saved and checked the configuration for \(new.title).") }
+        return model.userText("已调整「\(new.title)」的\(parts.joined(separator:"、"))。",
+                              "Changed the \(parts.joined(separator:", ")) for \(new.title).")
     }
 
     func commit(_ surface: TaskSurface, agent: AgentController) throws -> Publication {

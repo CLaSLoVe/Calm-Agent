@@ -69,6 +69,7 @@ struct ToolVerification {
     let reply: String
     var needsInput = false
     var options: [DialogueChoice] = []
+    var cardEdit = false
 }
 
 @MainActor
@@ -95,10 +96,16 @@ final class ToolExecutionContext {
     var programVersions = Set<String>()
     var readBackViews = [UUID]()
     var deliveryTarget: DeliveryGoal.Binding?
+    var amendingCardPatch = false
+    var cardDraft: ProgramWorkspace.CardDraft?
+    var reviewedRead: OperationReview.NextRead?
+    var reviewedSubmission = false
     var requiredSignals: Set<ProjectSignal>?
+    var requiredInteractions = Set<String>()
     var requiredClipboard = Set<ClipboardFormat>()
     var requiredOutputClipboard = Set<ClipboardFormat>()
     var deliveryEvidence: DeliveryGoal.Evidence?
+    var fileGoals = [DeliveryGoal]()
     var outcomes: [RequestExecutionLedger.Outcome] = []
 
     func confirmProject(_ artifact: WorkArtifact) {
@@ -134,6 +141,7 @@ enum ToolExecutionScope {
                 issue = ToolArgumentError(path:path,issue:script.localizedDescription)
             } else { throw error }
             issue.rejectedDraft = draft
+            issue.cardDraft = scope.cardDraft
             throw issue
         }
     }
@@ -169,6 +177,7 @@ final class RequestExecutionLedger {
         let result: [String: Any]
         let verification: ToolVerification?
         var signature: String?
+        var readbackSignature: String?
         var artifact: DeliveryGoal.Binding?
         var outcome: Outcome?
     }
@@ -210,6 +219,10 @@ final class RequestExecutionLedger {
             $0.revision != revision && overlaps($0.result)
         }
     }
+    var calendars:[String:ScheduleCalendar] = [:]
+    var nextCalendarPages:[String:OperationReview.NextRead] = [:]
+    var events:[String:ScheduleEvent] = [:]
+    var cardObjects: [String:ObservedCardObject] = [:]
     var observedRevisions: [UUID: Int] = [:]
     var latestVerifiedStep: ToolVerification?
     // Only the receipt that closed this declaration can speak for the whole request.
@@ -227,7 +240,19 @@ final class RequestExecutionLedger {
     private(set) var deliveries: [DeliveryGoal] = []
     var declared: Bool { !deliveries.isEmpty }
     private(set) var fulfilled: [Int: Receipt] = [:]
+    // A conversational answer may accompany a delivered edit. A proposed edit
+    // or a reply string alone is never evidence of a change.
+    var completedEditReplies: [String] {
+        var replies = [String]()
+        for index in deliveries.indices {
+            guard let proof = fulfilled[index]?.verification, proof.cardEdit,
+                  !proof.reply.isEmpty, !replies.contains(proof.reply) else { continue }
+            replies.append(proof.reply)
+        }
+        return replies
+    }
     private var checkpointTokens = Set<UUID>()
+    var logicalSteps = [String:String]()
     var entries: [String: Entry] = [:]
     var hasUnconfirmed: Bool { !effects.unconfirmed.isEmpty }
     var awaitingReceipt: Bool { !effects.pending.isEmpty || !effects.unconfirmed.isEmpty }
@@ -251,6 +276,7 @@ final class RequestExecutionLedger {
             row["target"] = item.binding?.artifact.uuidString ?? item.target
             row["operation"] = item.operation
             row["signals"] = item.signals?.map(\.rawValue)
+            row["interactions"] = item.interactions
             row["clipboard"] = item.clipboard?.rawValue
             row["outputClipboard"] = item.outputClipboard?.rawValue
             row["revision"] = fulfilled[index]?.artifact?.revision ?? item.binding?.revision
@@ -301,7 +327,7 @@ final class RequestExecutionLedger {
     }
 
     static func signature(_ name: String, _ input: [String: Any], goal: Int?) -> String {
-        let effect = input.filter { !["complete", "goal", "authorization"].contains($0.key) }
+        let effect = input.filter { !["complete", "goal", "authorization", "editReply"].contains($0.key) }
         let data = (try? JSONSerialization.data(withJSONObject: effect, options: [.sortedKeys])) ?? Data()
         return "\(goal.map(String.init) ?? "unassigned"):\(name):" + Data(SHA256.hash(data:data)).base64EncodedString()
     }
@@ -309,26 +335,26 @@ final class RequestExecutionLedger {
 
 @MainActor
 extension AgentController {
-    func verifyEffect(_ reply: String, needsInput: Bool = false, options: [DialogueChoice] = []) {
+    func verifyEffect(_ reply: String, needsInput: Bool = false, options: [DialogueChoice] = [], cardEdit: Bool = false) {
         #if DEBUG
         let candidate = replyKind == .information ? ToolExecutionContext.candidateForCheck?(reply) ?? reply : reply
         #else
         let candidate = reply
         #endif
-        let proof = ToolVerification(reply: candidate, needsInput: needsInput, options: options)
+        let proof = ToolVerification(reply: candidate, needsInput: needsInput, options: options, cardEdit: cardEdit)
         if let scope = ToolExecutionScope.current { scope.verification = proof } else { lastToolVerification = proof }
     }
 
     // The producer supplies the ID it committed or operated on, never a display handle.
-    func verifyProject(_ id: UUID, _ reply: String) throws {
+    func verifyProject(_ id: UUID, _ reply: String, cardEdit: Bool = false) throws {
         guard let item = model.work.artifact(id) else { throw EffectUnconfirmed() }
         ToolExecutionScope.current?.confirmProject(item)
-        verifyEffect(reply)
+        verifyEffect(reply, cardEdit:cardEdit)
     }
 
-    func verifyOperation(_ reply: String) {
+    func verifyOperation(_ reply: String, cardEdit: Bool = false) {
         if let scope = ToolExecutionScope.current { scope.outcomes.append(.effect(scope.operationID)) }
-        verifyEffect(reply)
+        verifyEffect(reply, cardEdit:cardEdit)
     }
 
     func verifyPresentation(_ views: [WorkView], _ reply: String) {

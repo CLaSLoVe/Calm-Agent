@@ -130,10 +130,12 @@
                 // Keep real pointer events outside the fixture while testing synthetic attention states.
                 let bounds = delegate.panel.screen?.visibleFrame ?? NSScreen.main!.visibleFrame
                 let pointer = NSEvent.mouseLocation
+                delegate.panel.moveInteraction(true)
                 delegate.panel.setFrameOrigin(
                     NSPoint(
                         x: pointer.x < bounds.midX ? bounds.maxX - delegate.panel.frame.width - 24 : bounds.minX + 24,
                         y: pointer.y < bounds.midY ? bounds.maxY - delegate.panel.frame.height - 24 : bounds.minY + 24))
+                delegate.panel.moveInteraction(false)
                 model.pointerChanged(false)
                 model.stackHasKeyboardFocus = false
                 try await pause(3.4)

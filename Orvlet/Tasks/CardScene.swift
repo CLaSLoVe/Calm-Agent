@@ -17,7 +17,8 @@ struct CardScene: Codable, Equatable {
 
     static func invalid(_ issue: String) -> ToolArgumentError { .init(path:"$.scene.draw", issue:issue) }
 
-    @MainActor static func compile(_ spec: [String:Any], worker: TaskCodeRuntime) async throws -> Self {
+    @MainActor static func compile(_ spec: [String:Any], worker: TaskCodeRuntime,
+                                   input: RequestObservations.WorkerInput? = nil) async throws -> Self {
         guard let seconds = (spec["duration"] as? NSNumber)?.doubleValue, seconds == 0 || (1...30).contains(seconds),
               let draw = spec["draw"] as? String, draw.utf8.count <= 24000 else {
             throw ToolArgumentError(path:"$.scene",issue:"Supply duration 0 or 1–30 seconds and a short draw body")
@@ -46,7 +47,10 @@ struct CardScene: Codable, Equatable {
         return {ops,frames}
         """
         let result: [String:Any]
-        do { result = try await worker.run(code:program) }
+        do {
+            if let input { result = try await worker.calculate(code:program,input:input,state:[:]) }
+            else { result = try await worker.run(code:program) }
+        }
         catch is CancellationError { throw CancellationError() }
         catch { throw invalid("Simplify the drawing or correct its JS. " + String(error.localizedDescription.prefix(300))) }
         guard let ops = result["ops"] as? [[Any]], let frames = result["frames"] as? [[Int]],

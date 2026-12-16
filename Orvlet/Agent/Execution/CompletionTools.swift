@@ -83,10 +83,12 @@ extension AgentController {
                 guard revision == steeringRevision else { return ["superseded": true] }
             }
             if outcome == "answer" {
-                guard requestIntent.placement?.layout.usesExistingCard != true else {
+                let changes = ToolExecutionScope.current?.deliveryEvidence == .answer
+                    ? executionLedger.completedEditReplies : []
+                guard requestIntent.placement?.layout.usesExistingCard != true || !changes.isEmpty else {
                     throw ToolArgumentError(path: "$.outcome", issue: "a change to a selected card needs an actual control or management action and its receipt before reporting success")
                 }
-                guard requestedDelivery != .card else {
+                guard requestedDelivery != .card || !changes.isEmpty else {
                     throw AppError.message("The requested card still needs to be created and verified.")
                 }
                 guard var reply = input["reply"] as? String, !reply.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
@@ -104,6 +106,9 @@ extension AgentController {
                 }
                 RequestRun.current?.answerReferences = refs
                 replyKind = .information
+                if !changes.isEmpty {
+                    reply = ([reply] + changes.filter { $0 != reply }).joined(separator:"\n\n")
+                }
                 verifyAnswer(reply)
                 return ["answer": true, "verified": false]
             }

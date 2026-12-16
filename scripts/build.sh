@@ -35,9 +35,9 @@ if [[ -z "$variant" ]]; then
     build_settings+=('EXCLUDED_SOURCE_FILE_NAMES=$(inherited) NativeChromiumCheck.swift')
   fi
   build_settings+=("FRAMEWORK_SEARCH_PATHS=\$(inherited) $PWD/.local/dependencies/sparkle-2.11.0"
-                   "MARKETING_VERSION=1.15.0" "CURRENT_PROJECT_VERSION=66")
+                   "MARKETING_VERSION=1.15.0" "CURRENT_PROJECT_VERSION=78")
   # Empty for a stable release. Beta and stable share a single increasing build number.
-  beta_number=5
+  beta_number=""
 fi
 # Release's whole-module compiler can otherwise use every CPU inside a single job.
 xcodebuild -jobs 4 SWIFT_USE_PARALLEL_WHOLE_MODULE_OPTIMIZATION=NO \

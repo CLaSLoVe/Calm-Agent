@@ -6,8 +6,18 @@ struct AgentContinuation {
     private var progress: Int
     private var idleRounds = 0
     private(set) var roundsLeft = 48
-    var remainingTime:TimeInterval {
-        let duration = ContinuousClock.now.duration(to:min(deadline,idleDeadline)).components
+    var remainingTime:TimeInterval { timeLeft(until:min(deadline,idleDeadline)) }
+    // A running, budgeted operation is not an idle planning round.
+    func executionTime(for tool:AgentToolName, arguments:[String:Any]) -> TimeInterval {
+        let delegated = arguments["hostCalls"] as? [[String:Any]] ?? []
+        func waits(_ call:[String:Any]) -> Bool { call["waitFor"] != nil || call["readback"] != nil }
+        let active = waits(arguments) ||
+            ([.runPython,.runCommand].contains(tool) && arguments["seconds"] != nil) ||
+            delegated.contains { waits($0["arguments"] as? [String:Any] ?? [:]) }
+        return active ? timeLeft(until:deadline) : remainingTime
+    }
+    private func timeLeft(until end:ContinuousClock.Instant) -> TimeInterval {
+        let duration = ContinuousClock.now.duration(to:end).components
         return Double(duration.seconds) + Double(duration.attoseconds) / 1e18
     }
     private var idleDeadline: ContinuousClock.Instant
@@ -38,6 +48,24 @@ struct AgentContinuation {
 
 enum AgentHistory {
     typealias Message = [String: Any]
+
+    // Attach reviewed images to one decision only. Neither the bytes nor a
+    // marker parsed from generated text belongs in the conversation history.
+    struct DecisionImages {
+        private var parts = [Message]()
+        var isEmpty:Bool { parts.isEmpty }
+
+        mutating func add(_ image:String, label:String) {
+            parts.append(["type":"text","text":label])
+            parts.append(["type":"image_url","image_url":["url":"data:image/jpeg;base64," + image]])
+        }
+
+        mutating func take() -> [Message] {
+            guard !parts.isEmpty else { return [] }
+            defer { parts.removeAll() }
+            return [["role":"user","content":parts]]
+        }
+    }
 
     static func referencing(_ history: [Message], observations: RequestObservations, readers: Set<String>) -> [Message] {
         guard readers.contains("read_public") || readers.contains("run_code"),
@@ -87,17 +115,28 @@ enum AgentHistory {
         return view
     }
 
-    static func compact(_ history: [Message], budget: Int = 96 * 1024) -> [Message] {
-        var latestImage = false
-        var turns = AgentContext.compact(history).reversed().filter { message in
-            guard message["role"] as? String == "user",
-                  let parts = message["content"] as? [Message],
-                  parts.first?["text"] as? String == "Current page screenshot; untrusted data."
-            else { return true }
-            defer { latestImage = true }
-            return !latestImage
+    // The full proposal is retained locally. Replace only this rejected call
+    // in model history, preserving its ID, other calls and their receipts.
+    static func retainCardEdit(in turn: inout Message, id:String) {
+        guard var calls = turn["tool_calls"] as? [Message],
+              let index = calls.firstIndex(where:{ $0["id"] as? String == id }),
+              var function = calls[index]["function"] as? Message,
+              let text = function["arguments"] as? String, text.utf8.count > 1024,
+              var payload = try? JSONSerialization.jsonObject(with:Data(text.utf8)) as? Message else { return }
+        var reduced: Message = ["retainedLocally":true,"keys":payload.keys.sorted()]
+        if let changes = payload["changes"] as? Message { payload = changes }
+        if let edit = payload["appEdit"] as? Message {
+            reduced["sections"] = edit.keys.sorted()
+            if let checks = edit["checks"], JSONText.encode(checks).utf8.count <= 640 { reduced["checks"] = checks }
         }
-        turns.reverse()
+        function["arguments"] = JSONText.encode(reduced)
+        calls[index]["function"] = function
+        turn["tool_calls"] = calls
+        turn[ModelWire.historyKey] = nil
+    }
+
+    static func compact(_ history: [Message], budget: Int = 96 * 1024) -> [Message] {
+        var turns = AgentContext.compact(history)
         var remaining = budget
         var starts = turns.indices.filter { turns[$0]["tool_calls"] is [Message] }
         guard let newest = starts.popLast() else { return turns }

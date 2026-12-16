@@ -48,10 +48,12 @@
             model.setCompactLayout(.vertical)
             let shell = delegate.panel!
             let screen = shell.screen!.visibleFrame
+            shell.moveInteraction(true)
             shell.setFrameOrigin(
                 NSPoint(
                     x: screen.maxX - shell.frame.width - 24,
                     y: screen.maxY - shell.frame.height - 90))
+            shell.moveInteraction(false)
             let home = shell.frame
             var checks: [String] = []
             for pinned in [false, true] {
@@ -135,7 +137,9 @@
                         )
                     }
                     if pinned, let screen = shell.screen?.visibleFrame {
+                        shell.moveInteraction(true)
                         shell.setFrameOrigin(NSPoint(x: screen.maxX - 8 - shell.frame.width, y: shell.frame.minY))
+                        shell.moveInteraction(false)
                         let moved = shell.frame
                         delegate.resize(to: model.windowSize)
                         try check(
@@ -188,7 +192,9 @@
                                 : screen.midX - size.width / 2,
                             y: orientation == .horizontal && !farEdge
                                 ? screen.minY + 80 : screen.maxY - size.height - 80)
+                        shell.moveInteraction(true)
                         shell.setFrameOrigin(origin)
+                        shell.moveInteraction(false)
                         let home = shell.frame
                         model.showPage()
                         model.pinned = pinned
@@ -478,16 +484,20 @@
                 try await wait()
                 model.selectTask(id, expanded: true)
                 try await wait(60)
+                delegate.panel.moveInteraction(true)
                 delegate.panel.setFrameOrigin(
                     NSPoint(x: delegate.panel.frame.minX - 30, y: delegate.panel.frame.minY - 20))
+                delegate.panel.moveInteraction(false)
                 try await wait()
                 let dragged = delegate.ambientFrame
                 try check(
                     abs(dragged.minX - (anchor.minX - 30)) < 1 && abs(dragged.minY - (anchor.minY - 20)) < 1
                         && delegate.panel.frame.width == expanded.width,
                     "Dragging during expansion rebases the animation instead of leaving a cropped or drifting window")
+                delegate.panel.moveInteraction(true)
                 delegate.panel.setFrameOrigin(
                     NSPoint(x: delegate.panel.frame.minX + 30, y: delegate.panel.frame.minY + 20))
+                delegate.panel.moveInteraction(false)
                 model.taskShelfVisible = true
                 try await wait()
                 try check(

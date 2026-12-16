@@ -251,8 +251,10 @@ enum WorkflowCheck {
         try runtime.enter(.english)
         defer { runtime.leave(); runtime.leave() }
         try verify((try? runtime.enter(.english)) == nil, "Two active workflows block a third across all cards")
-        for _ in 0..<12 { try runtime.chargeInference(.english) }
-        try verify((try? runtime.chargeInference(.english)) == nil, "Repeated calls share one minute budget across cards")
+        for _ in 0..<12 { try runtime.chargeInference(.english, userInitiated:false) }
+        try runtime.chargeInference(.english, userInitiated:true)
+        try verify((try? runtime.chargeInference(.english, userInitiated:false)) == nil,
+                   "Automatic model calls share a budget without blocking an explicit send")
     }
 
     // Keep keyboard focus inside the disposable WebKit page without activating the app.
@@ -316,6 +318,7 @@ enum WorkflowCheck {
     }
 
     private static func modelContext(_ model: AppModel, verify: (Bool, String) throws -> Void) async throws {
+        try await inputChecks(model, verify: verify)
         var plan = ProjectProgram(source: .field, steps: [.init(op: .generate, instruction: "Revise the supplied copy.")],
                                 button: "Revise", label: "Draft", history: true)
         let verified = CardTurn(input: "First draft", output: "Revised draft")
@@ -365,7 +368,12 @@ enum WorkflowCheck {
             "A stateless workflow neither sends nor saves earlier requests and discloses its smaller scope")
         plan.steps.append(.init(op: .generate, instruction: "Summarize the revision."))
         previews.removeAll()
-        _ = try await plan.run(.text("Two steps"), model: model) { previews.append($0) }
+        var routes = [ModelWorkload]()
+        let previousRoute = CardInference.checkWorkload
+        defer { CardInference.checkWorkload = previousRoute }
+        CardInference.checkWorkload = { routes.append($0) }
+        _ = try await plan.run(.text("Two steps"), model: model, cardModel: .sol) { previews.append($0) }
+        try verify(routes == [.card(.sol), .card(.sol)], "Every model step keeps the same per-card choice")
         try verify(previews == ["Short", "Short answer"], "Only the last step can publish a live result")
         plan.steps = [.init(op: .generate, instruction: "Extract labels.", output: ["items": .strings])]
         plan.history = true
@@ -375,7 +383,8 @@ enum WorkflowCheck {
             return ["tool_calls": [["function": ["name": "return_card_result", "arguments": #"{"items":["clay"]}"#]]]]
         }
         previews.removeAll()
-        let record = try await plan.run(.text("Clay"), model: model, history: previous) { previews.append($0) }
+        let record = try await plan.run(.text("Clay"), model: model, cardModel: .luna, history: previous) { previews.append($0) }
+        try verify(routes.last == .card(.luna), "A different structured-output workflow keeps its independent model")
         let json = String(decoding:record.data,as:UTF8.self)
         try verify(previews.isEmpty && packets.last == ["First draft","Revised draft","Clay"] &&
             plan.appendingTurn(to: [],input:"Clay",output:json) == [CardTurn(input:"Clay",output:#"{"items":["clay"]}"#)],
@@ -384,6 +393,197 @@ enum WorkflowCheck {
             plan.appendingTurn(to: [],input:"Next",output:#"{"items":["\/Users\/example\/data"]}"#) == nil,
             "A transform cannot reintroduce sensitive original input or escaped fields into history")
         try await composedHistory(model, verify:verify)
+    }
+
+    private static func inputChecks(_ model: AppModel, verify: (Bool, String) throws -> Void) async throws {
+        let recipe = ProjectProgram(source: .field, steps: [.init(op: .generate, instruction: "Summarize the article.")],
+                                    button: "Process", label: "Article")
+        let markup = CardMarkup(html:"<textarea data-field='input'></textarea><button data-action='process'>Go</button>",
+                                compactHTML:"<span data-bind='workflowStatus'></span>",css:"")
+        let card = TaskSurface(title:"Notes",markup:markup,fields:["input"],
+            actions:[.init(workflow:recipe,id:"process",kind:.workflow)],state:["input":"","result":"Ready","workflowStatus":"Ready"])
+        let id = UUID()
+        try model.commitTaskSurface(card, id:id, ticket:nil)
+        let prior = CardInference.completionCheck
+        defer { CardInference.completionCheck = prior }
+        var sent = [String]()
+        let longText = String(repeating: "Repeated field observations. ", count: 2600) + "Final paragraph."
+        CardInference.completionCheck = { messages, _ in
+            var endpoint = Endpoint(baseURL:"https://example.invalid/v1",model:"fixture")
+            endpoint.options.outputTokens = "16384"
+            let body = try ModelWire.body(endpoint:endpoint, messages:messages, tools:[], reasoning:false,
+                                          requiredTool:nil, budget:.standard)
+            guard body["max_completion_tokens"] as? Int == 16384 else { throw PipelineFailure.execution }
+            sent.append(messages.last?["content"] as? String ?? "")
+            return ["content": sent.last == longText ? longText : "Result \(sent.count)"]
+        }
+        let inputs = [
+            "The museum study compared task-switching time across two audio tours.",
+            "Task-specific results vary with the interface.",
+            "The risk-adjusted return changed.",
+            "The token count varies. See https://example.org/papers/lesson for details.",
+            longText
+        ]
+        var failures = [String]()
+        for (i, text) in inputs.enumerated() {
+            await model.performWorkAction(viewID:id,action:"process",fields:["input":text])?.value
+            if let issue = model.workflowIssue(for:id) { failures.append("case \(i), \(text.utf8.count) bytes: " + issue) }
+        }
+        try verify(sent == inputs && failures.isEmpty,
+                   failures.isEmpty ? "Plain prose and complete long field input reach the disclosed model action" : failures.joined(separator:" / "))
+        guard let key = model.work.view(id)?.selected, let good = model.workflowOutput(for:id) else { throw PipelineFailure.execution }
+        guard case .text(let preview) = try good.preview() else { throw PipelineFailure.execution }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        try good.copy(to:board)
+        try verify(preview == longText && model.work.artifact(key)?.values["result"] == longText &&
+                   board.string(forType:.string) == longText && CardInference.publicPreview(longText,key:"mock-key") == longText,
+                   "A long response survives streaming, preview, state and clipboard without a second text cutoff")
+        let file = try model.attachmentStore.store(.clipboardText(longText), invalidImage:"image", invalidFile:"file")
+        defer { model.attachmentStore.discard(file) }
+        guard case .text(let full) = try model.workflowInput(.textFile,fields:[:],files:[file]),
+              case .text(let joined) = try model.workflowInput(.textFiles,fields:[:],files:[file,file]) else {
+            throw PipelineFailure.execution
+        }
+        let loaded = try JSONDecoder().decode([String].self,from:Data(joined.utf8))
+        try verify(full == longText && loaded == [longText,longText], "Long UTF-8 attachments retain all text and order")
+        try verify(CardInference.risk(in:"https://example.org/page?token=short",submitted:true) == .address &&
+                   CardInference.risk(in:"/tmp/example/notes",submitted:true) == .address &&
+                   CardInference.risk(in:"token = example",submitted:true) == .credential &&
+                   CardInference.risk(in:"one-time code 5555",submitted:true) == .credential &&
+                   !JevRequestTriage.eligible(inputs[3]), "Manual input still protects credentials, link parameters and local addresses")
+        for blocked in ["sk-unsafe-sample", "凭据sk-unsafe-sample", #"{"nested":["sk\u002dunsafe\u002dsample"]}"#] {
+            await model.performWorkAction(viewID:id,action:"process",fields:["input":blocked])?.value
+            let item = WorkRepository(defaults:model.preferences).artifact(key)
+            try verify(sent == inputs && item?.modelFailure?.risk == .credential && item?.modelFailure?.step == 1 &&
+                       item?.values["input"] == blocked && item?.issue?.contains("64 KB") == false &&
+                       item?.issue?.contains("unsafe") == false && model.workflowOutput(for:id) == good,
+                       "A blocked credential stays local with a specific, redacted reason and the previous result")
+        }
+        let snap = CommandSnapshot(model,owner:id,forced:false,fileInput:.independent)
+        let other = CommandSnapshot(model,owner:id,forced:true,fileInput:.independent)
+        try verify(snap.hasCardFailure && snap.context.contains("inputProtection") && !snap.context.contains("unsafe") &&
+                   !snap.context.contains("Final paragraph.") && !other.hasCardFailure &&
+                   !JevRequestTriage.eligible("Task-specific proposal"),
+                   "Only the current chat gets the failure category. No field value or changed automatic disclosure")
+        await model.performWorkAction(viewID:id,action:"process",fields:["input":"Back to work"])?.value
+        try verify(sent.last == "Back to work" && model.lastCardFailure(id) == nil && model.workflowIssue(for:id) == nil,
+                   "A successful retry clears the previous failure")
+        var small = Endpoint(baseURL:"https://example.invalid/v1",model:"fixture")
+        small.options.contextWindow = "1024"
+        small.options.outputTokens = "128"
+        do {
+            _ = try ModelWire.body(endpoint:small, messages:[["role":"user","content":longText]], tools:[],
+                                   reasoning:false, requiredTool:nil, budget:.standard)
+            throw PipelineFailure.execution
+        } catch is ModelWire.ContextOverflow {
+            try verify(true, "An undersized model rejects the request before transport without silently truncating it")
+        }
+        try await repairAfterFailure(model, id:id, key:key, verify:verify)
+    }
+
+    private static func repairAfterFailure(_ model: AppModel, id: UUID, key: UUID,
+                                            verify: (Bool, String) throws -> Void) async throws {
+        let settings = model.settings
+        let prior = model.agent.completionOverride
+        let decision = model.commandUnderstandingCheck
+        defer {
+            model.agent.completionOverride = prior
+            model.commandUnderstandingCheck = decision
+            model.settings = settings
+            model.selectChat(false,restoreFocus:false)
+        }
+        model.settings.main = Endpoint(baseURL:"https://example.invalid/v1",model:"fixture")
+        model.settings.useFast = false
+        let original = "Preserve this confidential draft"
+        CardInference.completionCheck = { _,_ in throw CardModelFailure(.outputFormat,"Invalid result format") }
+        await model.performWorkAction(viewID:id,action:"process",fields:["input":original])?.value
+        guard model.work.artifact(key)?.modelFailure?.cause == .outputFormat else { throw PipelineFailure.execution }
+        var checked = [String]()
+        CardInference.completionCheck = { messages, _ in
+            checked.append(messages.last?["content"] as? String ?? "")
+            return ["content":"Checked result"]
+        }
+        var sawFailure = false
+        model.commandUnderstandingCheck = { turns in
+            let data = JSONText.encode(turns)
+            sawFailure = data.contains("outputFormat") && !data.contains(original)
+            return #"{"action":"task","target":"t0","deliveries":[{"target":"t0","result":"Repair the failing operation","evidence":"project"}]}"#
+        }
+        let updated = ProjectProgram(source:.field,steps:[.init(op:.generate,instruction:"Summarize as plain text.")],
+                                     button:"Process",label:"Article")
+        let encoded = try JSONSerialization.jsonObject(with:JSONEncoder().encode(updated))
+        let summary = "The response had the wrong format. I changed the summary step to return plain text."
+        let patch: [String:Any] = ["title":"Notes","patch":true,"workflow":encoded,"editReply":summary,"complete":true]
+        var calls = 0
+        model.agent.completionOverride = { turns in
+            guard !JSONText.encode(turns).contains(original) else { throw PipelineFailure.execution }
+            calls += 1
+            return ["tool_calls":[RequestStep(tool:"present_ui",arguments:JSONText.encode(patch)).call]]
+        }
+        model.openTaskConversation(id)
+        model.command = "Why did this fail? Fix the output format too."
+        model.sendCommand()
+        await model.dialogueJob?.value
+        try await GoalProtocolCheck.waitFor { model.commandRuns.isEmpty || model.commandRuns.contains { $0.choice != nil } }
+        let saved = WorkRepository(defaults:model.preferences).artifact(key)
+        let reply = model.messages.last { !$0.isUser && $0.taskID == id && $0.issueSource == nil }?.text ?? ""
+        try verify(sawFailure, "The chat decision sees the failure class without the private draft")
+        try verify(model.work.view(id)?.selected == key && saved?.values["input"] == original,
+                   "Repair keeps the original card and its private input")
+        guard saved?.definition.actions.first?.workflow?.steps == updated.steps else {
+            throw AppError.message("Repair did not update the failing step. " + String(reply.prefix(180)))
+        }
+        try verify(!checked.isEmpty && !checked.contains(original),
+                   "One chat turn repairs the failing operation with sample data and never resends the draft")
+        try verify(reply.contains("sample run") || reply.contains("示例"),
+                   "The repair receipt distinguishes a sample check from a successful private run")
+        try verify(reply.contains(summary) && calls == 1 && !reply.contains(original),
+                   "A single verified edit explains the problem and its fix without a narration round")
+        var rephrased = patch
+        rephrased["editReply"] = "A different explanation."
+        try verify(RequestExecutionLedger.signature("present_ui",patch,goal:0) ==
+                   RequestExecutionLedger.signature("present_ui",rephrased,goal:0),
+                   "Rewording a chat explanation cannot repeat a card write")
+
+        let action = "已将处理步骤改为列出两条要点。"
+        let answer = "之前的步骤只要求生成一段摘要，没有指定条数。"
+        var revised = updated
+        revised.steps[0].instruction = "Return two bullet points."
+        let newPlan = try JSONSerialization.jsonObject(with:JSONEncoder().encode(revised))
+        let second: [String:Any] = ["title":"Notes","patch":true,"workflow":newPlan,"editReply":action,"complete":false,"goal":0]
+        var rounds = 0
+        model.commandUnderstandingCheck = { _ in
+            #"{"action":"task","target":"t0","deliveries":[{"target":"t0","result":"Show two bullet points","evidence":"project"},{"result":"Explain the previous behavior","evidence":"answer"}]}"#
+        }
+        model.agent.completionOverride = { _ in
+            rounds += 1
+            if rounds == 1 { return ["tool_calls":[RequestStep(tool:"present_ui",arguments:JSONText.encode(second)).call]] }
+            return ["content":answer]
+        }
+        model.openTaskConversation(id)
+        model.command = "改成两条要点，顺便说说之前为什么只有一段？"
+        model.sendCommand()
+        await model.dialogueJob?.value
+        try await GoalProtocolCheck.waitFor { model.commandRuns.isEmpty || model.commandRuns.contains { $0.choice != nil } }
+        let combined = model.messages.last { !$0.isUser && $0.taskID == id }?.text ?? ""
+        let after = WorkRepository(defaults:model.preferences).artifact(key)
+        guard rounds == 2, combined.contains(action), combined.contains(answer),
+              after?.definition.actions.first?.workflow?.steps == revised.steps, after?.values["input"] == original else {
+            throw AppError.message("Combined edit and answer failed after \(rounds) rounds. " + String(combined.prefix(200)))
+        }
+        try verify(true, "A separate answer goal preserves the verified edit and answers the question in the same chat")
+        model.commandUnderstandingCheck = { _ in
+            #"{"action":"answer","message":"当前卡片会列出两条要点。","target":"t0"}"#
+        }
+        model.openTaskConversation(id)
+        model.command = "只说现在会输出几条，别修改。"
+        model.sendCommand()
+        await model.dialogueJob?.value
+        try await GoalProtocolCheck.waitFor { model.commandRuns.isEmpty || model.commandRuns.contains { $0.choice != nil } }
+        try verify(model.messages.last { !$0.isUser && $0.taskID == id }?.text == "当前卡片会列出两条要点。" &&
+                   model.work.artifact(key)?.revision == after?.revision && rounds == 2,
+                   "An explanation-only follow-up does not rewrite the card")
     }
 
     private static func composedHistory(_ model: AppModel, verify: (Bool, String) throws -> Void) async throws {

@@ -180,14 +180,32 @@ enum JevRequestTriage {
         !text.isEmpty && text.count <= 800 && !containsSensitiveText(text)
     }
     static func containsSensitiveText(_ text: String) -> Bool {
-        let patterns = [
-            #"(?i)https?://|www\.|[\w.+-]+@[\w.-]+|(?:^|\s)/(?:Users|home|tmp|private|var|etc)/|\[file-"#,
-            #"(?i)-----BEGIN|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|AIza|Bearer\s|api[ _-]?key|password|passwd|passcode|secret|token|auth(?:orization)?\s*[:=]|cookie|one[- ]time|otp|pin|verification code|medical|diagnosis|bank|passport|ssn|salary|private)\b"#,
-            #"(?i)(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|AIza)[A-Za-z0-9_=-]{4,}|[A-Za-z0-9_+/=-]{40,}"#,
-            #"密码|密碼|密钥|密鑰|令牌|病历|诊断|银行卡|銀行卡|信用卡|身份证|护照|薪资|私密|住址|验证码|驗證碼|动态码|口令"#,
-            #"(?:\d[\s-]?){13,19}|\d{10,}|^\s*\d{6}\s*$"#,
-        ]
-        return patterns.contains { text.range(of: $0, options: .regularExpression) != nil }
+        sensitiveContent(in: text) != nil
+    }
+
+    nonisolated enum ContentRisk: String, Codable { case address, credential, personal, number, opaque }
+
+    static func sensitiveContent(in text: String, submittedCardInput: Bool = false) -> ContentRisk? {
+        func matches(_ pattern: String) -> Bool { text.range(of: pattern, options: .regularExpression) != nil }
+        // Plain source links in explicitly submitted text are data. Keep links
+        // with user info, queries or fragments out, along with local paths.
+        let link = submittedCardInput ? #"(?i)(?:https?://|www\.)[^\s]*[?#@]"# : #"(?i)https?://|www\."#
+        if matches(link) || matches(#"(?i)(?:^|\s)/(?:Users|home|tmp|private|var|etc)/|\[file-"#)
+            || (text.contains("@") && matches(#"[\w.+-]+@[\w.-]+"#)) { return .address }
+        // A key prefix inside a hyphenated word isn't a standalone credential.
+        // Keep the stricter filter for automatic context, history, and suggestions.
+        let key = submittedCardInput ? #"(?<![A-Za-z])sk-"# : "sk-"
+        let label = #"(?i)\b(?:token|cookie|one[- ]time|pin)\b"#
+        let withValue = #"[\s"']*(?:[:=]|\bis\b|\bcode\b|\d|[A-Za-z_-]+\d)"#
+        if matches(#"(?i)-----BEGIN|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|AIza|Bearer\s|api[ _-]?key|password|passwd|passcode|secret|auth(?:orization)?\s*[:=]|otp|verification code)\b"#)
+            || matches(submittedCardInput ? label + withValue : label)
+            || (submittedCardInput && matches(#"(?i)(?:access|refresh|auth|id)[_-]token["']?\s*[:=]"#))
+            || matches("(?i)(?:" + key + "|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|AIza)[A-Za-z0-9_=-]{4,}")
+            || matches("密码|密碼|密钥|密鑰|令牌|验证码|驗證碼|动态码|口令") { return .credential }
+        if matches(#"(?i)\b(?:medical|diagnosis|bank|passport|ssn|salary|private)\b|病历|诊断|银行卡|銀行卡|信用卡|身份证|护照|薪资|私密|住址"#) { return .personal }
+        if matches(#"(?:\d[\s-]?){13,19}|\d{10,}|^\s*\d{6}\s*$"#) { return .number }
+        if matches("[A-Za-z0-9_+/=-]{40,}") { return .opaque }
+        return nil
     }
     static func candidates(_ model: AppModel, explicit: UUID?, excluding: UUID? = nil) -> [SideTask] {
         let items = model.sideTasks.filter {

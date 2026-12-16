@@ -115,7 +115,7 @@ struct AttachmentStore {
             bytes = try Self.fileBytes(url, invalidFile: invalidFile)
             name = url.lastPathComponent
         case .clipboardText(let text):
-            guard text.utf8.count <= 65_536 else { throw AppError.message(invalidFile) }
+            guard text.utf8.count <= CardProgram.storageBudget else { throw AppError.message(invalidFile) }
             bytes = Data(text.utf8)
             name = "Text.txt"
         case .image(let data):
@@ -284,6 +284,22 @@ extension AppModel {
         commandFocusRequest += 1
     }
 
+    // A submitted global draft can outlive the bar. Keep only the files that
+    // submission used with its conversation before another editor can see them.
+    func detachSubmittedFiles(_ messageID: UUID) throws {
+        guard let index = messages.firstIndex(where: { $0.id == messageID }),
+              messages[index].localFileSource == nil, let owner = messages[index].taskID,
+              let ids = messages[index].localFileIDs, !ids.isEmpty else { return }
+        let files = attachments(for: nil).filter { ids.contains($0.id) }
+        guard !files.isEmpty else { return }
+        try transferAttachments(files, from: nil, to: owner)
+        messages[index].localFileSource = owner
+        // The run may have bound its snapshot already, or may still be queued.
+        if let run = commandRuns.first(where: { $0.submittedDraft?.id == messageID }) {
+            run.submittedDraft?.localFileSource = owner
+        }
+    }
+
     func transferAttachments(_ items: [LocalAttachment], from source: UUID?, to target: UUID) throws {
         let origin = source ?? Self.globalAttachmentDraft
         guard !items.isEmpty, origin != target else { return }
@@ -399,16 +415,20 @@ extension AppModel {
             return .text(text)
         case .textFile,.textFiles:
             let invalid = AppError.message(source == .textFile
-                ? userText("请放入一个不超过 64 KiB 的 UTF-8 文本文件。","Drop one UTF-8 text file up to 64 KiB.")
-                : userText("请按顺序放入 1 到 32 个 UTF-8 文本文件，合计不超过 64 KiB。","Drop 1–32 UTF-8 files in order, up to 64 KiB total."))
+                ? userText("请放入一个 UTF-8 文本文件。","Drop one UTF-8 text file.")
+                : userText("请按顺序放入 1 到 32 个 UTF-8 文本文件。","Drop 1–32 UTF-8 files in order."))
             guard source == .textFile ? files.count == 1 : (1...32).contains(files.count) else { throw invalid }
-            var remaining = 65_536
+            var remaining = CardProgram.storageBudget
             let texts = try files.map { item -> String in
                 guard !item.isImage else { throw invalid }
                 let stream = try FileHandle(forReadingFrom:attachmentURL(item))
                 defer { try? stream.close() }
                 let bytes = try stream.read(upToCount:remaining + 1) ?? Data()
-                guard bytes.count <= remaining, !bytes.contains(0), let text = String(data:bytes,encoding:.utf8) else { throw invalid }
+                guard bytes.count <= remaining else {
+                    throw AppError.message(userText("文本附件合计超过卡片的 4 MiB 容量，请分批处理。",
+                                                    "Text files exceed the card’s 4 MiB capacity. Process them in batches."))
+                }
+                guard !bytes.contains(0), let text = String(data:bytes,encoding:.utf8) else { throw invalid }
                 remaining -= bytes.count
                 return text
             }

@@ -14,6 +14,12 @@ nonisolated struct ProgramProcess: Codable, Sendable {
     let command:String?
     let requestedPath:String?
     let writable:Bool
+    // The signed client chooses a bounded budget. Neither stdin nor the child
+    // interpreter can raise it. Preserve the historical short default.
+    static let defaultSeconds = 12
+    static let maximumSeconds = 600
+    var seconds:Int = defaultSeconds
+    var cpuSeconds:Int { seconds > Self.defaultSeconds ? seconds : min(seconds,8) }
 
     static var python:URL? {
         let app = Bundle.main.bundleURL
@@ -40,7 +46,7 @@ nonisolated struct ProgramProcess: Codable, Sendable {
         """
     private static let bootstrap = """
         import resource, sys, json
-        for key, limit in [(resource.RLIMIT_CPU, 8), (resource.RLIMIT_FSIZE, 33554432), (resource.RLIMIT_CORE, 0), (resource.RLIMIT_NOFILE, 128)]:
+        for key, limit in [(resource.RLIMIT_CPU, int(sys.argv.pop(1))), (resource.RLIMIT_FSIZE, 33554432), (resource.RLIMIT_CORE, 0), (resource.RLIMIT_NOFILE, 128)]:
             resource.setrlimit(key, (limit, limit))
         payload = json.load(sys.stdin.buffer)
         if 'command' in payload:
@@ -102,6 +108,7 @@ nonisolated struct ProgramProcess: Codable, Sendable {
     }
 
     func execute(stdin:FileHandle,output:FileHandle) async throws -> Int32 {
+        guard (1...Self.maximumSeconds).contains(seconds) else { throw CocoaError(.fileReadCorruptFile) }
         let work = root.appendingPathComponent("work",isDirectory:true)
         let inputs = root.appendingPathComponent("inputs",isDirectory:true)
         guard let python = Self.python, root.isFileURL, root.lastPathComponent.hasPrefix("orvlet-program-"),
@@ -131,12 +138,12 @@ nonisolated struct ProgramProcess: Codable, Sendable {
         }
         process.arguments = ["-D","COMMAND="+(command ?? python.path),"-D","PYTHON="+python.path,"-D","FRAMEWORK="+framework.path,
             "-D","WORK="+work.path,"-D","PACKAGES="+inputs.appendingPathComponent(".packages").path,"-D","INPUTS="+inputs.path,"-p",profile,
-            python.path,"-I","-B","-S","-c",Self.bootstrap] + paths
+            python.path,"-I","-B","-S","-c",Self.bootstrap,String(cpuSeconds)] + paths
         process.standardInput = stdin
         process.standardOutput = output
         process.standardError = output
         try process.run()
-        let deadline = ContinuousClock.now.advanced(by:.seconds(12))
+        let deadline = ContinuousClock.now.advanced(by:.seconds(seconds))
         defer { if process.isRunning { kill(process.processIdentifier, SIGKILL); process.waitUntilExit() } }
         while process.isRunning {
             var info = proc_taskinfo()
@@ -147,6 +154,7 @@ nonisolated struct ProgramProcess: Codable, Sendable {
             if ContinuousClock.now >= deadline { throw URLError(.timedOut) }
         }
         try Task.checkCancellation()
+        guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
         return process.terminationStatus
     }
 }

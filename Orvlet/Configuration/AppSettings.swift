@@ -95,6 +95,7 @@ struct AppSettings: Codable {
     var browserEngine = BrowserEngine.builtIn
     var shortcut = SummonShortcut.optionSpace
     var main = Endpoint()
+    var defaultCardModel: CardModel = .luna
     var profiles: [ModelProfile] = []
     var activeProfileID = "default"
     var preferredModelProfiles: [String: String] = [:]
@@ -120,7 +121,7 @@ struct AppSettings: Codable {
     var resumePlaybackOnLaunch = false
     init() {}
     enum CodingKeys: String, CodingKey {
-        case fastKeyReference, decisionConfigurations, preferredModelProfiles, commandSuggestionRowCount
+        case fastKeyReference, decisionConfigurations, preferredModelProfiles, commandSuggestionRowCount, defaultCardModel
         case profiles, activeProfileID, fastCredentialID, taskStartPolicy, compactLayout, compactTaskLimit,
             inactiveStackOpacity, blockAds, browserEngine, shortcut, main, fast, fastProtocol, useFast, autoAdapt, allowAgents, theme,
             appearance, alarmSound, messageSound, reduceMotion, expandOnHover, restoreLastSession, resumePlaybackOnLaunch
@@ -140,6 +141,7 @@ struct AppSettings: Codable {
         browserEngine = try c.decodeIfPresent(BrowserEngine.self, forKey: .browserEngine) ?? .builtIn
         shortcut = try c.decodeIfPresent(SummonShortcut.self, forKey: .shortcut) ?? .optionSpace
         main = try c.decodeIfPresent(Endpoint.self, forKey: .main) ?? Endpoint()
+        defaultCardModel = try c.decodeIfPresent(CardModel.self, forKey: .defaultCardModel) ?? .luna
         profiles = try c.decodeIfPresent([ModelProfile].self, forKey: .profiles) ?? []
         activeProfileID = try c.decodeIfPresent(String.self, forKey: .activeProfileID) ?? "default"
         preferredModelProfiles = try c.decodeIfPresent([String: String].self, forKey: .preferredModelProfiles) ?? [:]
@@ -198,6 +200,7 @@ extension AppSettings {
         activeProfileID = draft.activeProfileID
         preferredModelProfiles = draft.preferredModelProfiles
         main = draft.main
+        defaultCardModel = draft.defaultCardModel
         fast = draft.fast
         fastCredentialID = draft.fastCredentialID
         fastProtocol = draft.fastProtocol

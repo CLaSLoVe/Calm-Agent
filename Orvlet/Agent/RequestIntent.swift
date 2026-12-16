@@ -286,6 +286,7 @@ struct RequestIntent: Codable {
 
         func allows(_ tool: String) -> Bool {
             if tool == "calendar_create" { return isCalendar }
+            if tool == "calendar_events" { return isCalendar || kind == .general }
             if tool == "timer_start" { return isTimer }
             if isNative { return tool == "finish" }
             if route == .local {

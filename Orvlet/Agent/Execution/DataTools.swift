@@ -189,7 +189,9 @@ extension AgentController {
             freshSourceLoaded = true
             recovery.sourceSucceeded(partialFailures:mistakes)
             return ["documents":values]
-        case "inspect_results": return inspectResults(input)
+        case "inspect_results":
+            if input["objectsFor"] != nil { return try await inspectCardObjects(input) }
+            return inspectResults(input)
         case "present_results": return try await presentResults(input)
         case "operate_result": return try await operateResult(input)
         case "build_data_tool":

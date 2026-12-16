@@ -5,14 +5,16 @@ import Foundation
 enum ResultTools {
     static let inspectSchema = ToolSchema.function("inspect_results",
         "Discover saved projects, including closed views. Select by the human request and context. Ask if ambiguous. No project is run or displayed. For public readings request valuesFor with the exact result IDs.",
-        ["offset":["type":"integer","minimum":0,"description":"Page through retained results in groups of 12."],
+        ["objectsFor":["type":"string","description":"For a local edit of the current selection, pass the exact open view ID. Returns object handles and geometry or text offsets only. Use operate_result on that version."],
+         "offset":["type":"integer","minimum":0,"description":"Page through retained results in groups of 12."],
          "valuesFor":["type":"array","items":["type":"string"],"maxItems":12,"description":"Return just these results with their public fields."] as [String:Any]], required:[])
 
     static let operationSchema = ToolSchema.function("operate_result",
         "Invoke an operation registered on a retained result. This works whether or not a card is visible. Use only the listed operation ID and changed inputs; the host keeps other inputs and updates every referencing view.",
         ["result":["type":"string"], "action":["type":"string"],
+         "object":["type":"string","description":"Single-use handle from objectsFor. Use the returned result and action. String fields: replace(text) at selection, transform(code) on selected text only (local JS body reads input.text and returns {state:{text:...}}, no network), select(start,end) in UTF-16, setRegion(x,y,width,height) absolute integers, undo/redo without fields. Reinspect after changes."],
          "resolution":["type":"string","description":"When the inspected revision changed, review the new observation. Pass its offered resolution only to apply the same operation to that version."],
-         "view":["type":"string","description":"For a workflow reading attachments, select the exact owning view returned by inspect_results."],
+         "view":["type":"string","description":"For a reviewed field workflow or host action, select the exact open view from inspect_results and supply the intended fields. This requires fresh consent. File inputs remain in their original card."],
          "fields":["type":"object","additionalProperties":["type":"string"]],
          "complete":["type":"boolean"]], required:["result","action"])
     static let schema = ToolSchema.function("present_results",
@@ -39,13 +41,14 @@ extension AgentController {
     }
     func presentationDestination() -> UUID? {
         guard let id = resolvedResultView else { return nil }
-        if let view = model.work.view(id), view.layout == .single, model.work.artifact(view.selected)?.native != nil { return nil }
+        if let view = model.work.view(id), view.layout == .single, let native = model.work.artifact(view.selected)?.native,
+           !(native.isFileCollection && native.id == id) { return nil }
         return id
     }
     private func auxiliaryViews() -> Set<UUID> {
         var hidden = Set<UUID>()
         if let id = resolvedResultView, let view = model.work.view(id), view.layout == .single,
-            model.work.artifact(view.selected)?.native != nil { hidden.insert(id) }
+            model.work.artifact(view.selected)?.native != nil, presentationDestination() == nil { hidden.insert(id) }
         if let run = RequestRun.current, let page = run.context?.browserResourceID,
             !run.initialResources.contains(page),
             let resource = model.sideTasks.first(where:{ $0.id == page }), !resource.isMediaTask {
@@ -79,6 +82,7 @@ extension AgentController {
                  guard !JevRequestTriage.containsSensitiveText(action.id) else { return nil }
                  var entry = ["id":action.id,"kind":action.kind.rawValue]
                  if action.kind == .runtime, let operation = action.operation { entry["operation"] = operation }
+                 if action.requiresInteraction { entry["access"] = "review current view and fields" }
                  return entry
              },
              "views":views.map { view -> [String:Any] in
@@ -155,6 +159,7 @@ extension AgentController {
     }
 
     func operateResult(_ input: [String:Any]) async throws -> [String:Any] {
+        if input["object"] != nil { return try await operateCardObject(input) }
         guard let raw = input["result"] as? String, let id = UUID(uuidString: raw),
             let action = input["action"] as? String, let artifact = model.work.artifact(id),
             let operation = artifact.definition.actions.first(where: { $0.id == action }) else {
@@ -178,38 +183,27 @@ extension AgentController {
         } else if input["resolution"] != nil {
             throw ToolArgumentError(path:"$.resolution",issue:"Inspect this object in the current request before resolving a change.")
         }
-        if let source = model.activeRequest?.submittedTaskID, let view = model.work.view(source),
-           !view.artifacts.contains(id), artifact.native == nil {
-            guard executionLedger.observedRevisions[id] == artifact.revision, operation.kind == .code,
-                  operation.folder == nil, artifact.definition.privateState != true else {
-                throw ToolArgumentError(path:"$.result",issue:"Inspect the target and select a public local action before cross-project use.")
-            }
-            let sourceVersion = view.selected
-            let revision = steeringRevision
-            let review = OperationReview("Project",impact:.external,target:id.uuidString,operation:action,
-                payload:try JSONEncoder().encode(fields),version:source.uuidString + String(artifact.revision))
-            try await review.authorize(model,alert:{
-                let prompt = NSAlert()
-                prompt.messageText = "Run " + action + " in " + artifact.title + "?"
-                prompt.informativeText = view.title + " → " + artifact.title + "\n" + JSONText.encode(fields)
-                prompt.addButton(withTitle:"Cancel")
-                prompt.addButton(withTitle:"Allow Once")
-                return prompt
-            },current:{
-                self.steeringRevision == revision && self.model.work.view(source)?.selected == sourceVersion
-                    && self.model.work.artifact(id)?.revision == artifact.revision
-            })
-        }
-        if operation.workflow?.usesModel == true {
-            throw ToolArgumentError(path:"$.action",issue:"Only the user can send this input from the card.")
-        }
-        var owner: UUID?
-        if let recipe = operation.workflow, recipe.source != .field {
+        let source = model.activeRequest?.submittedTaskID.flatMap { model.work.view($0) }
+        let crossProject = source.map { !$0.artifacts.contains(id) && artifact.native == nil } ?? false
+        let reviewed = operation.requiresInteraction || crossProject
+        var owner:UUID?
+        if operation.requiresInteraction || (operation.workflow != nil && operation.workflow?.source != .field) {
             guard let rawView = input["view"] as? String, let viewID = UUID(uuidString:rawView),
                   let view = model.work.view(viewID), view.selected == id, view.closed != true else {
-                throw ToolArgumentError(path:"$.view",issue:"select the exact open view holding the input attachments")
+                throw ToolArgumentError(path:"$.view",issue:"Select the exact open view holding this operation.")
             }
             owner = viewID
+        }
+        var transfer:ProjectTransfer?
+        if reviewed {
+            guard executionLedger.observedRevisions[id] == artifact.revision, hasHumanInstruction else {
+                throw ToolArgumentError(path:"$.result",issue:"Inspect the current project and bind the requested action before transferring data.")
+            }
+            let revision = steeringRevision, ledger = executionLedger
+            transfer = try await ProjectTransfer.authorize(model:model,source:source,target:artifact,owner:owner,
+                action:operation,fields:fields,origin:source?.title ?? "Ferrila",current:{
+                    self.steeringRevision == revision && self.executionLedger === ledger && self.hasHumanInstruction
+                })
         }
         if let native = artifact.native, native.isMediaTask {
             guard let media = native.mediaActions[action] else {
@@ -222,7 +216,7 @@ extension AgentController {
             }
             ToolExecutionScope.current?.effectStarted = true
             try await model.performMusicControl(native.id, operation: media, requestedAt: requestStartedAt)
-        } else if try await model.checkedWorkOperation(id, action: action, fields: fields, owner: owner) == nil {
+        } else if try await model.checkedWorkOperation(id, action: action, fields: fields, owner: owner, transfer:transfer) == nil {
             return ["accepted":true,"result":raw,"status":"Handed off"]
         }
         try Task.checkCancellation()

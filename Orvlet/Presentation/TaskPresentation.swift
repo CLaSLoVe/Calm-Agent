@@ -144,7 +144,6 @@ extension AppModel {
             sideTasks[i].prefersSource = preferred
         }
         let display = pointerDisplay
-        if let display { onPresentTask?(display) }
         switch presentationMemory.firstLocation(for: task, request: request, nextUse: nextUse) {
         case .capsule:
             onShow?()

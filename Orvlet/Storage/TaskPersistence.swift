@@ -46,7 +46,7 @@ extension WorkRepository {
     }
 
     func isNativeOwner(_ task: SideTask) -> Bool {
-        guard [.timer, .calendar, .web].contains(task.kind) else { return false }
+        guard [.timer, .calendar, .web].contains(task.kind) || task.isFileCollection else { return false }
         guard let view = view(task.id), let resource = artifact(view.selected)?.native else { return true }
         return resource.id == task.id
     }

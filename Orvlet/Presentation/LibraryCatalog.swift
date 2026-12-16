@@ -13,6 +13,7 @@ struct CardTrashCountdown: Equatable {
     let requestID = UUID()
     let requested = Date()
     let presentation: Presentation
+    let scope: String
     // A reserved row is already undoable, but the clock starts only on arrival.
     var deadline: Date?
 }
@@ -139,6 +140,53 @@ extension AppModel {
         !ids.contains(where: isFavoriteCard)
     }
 
+    func trashReview(_ ids:Set<UUID>) -> OperationReview {
+        func interrupts(_ id:UUID) -> Bool {
+            if runOwning(id) != nil || work.view(id)?.artifacts.contains(where:{
+                workJobs[$0] != nil || journalQueue[$0] != nil
+            }) == true { return true }
+            if pendingRoutingRequests.contains(where:{ $0.taskID == id }) || queuedTaskRequests.contains(where:{ $0.taskID == id }) { return true }
+            guard let task = sideTasks.first(where:{ $0.id == id }) else { return false }
+            switch taskActivity(task) {
+            case .working, .queued: return true
+            default: return task.playing || task.kind == .timer && !task.finished && task.deadline != nil
+            }
+        }
+        let running = ids.filter(interrupts)
+        let permanent = !ids.isDisjoint(with:InstalledProject.ids)
+        let versions = ids.map { id in
+            let items = work.view(id)?.artifacts.map { "\($0)/\(work.artifact($0)?.revision ?? -1)" } ?? []
+            return "\(id)/\(running.contains(id))/" + items.joined(separator:",")
+        }.sorted()
+        return OperationReview("Cards",impact:permanent || !running.isEmpty ? .sensitive : .boundLocal,
+            target:ids.map(\.uuidString).sorted().joined(separator:","),operation:permanent ? "delete" : "trash",
+            version:versions.joined(separator:";") + (preferences.string(forKey:OperationReview.epochKey) ?? ""))
+    }
+
+    func trashWarning(_ ids:Set<UUID>) -> String {
+        if !ids.isDisjoint(with:InstalledProject.ids) { return builtInRemovalWarning }
+        if trashReview(ids).impact == .sensitive {
+            return userText("进行中的操作将停止。卡片可从回收站恢复。","Any work in progress will stop. You can restore the cards from Trash.")
+        }
+        return userText("卡片可从回收站恢复。","You can restore the cards from Trash.")
+    }
+
+    // Command, keyboard and drag paths have no surrounding confirmation view.
+    func authorizeTrash(_ ids:Set<UUID>, scope:String) async throws {
+        let review = trashReview(ids)
+        guard permitsCardDeletion(ids), review.scope == scope, ids.isDisjoint(with:InstalledProject.ids) else { throw CancellationError() }
+        if review.policy(preferences) == .direct { return }
+        try await review.authorize(self,alert:{
+            let dialog = NSAlert()
+            dialog.messageText = self.userText("移入回收站？","Move to Trash?")
+            let names = self.libraryItems.filter { ids.contains($0.id) }.map(\.title).joined(separator:", ")
+            dialog.informativeText = names + "\n" + self.trashWarning(ids)
+            dialog.addButton(withTitle:self.userText("取消","Cancel"))
+            dialog.addButton(withTitle:self.userText("移入回收站","Move to Trash"))
+            return dialog
+        },current:{ self.permitsCardDeletion(ids) && self.trashReview(ids).scope == scope })
+    }
+
     func favoriteLibraryCards(_ ids: Set<UUID>, _ value: Bool) {
         for item in libraryItems where ids.contains(item.id) && !item.trashed {
             libraryMetadata[item.id, default: LibraryRecord()].favorite = value
@@ -262,7 +310,7 @@ extension AppModel {
         } else if ambientTasks.contains(where: { $0.id == id }) || (taskShelfVisible && quickTasks.contains(where: { $0.id == id })) {
             presentation = .row
         } else { return }
-        let countdown = CardTrashCountdown(owner: owner, presentation: presentation)
+        let countdown = CardTrashCountdown(owner: owner, presentation: presentation, scope:trashReview([owner]).scope)
         pendingCardTrash[id] = countdown
         let arrived: () -> Void = { [weak self] in
             self?.startTrashCountdown(id, for: countdown)
@@ -297,6 +345,7 @@ extension AppModel {
             do { try await Task.sleep(for: .seconds(3)) } catch { return }
             guard let self, pendingCardTrash[id] == countdown else { return }
             if capsuleOwner(id) == owner, listedTasks.contains(where: { $0.id == owner && !$0.hidden }),
+               (try? await authorizeTrash([owner],scope:countdown.scope)) != nil, pendingCardTrash[id] == countdown,
                await trashLibraryCards([owner], offerUndo: false).contains(owner) {
                 pendingCardTrash[id] = nil
                 onResize?(windowSize)
@@ -354,8 +403,13 @@ extension AppModel {
             for id in installed { forgetLibraryCard(id) }
             objectWillChange.send()
         }
-        let requested = selected.subtracting(installed)
-        guard !requested.isEmpty else { return installed }
+        let moved = await moveCardsToTrash(selected.subtracting(installed),offerUndo:offerUndo)
+        return moved.union(installed)
+    }
+
+    @discardableResult
+    func moveCardsToTrash(_ requested:Set<UUID>, offerUndo:Bool = true) async -> Set<UUID> {
+        guard !requested.isEmpty, permitsCardDeletion(requested), requested.isDisjoint(with:InstalledProject.ids) else { return [] }
         for id in requested where libraryQuickTask(id) != nil { rememberLibraryCard(id) }
         await deleteHistoryTasks(requested)
         let deleted = requested.filter { work.snapshot.trash?[$0] != nil }
@@ -365,7 +419,7 @@ extension AppModel {
                 showLibraryUndo(deleted)
             }
         }
-        return deleted.union(installed)
+        return deleted
     }
 
     func restoreLibraryCards(_ ids: Set<UUID>) {

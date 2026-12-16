@@ -4,7 +4,7 @@
 
 **默认行为与授权。** 首次启动可集中启用日常权限，也可跳过。启用后，按你的指令打开应用、切换前台和调整窗口无需逐次确认。授权在重启后保留，可在 Data → 功能与权限 或系统设置中撤销。Computer Use 默认关闭，单独开启后仍会在接管前征求确认。配置模型后，后台预测、排序、记忆整理都可能产生 API 费用。请避免输入机密信息，并查看服务商的数据保留政策。Data → 功能与权限 可管理云端补全和本机 Agent 连接。当前 WebKit 版已暂停跨应用选区读取和选区预判。旧设置和授权保留在本机，暂停期间不生效。
 
-**模型会收到什么？** 处理自然语言请求或生成界面时，Ferrila 会将相关请求、对话、任务状态、生成的代码和所需的网页内容发送给你在设置中选择的模型服务。内容可能包括网页标题、地址、文字和操作按钮；开启视觉输入并使用截图时，也可能包含网页截图。macOS 版会把相关的自定义提示词正文发给所选主模型。清除 Agent 记忆会保留这些文件。请留意所使用模型服务的隐私政策。
+**模型会收到什么？** 处理自然语言请求或生成界面时，Ferrila 会将相关请求、对话、任务状态、生成的代码和所需的网页内容发送给你在设置中选择的模型服务。内容可能包括网页标题、地址、文字和操作按钮；WebKit 版启用视觉输入后，发送任务网页截图前会显示图片和接收模型。确认的图片只用于下一轮判断。macOS 版会把相关的自定义提示词正文发给所选主模型。清除 Agent 记忆会保留这些文件。请留意所使用模型服务的隐私政策。
 
 **卡片何时调用模型？** 创建或修改带模型步骤的卡片时，宿主会用合成输入验证接口。点击卡片上标明发送给 AI 的按钮，才会把该步骤的文字、重新编码的图片或前一步结果发送给当前主模型。验证和运行都可能产生费用。发送前请移除敏感内容。详见[卡片模型接口](docs/card-model.zh-CN.md)。
 
@@ -16,7 +16,11 @@
 
 **搜索和下载会发送什么？** 网页搜索默认把经过筛查的公开查询发给 Exa，图片搜索默认使用 Openverse。可以在高级设置中选择其他服务，自己的密钥按模型密钥的方式保存在本机。打开结果和下载文件会单独联系相应的来源。Auto Review 对普通公开读取和已授权范围直接放行。需要判断可逆窗口操作或在选定目录内创建空目录时，可向已配置的决策服务发送经过筛查的指令、动作和目标名称。未授权的外部写入和未知效果需要你确认。你可以在高级设置撤销记住的具体请求，或改用 Ask Every Time。公开依赖按摘要缓存。项目文件及输入在运行时单独暂存，项目可在自己的界面里读取本次输出。
 
-**怎样接入扩展？** 自行添加的 MCP 服务支持本机回环 HTTP 或公开 HTTPS。Ferrila 可向配置的地址请求能力清单。经筛查的能力名称、描述和参数结构可交给模型。首次执行前会显示服务地址、操作名和参数。可以仅允许一次，或记住这项具体请求。更改服务、操作、参数或工具结构需要重新批准。删除服务会撤销相应授权。服务自身的访问权限由其运行环境决定。模型可收到经筛查的文本和结构化结果。请只配置可信服务，不要向其提交敏感内容。
+**WebKit 版怎样组合工具？** Agent、卡片和本地程序可向宿主请求工具。程序能使用指定输入、前一步的结果或临时文件引用。卡片预览使用虚构数据。涉及服务调用的按钮须由你触发。宿主会在发送动态数据前展示目标和内容，服务返回的文件可逐次确认转发，明确保留在本机的文件无法由此发送。请在允许前检查来源、目的地和参数。凭据由宿主按注册的地址、端口、路径及方法添加。
+
+**本机服务可以看到什么？** 你允许的请求可发往本机回环地址的指定端口。公开服务使用 HTTPS。每次授权可以包括按指定条件、间隔和时长查询状态。撤销权限或停止任务会阻止后续查询。已经发出的操作可能仍在服务端执行。文件可保存到你选择的目录，写入后由宿主回读核对。
+
+**怎样接入扩展？** 自行添加的 MCP 服务支持本机回环 HTTP 或公开 HTTPS。Ferrila 可向配置的地址请求能力清单。经筛查的能力名称、描述和参数结构可交给模型。首次执行前会显示服务地址、操作名和参数。可以仅允许一次，或记住这项具体请求。更改服务、操作、参数或工具结构需要重新批准。删除服务会撤销相应授权。服务自身的访问权限由其运行环境决定。模型可收到经筛查的文本、结构化结果和文件引用。WebKit 版读取服务返回的资源链接时会单独确认，并交由原服务读取。请只配置可信服务，不要向其提交敏感内容。
 
 **本机编程会发送哪些信息？** Ferrila 默认使用已配置的模型规划任务。在支持的 Mac 上，模型生成的 Python 程序在独立临时目录里运行，可使用随包标准库和项目固定的依赖，不能直接联网、启动子进程或读取个人目录。未使用附件时，模型可收到经过敏感信息筛查的有限控制台输出。程序一旦获得本次提交附件的只读副本，后续控制台内容便不再发送。任务也可以在同一隔离目录逐步运行系统命令。已保存的本地程序按下按钮时读取当前输入和附件副本，原文件名只传给本机程序。执行状态、模型指定的交付文件名和通过的检查说明可用于验收。已交付文件保存在本机。拖出会产生临时副本，运行中的应用会在十分钟后尝试清理。
 
@@ -40,7 +44,7 @@
 
 **公开数据查询。** 刷新数据卡时，Ferrila 可以直接请求公开 HTTPS 接口。查询地址会发给数据源，字段、计算输入和结果随任务保存在本机。
 
-**网页和日历呢？** 原网页会正常联网并使用 Cookie。用户安装的扩展可按获准的权限读取网页和联网。内置 Chromium 默认使用临时会话，退出后清除该会话的网站登录。主动开启“记住网站登录”后，Chromium 才使用受 macOS 钥匙串保护的持久配置。广告过滤不能阻止所有追踪。首次设置时可申请日历自动化和日历完整访问，用于检查重复、创建并核对日程。日常使用只检查权限，关闭结果卡片不会删除事件。
+**网页和日历呢？** 原网页会正常联网并使用 Cookie。用户安装的扩展可按获准的权限读取网页和联网。内置 Chromium 默认使用临时会话，退出后清除该会话的网站登录。主动开启“记住网站登录”后，Chromium 才使用受 macOS 钥匙串保护的持久配置。广告过滤不能阻止所有追踪。首次设置时可申请日历自动化和日历完整访问，用于检查重复、创建并核对日程。WebKit 版可以在你确认后查询指定时间段的日程、修改或删除选中的单次日程。修改有参与者的日程可能通知对方。关闭结果卡片不会删除事件。
 
 **故障诊断保存什么？** 本机最多保留 600 条诊断事件，包括请求阶段、耗时、错误类别、模型与服务主机名、用量及任务标识。可在 General → Advanced 复制，分享前请检查内容。它们不包含对话内容、网页地址、生成代码、输入值或密钥。
 
@@ -52,7 +56,7 @@
 
 **Defaults and permissions.** First-run setup is optional. Everyday permissions let Ferrila open, switch and arrange apps on request without repeated prompts. Grants survive restarts and can be revoked in Data → Features & Permissions or System Settings. Computer Use is off by default and still requires approval before takeover. With a configured model, background prediction, ranking and summarization may incur API fees. Avoid confidential input and review provider retention policies. Data → Features & Permissions manages cloud completion and local agent connections. Cross-app selection capture and selection prefetch are paused in the WebKit app. Previous preferences and grants remain stored locally and inactive.
 
-**What reaches the model?** Natural-language assistance and interface generation send relevant requests, conversation, task state, generated code, and necessary page content to the model provider you choose in Settings. This may include page titles, URLs, text, and controls. With visual input enabled, requested webpage screenshots may also be sent. On macOS, relevant custom prompt text goes to the selected main model. Clearing agent memory leaves your prompt files in place. Review your provider's privacy policy.
+**What reaches the model?** Natural-language assistance and interface generation send relevant requests, conversation, task state, generated code, and necessary page content to the model provider you choose in Settings. This may include page titles, URLs, text, and controls. In the WebKit app with vision enabled, you can review a task page image and its recipient before sending it for the next model decision. On macOS, relevant custom prompt text goes to the selected main model. Clearing agent memory leaves your prompt files in place. Review your provider's privacy policy.
 
 **When do cards call a model?** The host checks AI workflows with synthetic inputs during creation or revision. Pressing a card’s AI send button sends that step’s text, re-encoded images or preceding result to the configured main model. Validation and use may incur charges. Remove sensitive content before sending.
 
@@ -64,7 +68,11 @@
 
 **What do searches send?** Screened public queries go to Exa for web search and Openverse for images by default. You can configure alternatives in Advanced settings. Keys use the same local storage as model credentials. Opening and downloading results separately contacts their sources. Auto Review allows ordinary public reads and scoped grants. For reversible window changes and empty folder creation inside a selected workspace, it may send a screened request, target name and action to the configured decision service. Unapproved external writes and unknown effects need confirmation. Revoke remembered requests or select Ask Every Time in Advanced settings. Public dependencies are cached by digest. Programs receive isolated inputs. The active project can display its own output.
 
-**How do extensions work?** Ferrila can discover operations on manually registered loopback HTTP and public HTTPS services and send screened names, descriptions and parameter schemas to the model. You can approve once or remember the exact endpoint, operation, schema and arguments for that registration. Removing the service revokes its grants. Services operate with their own permissions. The model can receive screened text and structured results. Only register trusted services and keep sensitive content out of arguments and responses.
+**How can tools work together in WebKit?** The agent, cards and local programs can request tools through Ferrila. They can refer to selected inputs, prior results and temporary files. Card checks use fictional data. Service actions on saved cards require a user gesture. Ferrila shows the destination and parameters before sending dynamic data. Each transfer of a service file needs separate approval. Local-only files stay on this Mac. Check the source, destination and arguments before allowing a transfer. Ferrila applies stored credentials only within the registered address, port, path and method.
+
+**What reaches a local service?** Approved requests can go to an explicit port on the loopback interface. Public services use HTTPS. A review can cover repeated status checks with a specified condition, interval and duration. Revocation or cancellation stops subsequent checks. Operations already sent may continue on the service. Ferrila reads back files it saves to the folder you select.
+
+**How do extensions work?** Ferrila can discover operations on manually registered loopback HTTP and public HTTPS services and send screened names, descriptions and parameter schemas to the model. You can approve once or remember the exact endpoint, operation, schema and arguments for that registration. Removing the service revokes its grants. Services operate with their own permissions. The model can receive screened text, structured results and file references. In WebKit, reading a resource link requires separate approval and uses the original service. Only register trusted services and keep sensitive content out of arguments and responses.
 
 **What does local programming share?** Ferrila uses the configured model by default. On supported Macs, generated Python programs run in a temporary workspace with the bundled standard library, pinned project dependencies and no direct network, child processes or personal directory access. The model can receive limited, screened console output until the program gets read-only copies of submitted attachments. Console output then stays local for the remainder of that workspace. System commands can share that isolated workspace. Saved local programs receive the current inputs and read-only copies of files with their original names on button clicks. Review can use execution status, model-specified output names and descriptions of passed checks. Delivered files stay on this Mac. Dragging out creates a temporary copy that the running app attempts to clean up after ten minutes.
 
@@ -90,14 +98,10 @@ Choose **Review memory** under Local data in Settings to inspect or forget indiv
 
 **Public data.** Refreshing a data card can send its query URL directly to a public HTTPS API. Ferrila saves field mappings, calculation inputs and results locally with the task.
 
-**What about websites and Calendar?** Original webpages make their own network requests and use cookies. User-installed extensions can read pages and contact services as their permissions allow. Built-in Chromium uses a guest session by default and discards its website logins on quit. Enabling **Remember website logins** selects a persistent Chromium profile protected by macOS Keychain. Ad filtering does not block all tracking. Ferrila can request Calendar automation and full calendar access during setup to check for duplicates, create and verify requested events. It silently checks both permissions before use; closing a result card does not delete the event.
+**What about websites and Calendar?** Original webpages make their own network requests and use cookies. User-installed extensions can read pages and contact services as their permissions allow. Built-in Chromium uses a guest session by default and discards its website logins on quit. Enabling **Remember website logins** selects a persistent Chromium profile protected by macOS Keychain. Ad filtering does not block all tracking. Ferrila can request Calendar automation and full calendar access during setup to check for duplicates, create and verify requested events. In WebKit, you can confirm a query for a date range, or review an update or deletion of a selected occurrence. Attendees may be notified. Closing a result card leaves the event in place.
 
 **What do diagnostics store?** Up to 600 diagnostic events stay on this Mac. They can include stages, timings, error categories, model and service host names, usage and task identifiers. Review them before sharing a copy from General → Advanced. They contain no conversation text, page URLs, generated code, input values or keys.
 
 **What do optional connections allow?** Local connections are off by default. When enabled and connected to a local agent, supported operations can read pages, query history, and control tasks. Connect only trusted clients and do not share pairing codes.
 
 Settings has separate actions to clear conversations and recent pages. Conversation text not saved by older versions cannot be recovered. Disable local connections in Data → Features & Permissions and session restoration in General → Advanced. Closing a task releases its live page but does not erase all history or website data. The agent memory reset leaves browser caches and user-installed extensions in place.
-
-## Public data APIs
-
-Structured queries can read public HTTPS JSON APIs directly, without opening a browser. Requests carry the query URL, not model credentials, browser cookies or custom authorization headers. The selected source URL, field mappings, calculation inputs/code and extracted results are saved with the task so Refresh can fetch and recompute without another model call. Cards distinguish the source publication date from the retrieval time; an unavailable refresh preserves and labels the previous result. No API key is bundled for these public data sources. API responses are treated as untrusted data.

@@ -7,6 +7,7 @@ struct WorkGoal: Codable, Identifiable {
     var request: String
     var taskID: UUID?
     var status: Status = .running
+    var waitingFor: UUID?
     var results: [UUID] = []
     var checkpoint: DeliveryCheckpoint?
 }
@@ -61,6 +62,7 @@ struct WorkArtifact: Codable, Identifiable {
     }
     var protectedInputs: [String:String]?
     var workflowOutput: LocalAttachment?
+    var cardModel: CardModel?
     var cardHistory: [CardTurn]?
     var contextTurnCount: Int?
     var displayHistory: [CardTurn]? {
@@ -74,6 +76,7 @@ struct WorkArtifact: Codable, Identifiable {
     }
 
     mutating func inheritHistory(from prior: WorkArtifact) {
+        if id == prior.id { cardModel = prior.cardModel }
         cardHistory = prior.cardHistory
         let current = definition.actions.compactMap(\.workflow).first
         let old = prior.definition.actions.compactMap(\.workflow).first
@@ -91,6 +94,7 @@ struct WorkArtifact: Codable, Identifiable {
     var checked = Date()
     var status = "Ready"
     var issue: String?
+    var modelFailure: CardModelFailure.Diagnosis?
     var runtimeIssue: String?
     var journalHistory: JournalHistory?
     var runtimeState: TaskRuntimeState?
@@ -484,6 +488,7 @@ final class WorkRepository {
                       return actual.revision == expected.revision && actual.values == published &&
                           actual.editableValues == expected.editableValues &&
                           actual.title == expected.title && same(actual.file, expected.file) &&
+                          actual.native?.gallery == expected.native?.gallery &&
                           same(actual.definition,expected.definition) && stored.designs[id] != nil && same(stored.designs[id],snapshot.designs[id])
                   }) else { throw EffectUnconfirmed() }
         }
@@ -491,6 +496,7 @@ final class WorkRepository {
     func begin(goalID: UUID, runID: UUID, request: String) {
         if snapshot.goals[goalID] == nil { snapshot.goals[goalID] = WorkGoal(id: goalID, request: request) }
         snapshot.goals[goalID]?.status = .running
+        snapshot.goals[goalID]?.waitingFor = nil
         snapshot.attempts[runID] = WorkAttempt(id: runID, goalID: goalID)
         save()
     }
@@ -598,11 +604,24 @@ final class WorkRepository {
     func record(runID: UUID, operation: String) {
         snapshot.attempts[runID]?.operations.append(operation)
     }
-    func finish(goalID: UUID, runID: UUID, status: WorkGoal.Status, taskID: UUID?) {
+    func finish(goalID: UUID, runID: UUID, status: WorkGoal.Status, taskID: UUID?, waitingFor question: UUID? = nil) {
         snapshot.goals[goalID]?.taskID = taskID
         snapshot.attempts[runID]?.finished = Date()
         snapshot.goals[goalID]?.status = status
+        snapshot.goals[goalID]?.waitingFor = status == .waiting ? question : nil
         save()
+    }
+
+    // Waiting for a reply is different from waiting for an unconfirmed external effect.
+    func stopWaitingForReply(_ question: UUID, owner: UUID) throws -> Bool {
+        guard let goal = snapshot.goals.values.first(where: {
+            $0.status == .waiting && $0.taskID == owner && $0.waitingFor == question
+        }) else { return false }
+        try commit {
+            snapshot.goals[goal.id]?.status = .stopped
+            snapshot.goals[goal.id]?.waitingFor = nil
+        }
+        return true
     }
     @discardableResult
     func retain(title: String, values: [String: String], definition: WorkDefinition, design: WorkDesign,
@@ -938,6 +957,18 @@ final class WorkRepository {
         return current.revision
     }
 
+    func publishCollection(_ task: SideTask, goalID: UUID?) throws -> WorkView {
+        try commit(publishing:true) {
+            guard task.isFileCollection else { throw PipelineFailure.targetUnavailable }
+            let id = syncNative(task,goalID:goalID)
+            guard let view = view(task.id), view.selected == id, view.layout == .single,
+                  view.closed != true, artifact(id)?.native?.gallery == task.gallery else {
+                throw PipelineFailure.targetUnavailable
+            }
+            return view
+        }
+    }
+
     func syncNative(_ task: SideTask, goalID: UUID?) -> UUID {
         let existing = snapshot.artifacts.values.first { $0.native?.id == task.id }
         let id = existing?.id ?? UUID()
@@ -954,6 +985,13 @@ final class WorkRepository {
         artifact.title = task.title
         artifact.values = task.state
         artifact.native = resource
+        if resource.isFileCollection {
+            artifact.definition.fileView = resource.gallery
+            if let existing, existing.native?.gallery != resource.gallery {
+                artifact.revision += 1
+                artifact.checked = Date()
+            }
+        }
         artifact.source = task.sourceURL
         artifact.status = task.status
         artifact.definition.actions = resource.allowedActions.subtracting(["expand","dismiss","source","calendar"]).sorted().map {

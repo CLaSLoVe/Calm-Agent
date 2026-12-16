@@ -8,7 +8,7 @@ struct InterfaceNeedsExecution: LocalizedError {
 extension AgentController {
     func reviseAndVerifyInterface(
         _ ticket: TaskRevisionLedger.Ticket, instruction: String, connection: ModelConnection,
-        key: String, revision: Int
+        key: String, revision: Int, editReply: String? = nil
     ) async throws -> String {
         func checkTarget() throws {
             try Task.checkCancellation()
@@ -23,9 +23,15 @@ extension AgentController {
         try checkTarget()
         if let view { try RequestRun.current?.confirmPresentation([view]) }
         taskSurfaceReady = true
-        let reply = model.userText("已更新界面。", "Updated the view.")
-        if let original, view?.selected == original { try verifyProject(original, reply) }
-        else { verifyOperation(reply) }
+        var reply = editReply ?? model.userText("已调整卡片布局，原有操作保持不变。", "Revised the layout and kept the existing controls.")
+        if model.lastCardFailure(ticket.taskID) != nil {
+            reply += "\n" + model.userText("尚未验证上次失败的操作。", "The failed operation has not been retested.")
+        }
+        if let original, view?.selected == original,
+           ToolExecutionScope.current?.deliveryEvidence != .effect || ToolExecutionScope.current?.deliveryTarget != nil {
+            try verifyProject(original, reply, cardEdit:true)
+        }
+        else { verifyOperation(reply, cardEdit:true) }
         if let run = RequestRun.current, run.editingCards.isEmpty { run.verifiedCardEdits.insert(ticket.taskID) }
         return reply
     }
@@ -71,7 +77,7 @@ extension AppModel {
         if let gallery = original.gallery {
             try await reviseGallery(id, current: gallery, instruction: instruction, ticket: ticket, connection: connection, key: key)
             recordTaskEvent(id, "gallery layout revised")
-            return nil
+            return original.isFileCollection ? work.view(id) : nil
         }
         let originalView = work.view(id)
         let originalRevision = originalView.flatMap { work.artifact($0.selected)?.revision }

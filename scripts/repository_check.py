@@ -14,9 +14,9 @@ from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
 REVIEWED_IMAGES = {
-    "docs/assets/ferrila-create.gif": "40f63af337859c3fbfbd9898b35361d85ad3e264a71dd21061fe1877d12e5e69",
-    "docs/assets/ferrila-refine.gif": "eff3f3c8fe2bd206e5ef4a460c7fb33913759f7cbf28ad729a02eb6264da3c90",
-    "docs/assets/ferrila-source.gif": "be6e0865910f0811a4d77daa3ae85777fdc90cadb997fa7948b0b9e999377c61",
+    "docs/assets/ferrila-create.gif": "16ae5ee52db7354e2eb4830b10502f7586c78a4df340b7df34aaf18c612ca980",
+    "docs/assets/ferrila-refine.gif": "d0c5c72df0be7b669ef2795ba7f0186600bc43782428319d8eb0445e4a7e2405",
+    "docs/assets/ferrila-source.gif": "fedfcc996bb7edf183232c9e7d7d20a273ab85587e04793cfd48b1205c61345f",
     "docs/brand/ferrila-banner.png": "ccbcfe28c5083ce35eadb59b482495ce429d2583aeda0c938e137de252609640",
     "Orvlet/Assets.xcassets/AppIcon.appiconset/icon_128x128@1x.png": "6df0d415bbff94240f77ac78516908cdb2a3ccbc30e05bfbbf6a74ae4c3ccc0a",
     "Orvlet/Assets.xcassets/AppIcon.appiconset/icon_128x128@2x.png": "72efe02614772bf341d4946922f46b4a9fe617b9cac8c948bce019ea99096d69",

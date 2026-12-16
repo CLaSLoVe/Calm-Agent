@@ -7,7 +7,9 @@ enum DialogueCheck {
     static func answerPreview(verify: (Bool, String) throws -> Void) async throws {
         let trial = FreshExperiment()
         let model = trial.model
-        let window = AnswerPreviewWindow(model: model)
+        let clipboard = NSPasteboard.withUniqueName()
+        defer { clipboard.releaseGlobally() }
+        let window = AnswerPreviewWindow(model: model, pasteboard: clipboard)
         defer { window.panel?.orderOut(nil); trial.finish() }
         let focus = BackgroundFocusCheck()
         model.settings.appearance = .light
@@ -92,8 +94,6 @@ enum DialogueCheck {
                    model.answerPreviewRows.count == 2 && model.command == "unsent draft" && model.composerMarked &&
                    model.dialogue?.choices.first?.title == "Work" && model.commandFocusRequest == focusRequest && !focus.tookFocus,
                    "A concurrent agent answer leaves the open answer, composition, and pending choice in place")
-        let clipboard = NSPasteboard.withUniqueName()
-        defer { clipboard.releaseGlobally() }
         try verify(model.copyAnswer(first.id, to: clipboard) && clipboard.string(forType: .string) == original &&
                    !model.unreadReplyIDs.contains(first.id) && model.latestUnreadReply?.taskID == secondThread,
                    "The older answer still copies in full and the new answer remains unread")
@@ -116,14 +116,15 @@ enum DialogueCheck {
         try press("answer-preview-open")
         try verify(model.conversationTaskID == firstThread && model.requestedReplyID == first.id,
                    "Open chat returns to the exact answer in its original conversation")
-        try press("answer-preview-close")
         try verify(model.answerPreviewRows.count == 1 && model.answerPreviewRows.first?.message.taskID == secondThread &&
                    model.unreadReplyIDs.contains(where: { id in model.messages.contains { $0.id == id && $0.taskID == secondThread } }),
-                   "Closing an answer keeps the other unread conversation accessible")
+                   "Open chat dismisses only the chosen preview and keeps the other conversation unread")
         try await Task.sleep(for: .milliseconds(70))
-        try press("answer-preview-close")
-        try verify(!panel.isVisible && model.messages.contains(where: { $0.id == first.id }),
-                   "Closing the answer panel leaves the original answer in history")
+        try press("answer-preview-copy")
+        try verify(!panel.isVisible && clipboard.string(forType:.string) == "Yeast produces carbon dioxide." &&
+                   model.messages.contains(where: { $0.id == first.id }) &&
+                   !model.messages.contains { $0.taskID == secondThread && model.unreadReplyIDs.contains($0.id) },
+                   "Compact Copy copies the full reply, acknowledges it and closes the last preview without deleting history")
         let owner = UUID()
         let previous = model.appendMessage("Draft 1",isUser:false,taskID:owner)
         model.presentAnswer(previous,owner:owner,display:nil)
@@ -145,7 +146,17 @@ enum DialogueCheck {
                    DebugHarness.accessibleElement("answer-preview-unread",in:host) != nil &&
                    model.copyAnswer(latest,to:clipboard) && clipboard.string(forType:.string) == "Draft 2",
                    "A newer answer in the same conversation signals fresh content and preserves the open text")
-        model.dismissAnswerPreview()
+        try press("answer-preview-copy")
+        try verify(clipboard.string(forType:.string) == "Draft 2" && model.answerPreviewRows.first?.message.id == next &&
+                   model.answerPreview.page == .compact && model.unreadReplyIDs.contains(next),
+                   "Expanded Copy retires that reply without consuming a newer answer from the same thread")
+        try await Task.sleep(for:.milliseconds(90))
+        model.settings.reduceMotion = false
+        try press("answer-preview-open")
+        try await Task.sleep(for:.milliseconds(310))
+        try verify(!panel.isVisible && model.requestedReplyID == next && model.conversationTaskID == owner &&
+                   model.messages.contains(where: { $0.id == next }) && !focus.tookFocus,
+                   "Compact Follow up opens the exact message and fades out its preview without stealing focus")
     }
 
     // Fix the initial proposal so that the live decision under test is the user's reply.

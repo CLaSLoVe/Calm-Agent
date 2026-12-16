@@ -174,12 +174,42 @@ extension AppModel {
 
     func discardCommandPanel() {
         pendingNavigation = nil
+        do { try interruptDisplayedQuestion() }
+        catch {
+            lastActionError = userText("未能保存停止状态，请重试。","Could not save the stopped state. Try again.")
+            return
+        }
         if conversationTaskID == nil, !conversationHistoryVisible {
             do { try deleteAttachments(for: [commandAttachmentTarget ?? Self.globalAttachmentDraft]) }
             catch { attachmentIssue = (nil, error.localizedDescription); return }
         }
         command = ""
         selectChat(false)
+    }
+
+    // Only explicit dismissal retires this prompt. Parking the bar and switching
+    // conversations leave it available. Strategy choices have a live continuation
+    // handled by cancelDialogue().
+    private func interruptDisplayedQuestion() throws {
+        guard let id = displayedQuestionID, dialogue?.choices.first?.decision == nil,
+              let index = messages.firstIndex(where: { $0.id == id && !$0.isUser }),
+              let owner = messages[index].taskID, messages[index].replyChoices != nil,
+              messages[index].issueResolved != true else { return }
+        let stopped = try work.stopWaitingForReply(id, owner:owner)
+        if let run = commandRuns.first(where: { $0.pendingQuestionID == id && !$0.stopping }) {
+            cancelUserActivity(run.runID)
+        }
+        messages[index].issueResolved = true
+        if goalConversations.barQuestions[owner] == id { goalConversations.barQuestions[owner] = nil }
+        dismissReminder(id)
+        if feedback?.id == id { dismissFeedback() }
+        guard stopped, messages.last(where: { $0.taskID == owner && $0.issueSource == nil })?.id == id,
+              runOwning(owner) == nil, let row = sideTasks.firstIndex(where: { $0.id == owner }) else { return }
+        if sideTasks[row].conversationOnly == true || sideTasks[row].status == TaskActivity.needsInput.label {
+            sideTasks[row].status = TaskActivity.stopped.label
+        }
+        recordTaskOutcome(owner, .stopped, edit:taskActivityReceipts[owner]?.edit == true)
+        commitTaskChanges()
     }
 
     private func presentBar(restoreFocus: Bool) {
@@ -200,9 +230,23 @@ extension AppModel {
     {
         let mode: BarMode = newTask ? .newTask : conversation.map(BarMode.reply) ?? .automatic
         if value { pendingNavigation = nil }
-        if value, commandThinking && !(dialogue?.deciding == false && (history || conversation != nil)) {
+        // Until submission, the decision still uses this editor's text and source.
+        // Afterwards the run owns its message and the shortcut can reuse the bar.
+        if value, automatic, dialogue?.deciding == true {
+            pendingNavigation = .shortcut
+            return
+        }
+        if value, commandThinking && !(dialogue?.deciding == false && (automatic || history || conversation != nil)) {
             resumeParkedCommand(focus: true)
             return
+        }
+        if value, case .delivering(let message) = dialogue {
+            do { try detachSubmittedFiles(message) }
+            catch {
+                attachmentIssue = (commandAttachmentTarget, error.localizedDescription)
+                resumeParkedCommand(focus: true)
+                return
+            }
         }
         requestedReplyID = nil
         let browsingHistory = conversationHistoryVisible && conversationTaskID == nil
@@ -220,6 +264,7 @@ extension AppModel {
             return
         }
         let wasParked = commandParked
+        let reopening = value && automatic && commandThinking
         commandParked = false
         if case .delivering = dialogue {
             if pendingCommandUnedited { command = "" }
@@ -231,7 +276,7 @@ extension AppModel {
         voiceInput.cancel()
         composerMarked = false
         let switching = mode != barMode || history != browsingHistory
-        let opening = value && (!commandPanelVisible || switching)
+        let opening = value && (!commandPanelVisible || switching || reopening)
         let ownsDraft = !browsingHistory && (commandPanelVisible || wasParked || suspended != nil || !command.isEmpty)
         if ownsDraft && (switching || !value) {
             if commandAttachmentTarget != nil || !attachments(for:nil).isEmpty {

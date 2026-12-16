@@ -4,7 +4,180 @@ import UniformTypeIdentifiers
 
 @MainActor
 enum AttachmentCheck {
+    static func collectionEdits(live:Bool = false) async throws -> [String] {
+        let previous = Diagnostics.storage
+        let trial = FreshExperiment(), model = trial.model
+        let launcher = GoalProtocolCheck.launcher(model)
+        defer {
+            launcher.commandPanel?.orderOut(nil)
+            launcher.panel.orderOut(nil)
+            for id in model.detachedIDs { model.removePresentation(id) }
+            trial.finish()
+            Diagnostics.storage = previous
+        }
+        if !live {
+            model.settings.main = Endpoint(baseURL:"https://example.invalid/v1",model:"fixture")
+            model.settings.useFast = false
+        }
+        var card = SideTask(id:UUID(),kind:.result,title:"图片收藏")
+        card.attachmentCollection = true
+        card.collectionDesign = CollectionDesign(columns:2,tileHeight:110,showNames:true)
+        func sample(_ colors:[NSColor]) -> NSImage {
+            NSImage(size:NSSize(width:100,height:80),flipped:false) { _ in
+                for (i,color) in colors.enumerated() {
+                    color.setFill()
+                    NSRect(x:i*20,y:0,width:20,height:80).fill()
+                }
+                return true
+            }
+        }
+        let first:[NSColor] = [.systemOrange,.systemTeal,.systemIndigo,.systemPink,.systemGreen]
+        let second:[NSColor] = [.systemBlue,.systemYellow,.systemPurple,.systemBrown,.systemRed]
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.writeObjects([sample(first)])
+        // Existing installations stored standalone collections only on the task shelf.
+        model.preferences.set(try JSONEncoder().encode([card]),forKey:"sideTasks.v1")
+        model.loadSideTasks()
+        guard model.handleAttachmentPaste(from:board,to:card.id) else { throw PipelineFailure.presentation }
+        let original = model.attachments(for:card.id)
+        let draw = """
+        const bins=new Map();
+        for(let i=0;i<input.rgba.length;i+=4){
+          const key='#'+input.rgba.slice(i,i+3).map(x=>x.toString(16).padStart(2,'0')).join('');
+          bins.set(key,(bins.get(key)||0)+1);
+        }
+        [...bins].sort((a,b)=>b[1]-a[1]).slice(0,5).forEach(([c],i)=>rect(i*32,0,30,16,c));
+        """
+        func submit(_ request:String, on card:SideTask, source:String, code:String) async throws {
+            let id = card.id
+            let before = model.work.view(id)?.selected
+            let oldRevision = before.flatMap { model.work.artifact($0)?.revision }
+            model.openTaskConversation(id)
+            var resolutions = 0, calls = 0
+            if !live {
+                model.commandUnderstandingCheck = { _ in
+                    resolutions += 1
+                    if resolutions > 1 { return #"{"action":"show","target":"t0"}"# }
+                    return JSONText.encode(["action":"task","target":"t0","fileUse":"keep",
+                        "deliveries":[["result":request,"evidence":"project","target":"t0"]]])
+                }
+                let design = ["detail":["source":source,"height":16,"draw":code] as [String:Any]]
+                let args = JSONText.encode(["title":card.title,"fileView":design,"patch":true,"complete":true])
+                model.agent.completionOverride = { _ in
+                    calls += 1
+                    guard calls == 1 else { throw AppError.message("Unexpected extra call") }
+                    return ["tool_calls":[RequestStep(tool:"present_ui",arguments:args).call]]
+                }
+            }
+            try await GoalProtocolCheck.enter(request,model:model,launcher:launcher)
+            for run in model.commandRuns { await run.job?.value }
+            guard live || (resolutions == 1 && calls == 1), let before, model.work.view(id)?.selected == before,
+                  let oldRevision, model.work.artifact(before)?.revision == oldRevision+1,
+                  WorkRepository(defaults:model.preferences).artifact(before)?.definition.fileView?.detail?.source.rawValue == source,
+                  let receipt = model.messages.last?.receipt, model.work.snapshot.goals[receipt.goal]?.status == .completed else {
+                let events = model.preferences.array(forKey:"diagnostics.v1") as? [[String:Any]] ?? []
+                let trace = events.suffix(20).map { e in ["event","choice","category","name","fieldPath","reasonCode"].compactMap { e[$0] as? String }.joined(separator:" ") }
+                let last = model.messages.last?.text ?? ""
+                var reason = model.retryHint == nil ? String(last.prefix(240)) : "request retained for retry"
+                if case .notice(let notice,_) = model.dialogue { reason = String(notice.prefix(240)) }
+                throw AppError.message("Collection edit lost its target or failed. " + trace.joined(separator:", ") + " " + reason)
+            }
+        }
+        try await submit("在每张图片下面展示图片的5中主要颜色",on:card,source:"image",code:draw)
+        guard original.count == 1, model.attachments(for:card.id) == original, model.sideTasks.map(\.id) == [card.id],
+              let design = model.sideTasks.first?.gallery, let detail = design.detail else {
+            throw PipelineFailure.targetUnavailable
+        }
+        board.clearContents()
+        board.writeObjects([sample(second)])
+        guard model.handleAttachmentPaste(from:board,to:card.id), model.attachments(for:card.id).count == 2,
+              model.copyAttachment(original[0],to:board,target:card.id), NSImage(pasteboard:board) != nil else {
+            throw AppError.message("Paste or copy no longer works on an edited collection")
+        }
+        try await checkDetails(model,id:card.id,design:design,colors:[first,second],live:live)
+        var checks = ["A legacy collection keeps its identity and originals and displays five sampled colors below each existing and newly pasted image"]
+        if live { return checks }
+        let rearranged = try CollectionDesign.applying(["columns":1],to:design)
+        guard rearranged.columns == 1, rearranged.detail == detail,
+              try CollectionDesign.applying(["removeDetail":true],to:design) == card.gallery else {
+            throw AppError.message("Layout and per-file output cannot be edited independently")
+        }
+        let fixed = CollectionDetail(source:.image,height:16,draw:"rect(0,0,160,16,'accent')")
+        do {
+            try await fixed.check(worker:model.taskCode)
+            throw AppError.message("A constant drawing passed without consuming the submitted pixels")
+        } catch is ToolArgumentError {}
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".txt")
+        defer { try? FileManager.default.removeItem(at:file) }
+        try "morning\nnoon\nnight".write(to:file,atomically:true,encoding:.utf8)
+        var notes = SideTask(id:UUID(),kind:.result,title:"随手记")
+        notes.attachmentCollection = true
+        model.sideTasks.append(notes)
+        model.commitTaskChanges()
+        guard model.handleAttachmentDrop([file],to:notes.id), let note = model.attachments(for:notes.id).first else {
+            throw PipelineFailure.targetUnavailable
+        }
+        try await submit("这些笔记有多长？把行数标在各自文件底下。",on:notes,source:"text",
+            code:#"text(0,13,String(input.text.split('\n').length),'ink',12)"#)
+        guard let counter = model.sideTasks.first(where:{ $0.id == notes.id })?.gallery?.detail,
+              try await counter.render(note,model:model).first?.label == "3",
+              model.sideTasks.first(where:{ $0.id == card.id })?.gallery?.detail == detail,
+              model.attachments(for:card.id).count == 2, !detail.accepts(note) else { throw PipelineFailure.presentation }
+        checks.append("A different collection displays actual line counts without changing the first project. Static substitute drawings fail.")
+        return checks
+    }
+
+    private static func checkDetails(_ model:AppModel, id:UUID, design:CollectionDesign, colors:[[NSColor]], live:Bool) async throws {
+        let panel = ShellPanel(contentRect:NSRect(x:-18000,y:-18000,width:350,height:286),
+                               styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        defer { panel.orderOut(nil) }
+        let host = NSHostingView(rootView:AttachmentCollectionView(model:model,id:id).frame(width:350,height:286)
+            .background(.white).environment(\.colorScheme,.light))
+        host.sizingOptions = []
+        panel.contentView = host
+        panel.orderBack(nil)
+        guard let h = design.detail?.height else { throw PipelineFailure.presentation }
+        let row = 8 + design.tileHeight + 4
+        let width = (326 - design.spacing)/2
+        let evidence = URL(fileURLWithPath:live ? "/tmp/orvlet-collection-live.png" : "/tmp/orvlet-collection.png")
+        for attempt in 1...24 {
+            try await Task.sleep(for:.milliseconds(100))
+            host.layoutSubtreeIfNeeded()
+            guard let rep = host.bitmapImageRepForCachingDisplay(in:host.bounds) else { throw PipelineFailure.presentation }
+            host.cacheDisplay(in:host.bounds,to:rep)
+            let success = colors.enumerated().allSatisfy { index, expected in
+                let origin = 12 + index * (width+design.spacing)
+                var seen = Set<Int>()
+                for y in stride(from:row+2,to:row+h-1,by:3) {
+                    for x in stride(from:origin+2,to:origin+width-1,by:3) {
+                        guard let pixel = rep.colorAt(x:x*rep.pixelsWide/350,y:y*rep.pixelsHigh/286)?.usingColorSpace(.sRGB) else { continue }
+                        for (i, c) in expected.enumerated() {
+                            guard let e = c.usingColorSpace(.sRGB) else { continue }
+                            let distance = abs(e.redComponent-pixel.redComponent)+abs(e.greenComponent-pixel.greenComponent)+abs(e.blueComponent-pixel.blueComponent)
+                            if distance < 0.25 { seen.insert(i) }
+                        }
+                    }
+                }
+                return seen.count == expected.count
+            }
+            if success || attempt == 24 {
+                try rep.representation(using:.png,properties:[:])?.write(to:evidence)
+                if success { return }
+            }
+        }
+        throw AppError.message("Five corresponding colors were not rendered below both thumbnails")
+    }
+
     static func live() async {
+        if CommandLine.arguments.contains("--collection-only") {
+            var checks = [String](), failures = [String]()
+            do { checks = try await collectionEdits(live:true) }
+            catch { failures.append(error.localizedDescription) }
+            let report = URL(fileURLWithPath:"/tmp/orvlet-collection-live.json")
+            try? JSONSerialization.data(withJSONObject:["checks":checks,"failures":failures,"ok":failures.isEmpty]).write(to:report)
+            exit(failures.isEmpty ? 0 : 1)
+        }
         let gallery = FreshExperiment()
         let model = gallery.model
         let defaults = model.preferences
@@ -298,9 +471,11 @@ enum AttachmentCheck {
         }
         let design = CollectionDesign(empty:.stack,columns:2,tileHeight:110,spacing:8,radius:9,showNames:false)
         let spec: [String:Any] = ["title":"实验对照","complete":true,"fileView":try JSONSerialization.jsonObject(with:JSONEncoder().encode(design))]
+        var holdDelivery = true
         func propose() {
             model.agent.completionOverride = { _ in
-                ["tool_calls":[["id":"design","type":"function","function":["name":"present_ui","arguments":JSONText.encode(spec)]]]]
+                while holdDelivery { try await Task.sleep(for: .milliseconds(15)) }
+                return ["tool_calls":[["id":"design","type":"function","function":["name":"present_ui","arguments":JSONText.encode(spec)]]]]
             }
         }
         propose()
@@ -319,6 +494,13 @@ enum AttachmentCheck {
         }
         model.sendCommand()
         await model.dialogueJob?.value
+        let submitted = model.attachments(for: nil)
+        app.shortcut.receive(pressed: true)
+        app.shortcut.receive(pressed: false)
+        holdDelivery = false
+        try verify(!submitted.isEmpty && model.commandPanelVisible && !model.commandThinking && model.command.isEmpty &&
+                   model.commandRuns.count == 1 && CommandSnapshot(model,owner:nil,forced:false).localFiles.isEmpty,
+                   "Option-Space before the bar hides leaves the submitted image with the running collection")
         await model.commandRuns.first?.job?.value
         guard let card = model.sideTasks.first, card.collectionDesign == design,
               let first = model.attachments(for: card.id).first else {
@@ -328,9 +510,10 @@ enum AttachmentCheck {
             throw AppError.message("File view delivery failed " + diagnosis.joined(separator:", ") + " " + (model.messages.last?.text ?? ""))
         }
         let saved = try model.attachmentURL(first)
-        try verify(try Data(contentsOf: saved) == png && model.attachments(for: nil).isEmpty && sent.contains(original)
+        try verify(try Data(contentsOf: saved) == png && first.id == submitted.first?.id && model.attachments(for: nil).isEmpty && sent.contains(original)
             && !sent.contains(first.name) && !sent.contains(png.base64EncodedString()) && !sent.contains("invalid.example"),
             "Native collection adopts the draft without sending bytes, file names or pasteboard text")
+        model.selectChat(false,restoreFocus:false)
         app.commandPanel = nil
         app.panel = panel
         try verify(model.selectTask(card.id, expanded: true) && model.selectedSideTask?.id == card.id &&

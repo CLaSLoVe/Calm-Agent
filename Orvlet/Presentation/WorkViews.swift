@@ -254,11 +254,12 @@ extension AppModel {
     }
 
     func cancelWorkflow(in view: WorkView) {
-        guard let token = workJobTokens[view.selected], token.workflowOwner == view.id else { return }
-        workJobTokens[view.selected] = nil
-        workJobs.removeValue(forKey:view.selected)?.cancel()
-        if let item = work.artifact(view.selected), work.update(view.selected,expecting:item.revision,{ $0.status = "Stopped" }) {
-            projectWorkResult(view.selected)
+        for id in view.artifacts where workJobTokens[id]?.workflowOwner == view.id {
+            workJobTokens[id] = nil
+            workJobs.removeValue(forKey:id)?.cancel()
+            if let item = work.artifact(id), work.update(id,expecting:item.revision,{ $0.status = "Stopped" }) {
+                projectWorkResult(id)
+            }
         }
     }
 
@@ -318,11 +319,11 @@ extension AppModel {
         case handedOff
     }
 
-    func checkedWorkOperation(_ id: UUID, action: String, fields: [String:String], owner: UUID?) async throws -> WorkArtifact? {
+    func checkedWorkOperation(_ id: UUID, action: String, fields: [String:String], owner: UUID?, transfer:ProjectTransfer? = nil) async throws -> WorkArtifact? {
         let edit = ToolExecutionScope.current?.edit
         var receipt: OperationResult?
         var observed: ProjectEdit.Version?
-        let job = performWorkOperation(id, action: action, fields: fields, owner: owner) { result in
+        let job = performWorkOperation(id, action: action, fields: fields, owner: owner,transfer:transfer) { result in
             receipt = result
             if let owner { observed = ProjectEdit.version(owner, in: self.work.snapshot) }
         }
@@ -347,9 +348,9 @@ extension AppModel {
 
     @discardableResult
     func performWorkOperation(_ id: UUID, action: String, fields: [String: String], owner: UUID? = nil,
-                              userTitle: String? = nil, onResult: ((OperationResult) -> Void)? = nil) -> Task<Void, Never>? {
+                              userTitle: String? = nil, transfer:ProjectTransfer? = nil, onResult: ((OperationResult) -> Void)? = nil) -> Task<Void, Never>? {
         guard work.artifact(id)?.definition.journal != nil else {
-            return performImmediateOperation(id, action: action, fields: fields, owner: owner, userTitle: userTitle, onResult: onResult)
+            return performImmediateOperation(id, action: action, fields: fields, owner: owner, userTitle: userTitle, transfer:transfer, onResult: onResult)
         }
         let prior = journalQueue[id]
         let generation = prior?.generation ?? UUID()
@@ -368,7 +369,7 @@ extension AppModel {
                 }
                 return
             }
-            guard let operation = performImmediateOperation(id, action: action, fields: fields, owner: owner, userTitle: userTitle, onResult: onResult) else { return }
+            guard let operation = performImmediateOperation(id, action: action, fields: fields, owner: owner, userTitle: userTitle, transfer:transfer, onResult: onResult) else { return }
             await withTaskCancellationHandler(operation: { await operation.value }, onCancel: { operation.cancel() })
         }
         journalQueue[id] = (generation, tail, job)
@@ -376,7 +377,7 @@ extension AppModel {
     }
 
     private func performImmediateOperation(_ id: UUID, action: String, fields: [String: String], owner: UUID?,
-                                           userTitle: String?, onResult: ((OperationResult) -> Void)?) -> Task<Void, Never>? {
+                                           userTitle: String?, transfer:ProjectTransfer?, onResult: ((OperationResult) -> Void)?) -> Task<Void, Never>? {
         guard let original = work.artifact(id),
             let operation = original.definition.actions.first(where: { $0.id == action }),
             TaskValues.accepts(fields, declared: original.definition.fields) else {
@@ -453,9 +454,15 @@ extension AppModel {
                 onResult(.committed(current.revision))
             }
         }
-        let protected = operation.folder != nil || operation.workflow?.usesModel == true
+        if let transfer, !transfer.matches(original,action:action,fields:fields,owner:owner) { return nil }
+        let protected = operation.requiresInteraction || transfer != nil
+        @MainActor func boundToOwner() -> Bool {
+            if let transfer { return transfer.isCurrent() }
+            guard let owner else { return !protected }
+            return self.work.view(owner)?.selected == id && self.work.view(owner)?.closed != true
+        }
         if protected {
-            guard userTitle != nil, let owner, work.view(owner)?.selected == id, work.view(owner)?.closed != true else { return nil }
+            guard userTitle != nil || transfer != nil, boundToOwner() else { return nil }
         }
         if workJobs[id] != nil, protected || workJobTokens[id]?.protected == true {
             if let owner, userTitle != nil {
@@ -466,26 +473,34 @@ extension AppModel {
             }
             return nil
         }
-        if operation.workflow != nil || operation.folder != nil {
+        if operation.workflow != nil || protected {
             guard CardProgram.fits(original.values.merging(fields) { _, new in new }) else {
                 reportTaskIssue(owner ?? id, source: .data, detail: userText("项目数据超出容量，未执行。", "Project storage is full. Nothing ran."))
                 return nil
             }
         }
-        let files = operation.workflow == nil ? [] : owner.map { attachments(for: $0) } ?? []
+        let files = operation.workflow == nil || transfer != nil ? [] : owner.map { attachments(for: $0) } ?? []
         if let owner, attachmentIssue?.target == owner, protected { attachmentIssue = nil }
         workJobs.removeValue(forKey: id)?.cancel()
         guard work.update(id, expecting: original.revision, { item in
             if operation.kind == .remote { item.automaticRefreshPaused = nil }
             item.status = "Updating…"
             item.issue = nil
-            if operation.workflow != nil || operation.folder != nil { item.values.merge(fields) { _,new in new } }
+            item.modelFailure = nil
+            if operation.workflow != nil || protected { item.values.merge(fields) { _,new in new } }
         }), let pending = work.artifact(id) else {
             reportTaskIssue(owner ?? id, source: .data, detail: userText("无法保存操作，未执行。","Could not save this operation. Nothing ran."))
             return nil
         }
         projectWorkResult(id)
-        let token = WorkJobToken(userTitle: userTitle, workflowOwner: operation.workflow == nil ? nil : owner, action:action, protected:protected)
+        // The originating card owns its model call. Reviewed transfers have no
+        // model controls on the sending view, so retain their global progress.
+        let progress: WorkJobToken.Progress
+        if operation.workflow?.usesModel == true && transfer == nil { progress = .card }
+        else if let userTitle { progress = .global(userTitle) }
+        else { progress = .silent }
+        let token = WorkJobToken(progress: progress, workflowOwner: operation.workflow == nil && !protected ? nil : owner,
+                                 action: action, protected: protected)
         workJobTokens[id] = token
         let job = Task { [weak self] in
             guard let self else { return }
@@ -508,7 +523,7 @@ extension AppModel {
                     guard recipe.source == .field || owner != nil else { throw AppError.message("Select the card with your files.") }
                     try Task.checkCancellation()
                     guard workJobTokens[id] == token, work.completionRevision(for: pending) != nil else { throw CancellationError() }
-                    guard owner.map({ self.work.view($0)?.selected == id && self.work.view($0)?.closed != true }) ?? true,
+                    guard boundToOwner(),
                           recipe.source == .field || files == attachments(for: owner) else {
                         throw AppError.message(userText("卡片或附件已变更，请重新提交。", "The card or attachments changed. Submit again."))
                     }
@@ -519,8 +534,18 @@ extension AppModel {
                               self.work.completionRevision(for:pending) != nil else { return }
                         token.send(.progress(text))
                     } : nil
-                    let output = try await recipe.run(source, model:self, history:pending.workflowContext, onStream:preview)
-                    if let owner, work.view(owner)?.selected != id || work.view(owner)?.closed == true {
+                    let context = transfer.map { grant in
+                        ProgramAuthority.Context(purpose:grant.purpose,freshConsent:true,current:{
+                            grant.isCurrent() && self.workJobTokens[id] == token &&
+                                self.work.artifact(id)?.revision == pending.revision
+                        })
+                    }
+                    let output = try await ProgramAuthority.$context.withValue(context ?? ProgramAuthority.context) {
+                        try ProgramAuthority.check()
+                        return try await recipe.run(source,model:self,userInitiated:userTitle != nil || transfer != nil,
+                                                    cardModel:pending.cardModel,history:transfer == nil ? pending.workflowContext : [],onStream:preview)
+                    }
+                    if !boundToOwner() {
                         throw AppError.message(userText("卡片已切换，请在原卡片中重试。","Card changed. Retry on the original card."))
                     }
                     guard recipe.source == .field || files == attachments(for:owner) else {
@@ -533,12 +558,38 @@ extension AppModel {
                         responseText = String(decoding:output.data,as:UTF8.self)
                     }
                     var result = ext
-                    if recipe.usesModel, ["TXT","JSON","MD","CSV"].contains(result), output.data.count <= 16000 {
-                        result = String(decoding:output.data,as:UTF8.self)
+                    if recipe.usesModel, ["TXT","JSON","MD","CSV"].contains(result), output.data.count <= CardProgram.storageBudget {
+                        let full = recipe.producesText ? responseText : String(decoding:output.data,as:UTF8.self)
+                        var state = pending.values
+                        state["result"] = full
+                        state["workflowStatus"] = ext
+                        if CardProgram.fits(state) { result = full }
                     }
                     var patch = ["result":result]
                     if recipe.usesModel { patch["workflowStatus"] = ext }
                     values = patch
+                } else if let calls = operation.hostCalls, let code = operation.code, let title = transfer?.purpose ?? userTitle {
+                    guard definition.privateState != true, definition.boundInputKey == nil, !calls.isEmpty,
+                          definition.onCreate != action, definition.journal == nil else { throw PipelineFailure.targetUnavailable }
+                    let run = RequestRun(model:self)
+                    let purpose = title + " · " + action
+                    let input = pending.values.filter { definition.fields.contains($0.key) }
+                    let worker = ProgramInvocation.Worker(values:input,sourceValues:nil,sourceNotes:"",requiredReads:[])
+                    let result = try await RequestRun.$current.withValue(run) {
+                        let agent = run.agent
+                        agent.nativeRequestActive = true
+                        agent.currentRequest = purpose
+                        defer { agent.nativeRequestActive = false }
+                        return try await agent.runBoundProgram(code:code,worker:worker,state:pending.values,
+                            calls:calls.map { try $0.object() },cardPurpose:purpose,isCurrent:{
+                                self.workJobTokens[id] == token && self.work.artifact(id)?.revision == pending.revision &&
+                                boundToOwner()
+                            })
+                    }
+                    guard result["state"] is [String:Any] else { throw PipelineFailure.execution }
+                    values = pending.values.merging(try TaskValues.decode(result)) { _,new in new }
+                    guard CardProgram.fits(values) else { throw WorkSaveFailure(message:userText("项目空间不足。","Project storage is full.")) }
+                    reminder = try GeneratedReminder.fromAction(result)
                 } else if let access = operation.folder, let code = operation.code, let owner {
                     let input = fields
                     let paths = try access.paths(input)
@@ -597,6 +648,7 @@ extension AppModel {
                 } else { throw AppError.message("This operation is unavailable.") }
                 defer { if let staged { attachmentStore.discard(staged) } }
                 try Task.checkCancellation()
+                guard transfer?.isCurrent() != false else { throw CancellationError() }
                 guard workJobTokens[id] == token, let revision = work.completionRevision(for: pending) else { return }
                 if work.update(id, expecting: revision, { item in
                     if let staged {
@@ -604,7 +656,7 @@ extension AppModel {
                         item.outputPredatesWorkflow = nil
                     }
                     if let recipe = operation.workflow {
-                        item.recordTurn(recipe, input:fields["input"] ?? "", output:responseText)
+                        if transfer == nil { item.recordTurn(recipe, input:fields["input"] ?? "", output:responseText) }
                         item.values.merge(values) { _, output in output }
                     } else if revision != pending.revision {
                         let edits = item.values.filter { pending.values[$0.key] != $0.value }
@@ -639,9 +691,13 @@ extension AppModel {
                         if let destination { deliverCardReminder(reminder, to: destination.id) }
                     }
                 } else {
-                    throw AppError.message(userText("结果未保存。请检查存储后重试。","The result could not be saved. Check storage and retry."))
+                    throw WorkSaveFailure(message:userText("结果未保存。请检查存储后重试。","The result could not be saved. Check storage and retry."))
                 }
             } catch is CancellationError {
+                if workJobTokens[id] == token, let revision = work.completionRevision(for:pending),
+                   work.update(id,expecting:revision,{ $0.status = "Stopped" }) {
+                    projectWorkResult(id)
+                }
                 token.send(.cancelled)
             } catch {
                 guard !Task.isCancelled, workJobTokens[id] == token,
@@ -655,16 +711,20 @@ extension AppModel {
                     }
                     item.status = "Update unavailable"
                     item.issue = error.localizedDescription
+                    item.modelFailure = (error as? CardModelFailure)?.diagnosis
                 }) {
                     if let owner, userTitle != nil { recordToolInteraction(owner, success: false) }
                     projectWorkResult(id)
-                    token.send(.failed)
+                    let cause: WorkJobToken.Failure
+                    if let failure = error as? CardModelFailure { cause = .model(failure.diagnosis) }
+                    else { cause = error is WorkSaveFailure ? .storage : .operation }
+                    token.send(.failed(cause))
                     if let failure = error as? SourceReadFailure, let status = failure.accessStatus, let owner {
                         siteMemory.recordAPI(url: failure.url, status: status, taskID: owner)
                     }
                     reportTaskIssue(id, source: .data, detail: error.localizedDescription)
                 } else {
-                    token.send(.failed)
+                    token.send(.failed(.storage))
                     reportTaskIssue(owner ?? id, source: .data, detail: error.localizedDescription)
                 }
             }
@@ -672,5 +732,10 @@ extension AppModel {
         }
         workJobs[id] = job
         return job
+    }
+
+    private struct WorkSaveFailure: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
     }
 }

@@ -1,8 +1,22 @@
 import AppKit
+import ColorSync
 
-struct PresentationDisplay {
+struct PresentationDisplay: Equatable {
     let frame: NSRect
     let visible: NSRect
+    var identifier: String?
+
+    // Only resolve hardware identities on launch, display changes and deliberate drops.
+    static var connected: [Self] {
+        NSScreen.screens.map { screen in
+            var display = Self(frame: screen.frame, visible: screen.visibleFrame)
+            if let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+               let uuid = CGDisplayCreateUUIDFromDisplayID(number.uint32Value) {
+                display.identifier = CFUUIDCreateString(nil, uuid.takeRetainedValue()) as String
+            }
+            return display
+        }
+    }
 
     static func at(_ point: NSPoint, in displays: [Self]) -> Self? {
         displays.first { $0.frame.contains(point) }
@@ -21,17 +35,64 @@ struct PresentationDisplay {
                       width: width, height: height)
     }
 
-    func anchor(_ home: NSRect, from source: NSRect?) -> NSRect {
-        if owns(home) { return home }
-        guard let source, !source.isEmpty else {
-            return NSRect(x: visible.maxX - home.width - 42, y: visible.maxY - home.height - 80,
-                          width: home.width, height: home.height)
+    func defaultAnchor(_ size: NSSize) -> NSRect {
+        NSRect(x: visible.maxX - size.width - 42, y: visible.maxY - size.height - 80,
+               width: size.width, height: size.height)
+    }
+}
+
+/// A saved position is independent of the panel's current animation, size and temporary display.
+struct CapsuleParking: Codable {
+    let frame: NSRect
+    private let displayFrame: NSRect?
+    private let displayID: String?
+
+    init(frame: NSRect, on display: PresentationDisplay?) {
+        self.frame = frame
+        displayFrame = display?.frame
+        displayID = display?.identifier
+    }
+
+    func display(in displays: [PresentationDisplay]) -> PresentationDisplay? {
+        if let displayID { return displays.first { $0.identifier == displayID } }
+        return displays.first { $0.owns(frame) }
+    }
+
+    func anchor(on display: PresentationDisplay, size: NSSize) -> NSRect {
+        let source = displayFrame ?? display.frame
+        let corner = DockCorner(anchor: frame, screen: source)
+        let dx = corner.right ? display.frame.maxX - source.maxX : display.frame.minX - source.minX
+        let dy = corner.top ? display.frame.maxY - source.maxY : display.frame.minY - source.minY
+        return corner.align(size, to: frame.offsetBy(dx: dx, dy: dy))
+    }
+
+    static func restore(from preferences: UserDefaults, displays: [PresentationDisplay], size: NSSize) -> Self? {
+        guard let first = displays.first else { return nil }
+        let legacy = preferences.string(forKey: "capsule.parkingFrame").map(NSRectFromString)
+        if let data = preferences.data(forKey: "capsule.parkingDisplay"),
+           let saved = try? JSONDecoder().decode(Self.self, from: data), !saved.frame.isEmpty,
+           legacy == nil || legacy == saved.frame {
+            return saved
         }
-        let x = (home.minX - source.minX) / max(1, source.width - home.width)
-        let y = (home.minY - source.minY) / max(1, source.height - home.height)
-        return NSRect(x: (visible.minX + (visible.width - home.width) * x).rounded(),
-                      y: (visible.minY + (visible.height - home.height) * y).rounded(),
-                      width: home.width, height: home.height)
+        let position: Self
+        if let legacy, !legacy.isEmpty, legacy.midX.isFinite, legacy.midY.isFinite {
+            position = Self(frame: legacy, on: displays.first { $0.owns(legacy) })
+        } else {
+            let frame = first.defaultAnchor(size)
+            position = Self(frame: frame, on: first)
+        }
+        position.saveDisplay(in: preferences)
+        return position
+    }
+
+    private func saveDisplay(in preferences: UserDefaults) {
+        guard displayID != nil, let data = try? JSONEncoder().encode(self) else { return }
+        preferences.set(data, forKey: "capsule.parkingDisplay")
+    }
+
+    func saveDrop(in preferences: UserDefaults) {
+        preferences.set(NSStringFromRect(frame), forKey: "capsule.parkingFrame")
+        saveDisplay(in: preferences)
     }
 }
 

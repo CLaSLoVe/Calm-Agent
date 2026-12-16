@@ -5,7 +5,7 @@ import Combine
 
 @MainActor
 final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
-    private static let world = WKContentWorld.world(name:"orvlet.observer")
+    private static let world = CardObjects.world
     // Only position metadata crosses a program replacement. The regular state
     // and draft bindings continue to own the field contents.
     @MainActor final class EditPosition {
@@ -63,6 +63,9 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
     private weak var projectModel: AppModel?
     private var projectActive: (() -> Bool)?
     private(set) var preview: ProjectPreview?
+    #if DEBUG
+    var testFrame: CGImage?
+    #endif
     private(set) var capturePanel: ProjectCapture?
     var probePreview: ((String) -> Void)?
 
@@ -78,6 +81,28 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
         return true
     }
 
+    // Keep a pending gesture tied to the same mounted project through an
+    // asynchronous picker, system permission dialog, or local conversion.
+    private struct ProjectBinding {
+        let id:UUID
+        let version:String
+        let current:() -> Bool
+    }
+
+    private func activeBinding(in view:WKWebView) -> ProjectBinding? {
+        guard let model = projectModel, let mount, let window = view.window, view === web,
+              hasActiveProject, !window.ignoresMouseEvents, mount.ready(),
+              let selected = model.work.view(mount.id)?.selected, let item = model.work.artifact(selected) else { return nil }
+        let epoch = model.preferences.string(forKey:OperationReview.epochKey)
+        let revision = item.revision
+        return ProjectBinding(id:mount.id,version:"\(selected)/\(revision)") { [weak self, weak model, weak mount, weak view, weak window] in
+            guard let self, let model, let mount, let view, let window else { return false }
+            return self.hasActiveProject && self.web === view && view.window === window && !window.ignoresMouseEvents &&
+                self.mount === mount && mount.ready() && model.work.view(mount.id)?.selected == selected &&
+                model.work.artifact(selected)?.revision == revision && model.preferences.string(forKey:OperationReview.epochKey) == epoch
+        }
+    }
+
     private func handleProjectRead(_ body: [String:Any], web: WKWebView) {
         if let id = body["preview"] as? String {
             guard ready, let capability = DeviceCapability(rawValue:id), capability.previewAction != nil else { return }
@@ -90,19 +115,23 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
                 transform = CGAffineTransform(a:m[0],b:-m[1],c:-m[2],d:m[3],tx:m[4],ty:-m[5])
             }
             if isolated { probePreview?(id); return }
-            guard let model = projectModel, hasActiveProject, let mount, let container = web.superview,
-                  preview?.superview == nil, capturePanel?.superview == nil, let task = model.sideTasks.first(where: { $0.id == mount.id }) else { return }
+            guard let model = projectModel, let binding = activeBinding(in:web), let container = web.superview,
+                  preview?.superview == nil, capturePanel?.superview == nil, filePanel == nil,
+                  let task = model.sideTasks.first(where: { $0.id == binding.id }) else { return }
             if capability != .camera {
-                let capture = ProjectCapture(model:model,device:capability) { [weak self] in self?.hasActiveProject == true }
+                let capture = ProjectCapture(model:model,device:capability,valid:binding.current)
                 capturePanel = capture
                 capture.present(in:container)
                 return
             }
-            let panel = ProjectPreview(model:model,title:String(task.title.prefix(64)),transform:transform) { [weak self] in
-                self?.hasActiveProject == true
-            }
+            let review = OperationReview("Device",impact:body["bound"] as? Bool == true ? .boundLocal : .sensitive,
+                target:binding.id.uuidString,operation:id,version:binding.version)
+            let panel = ProjectPreview(model:model,title:String(task.title.prefix(64)),transform:transform,valid:binding.current)
             preview = panel
-            panel.present(in:container)
+            #if DEBUG
+            panel.simulatedFrame = testFrame
+            #endif
+            panel.present(in:container, direct:review.policy(model.preferences) == .direct)
         } else if let number = body["read"] as? Int, let id = body["id"] as? String, id.utf8.count <= 80 {
             var result: [String:Any] = ["status":"unavailable"]
             if body["artifact"] as? Bool == true {
@@ -125,8 +154,8 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             }
         }
     }
-    // The observer spends a real click once. Clipboard reads additionally
-    // require native approval and return only re-encoded image pixels.
+    // The page can request a representation. Only the isolated observer can
+    // identify the actual control and consume its current user gesture.
     private static let clipboardAPI = """
     (() => {
       const formats = new Set(\(JSONText.encode(ClipboardFormat.allCases.map(\.rawValue))));
@@ -164,23 +193,24 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
           }).catch(()=>notify({failed:true}));
         });
       };
-      const read = () => new Promise((resolve,reject)=>{
+      const read = textOnly => new Promise((resolve,reject)=>{
         const job=crypto.getRandomValues(new Uint32Array(4)).join('-');
         const timeout=setTimeout(()=>reply({detail:job}),60000);
         const reply=event=>{
           if (event.detail!==job && event.detail?.job!==job) return;
           clearTimeout(timeout);
           removeEventListener('card-paste-reply',reply);
-          const files=event.detail.files;
-          if (!files) return reject(new DOMException('Paste unavailable','NotAllowedError'));
+          const {files,text}=event.detail;
+          if (typeof text==='string') return resolve(textOnly ? text : [new Item({'text/plain':text})]);
+          if (textOnly || !files) return reject(new DOMException('Paste unavailable','NotAllowedError'));
           resolve(files.map(file=>new Item({[file.type]:file})));
         };
         addEventListener('card-paste-reply',reply);
-        dispatchEvent(new CustomEvent('card-paste',{detail:job}));
+        dispatchEvent(new CustomEvent(textOnly?'card-paste-text':'card-paste',{detail:job}));
       });
       Object.defineProperty(window,'ClipboardItem',{value:Item});
       Object.defineProperty(navigator,'clipboard',{value:Object.freeze({
-        read,write,writeText:text=>write([new Item({'text/plain':String(text)})])
+        read:()=>read(false),readText:()=>read(true),write,writeText:text=>write([new Item({'text/plain':String(text)})])
       })});
     })();
     """
@@ -195,13 +225,20 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
     const respond=(job,ok)=>dispatchEvent(new CustomEvent('card-copy-reply',{detail:JSON.stringify({job,ok})}));
     const clipboardClick=()=>click && click.event.eventPhase!==Event.NONE && eligible(click.control) &&
       !click.control.closest('[data-download],a[download],[data-device-preview]');
-    addEventListener('card-paste',event=>{
+    const requestPaste = event=>{
       const job=event.detail;
       if (typeof job!=='string' || !job || job.length>64) return;
       if (!clipboardClick()) return dispatchEvent(new CustomEvent('card-paste-reply',{detail:job}));
+      const {control,binding}=click;
       click=null;
-      send({paste:job,step:window.fileProbeStep||''});
-    },true);
+      const spec=bindings.get(control);
+      if (!spec || spec.selector!==binding || spec.device || spec.paste!==control.dataset.paste)
+        return dispatchEvent(new CustomEvent('card-paste-reply',{detail:job}));
+      send({paste:job,textOnly:event.type==='card-paste-text',control:binding,
+            declared:spec.paste||'',step:window.fileProbeStep||''});
+    };
+    addEventListener('card-paste',requestPaste,true);
+    addEventListener('card-paste-text',requestPaste,true);
     addEventListener('click',e=>{ if(e.isTrusted)copyJob=null },true);
     addEventListener('card-copy',event=>{
       if(typeof event.detail!=='string')return;
@@ -224,6 +261,14 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
     """
 
     private var pasteMenu: NSMenu?
+    struct PasteBinding:Hashable {
+        let control:String
+        let textOnly:Bool
+        let image:Bool
+    }
+    private(set) var sampledPastes = Set<PasteBinding>()
+    private var legacyPastes:Set<PasteBinding>?
+    private var pasteJob:Task<Void,Never>?
     #if DEBUG
     var testPasteMenu: ((NSMenu) -> Bool)?
     #endif
@@ -233,12 +278,13 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             preview?.superview == nil && capturePanel?.superview == nil && filePanel == nil
     }
 
-    private func confirmPaste(in web: WKWebView) -> Bool {
+    private func confirmPaste(in web: WKWebView, text: Bool) -> Bool {
         guard pasteMenu == nil, let window = web.window else { return false }
-        // The web page controls its own labels. Only a native selection grants the read.
         let menu = NSMenu()
         menu.autoenablesItems = false
-        menu.addItem(withTitle:interfaceLanguage.text("允许粘贴图片","Allow Image Paste"),action:nil,keyEquivalent:"")
+        let title = text ? interfaceLanguage.text("允许粘贴文字","Allow Text Paste")
+                         : interfaceLanguage.text("允许粘贴图片","Allow Image Paste")
+        menu.addItem(withTitle:title,action:nil,keyEquivalent:"")
         #if DEBUG
         if privateClipboard { return testPasteMenu?(menu) == true }
         #endif
@@ -247,21 +293,82 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
         return menu.popUp(positioning:nil, at:web.convert(window.mouseLocationOutsideOfEventStream,from:nil), in:web)
     }
 
-    private func requestImagePaste(_ job:String, step:String?, web:WKWebView) {
+    private func requestPaste(_ job:String, textOnly:Bool, step:String?, control:String, declared:String, web:WKWebView) {
         if isolated {
             guard ready, step == probeStep, let sample = pendingSample else { return denyPaste(job,web:web) }
             pendingSample = nil
-            deliverPaste([.file(sample)],job:job,web:web)
+            let image = !textOnly && AttachmentStore.Input.file(sample).mayBeImage
+            guard declared.isEmpty || declared == (image ? "image" : "text") else {
+                return fail("Use a sample matching the declared data-paste type.")
+            }
+            sampledPastes.insert(.init(control:control,textOnly:textOnly,image:image))
+            if image {
+                deliverPaste([.file(sample)],job:job,web:web)
+            } else {
+                deliverTextPaste(try? String(contentsOf:sample, encoding:.utf8),job:job,web:web)
+            }
             return
         }
-        guard acceptsPaste, let model = projectModel, let mount, let window = web.window else {
+        guard acceptsPaste, let model = projectModel, let project = activeBinding(in:web), pasteJob == nil,
+              let surface = model.sideTasks.first(where:{ $0.id == project.id })?.taskSurface,
+              let program, surface.markup.program == program else {
             return denyPaste(job,web:web)
         }
         let board = copyBoard, version = board.changeCount
-        guard confirmPaste(in:web), acceptsPaste, web.window === window, self.web === web,
-              board.changeCount == version, let inputs = try? model.pasteInputs(from:board,to:mount.id),
-              board.changeCount == version, inputs.allSatisfy(\.mayBeImage) else { return denyPaste(job,web:web) }
-        deliverPaste(inputs,job:job,web:web)
+        let deadline = ContinuousClock.now + .seconds(60)
+        let current = { [weak self] in
+            !Task.isCancelled && ContinuousClock.now < deadline && self?.acceptsPaste == true &&
+                project.current() && board.changeCount == version
+        }
+        pasteJob = Task { [weak self, weak web] in
+            guard let self, let web else { return }
+            defer { self.pasteJob = nil }
+            // Older programs used sampleFile for both file pickers and paste.
+            // Recover the actual clipboard binding, never infer it from a caption.
+            if declared.isEmpty && legacyPastes == nil {
+                legacyPastes = []
+                if program.checks.contains(where:{ $0.sampleFile != nil }) {
+                    legacyPastes = try? await CardAppProbe.verify(surface).pastes
+                }
+            }
+            guard current() else { return denyPaste(job,web:web) }
+            let types = board.types ?? []
+            let image = !textOnly && types.contains { $0 == .fileURL || UTType($0.rawValue)?.conforms(to:.image) == true }
+            let binding = PasteBinding(control:control,textOnly:textOnly,image:image)
+            if declared.isEmpty, !image, legacyPastes?.contains(binding) != true,
+               await CardAppProbe.insertsSample(surface,binding:binding) {
+                legacyPastes = (legacyPastes ?? []).union([binding])
+            }
+            guard image || types.contains(.string) && !types.contains(.fileURL),
+                  declared.isEmpty ? legacyPastes?.contains(binding) == true : declared == (image ? "image" : "text"),
+                  await pasteControlIsCurrent(control,in:web), current() else { return denyPaste(job,web:web) }
+            let review = OperationReview("Paste",impact:.boundLocal,target:project.id.uuidString,
+                operation:control,version:"\(project.version)/\(version)/\(image)")
+            let decision = review.policy(model.preferences)
+            if decision == .ask {
+                guard confirmPaste(in:web,text:!image), current(), await pasteControlIsCurrent(control,in:web), current()
+                else { return denyPaste(job,web:web) }
+            }
+            if !image {
+                let text = board.string(forType:.string)
+                guard current() else { return denyPaste(job,web:web) }
+                return deliverTextPaste(text,job:job,web:web)
+            }
+            guard let inputs = try? model.pasteInputs(from:board,to:project.id), !inputs.isEmpty,
+                  current(), inputs.allSatisfy(\.mayBeImage) else { return denyPaste(job,web:web) }
+            deliverPaste(inputs,job:job,web:web,control:control,current:current)
+        }
+    }
+
+    private func pasteControlIsCurrent(_ control:String, in web:WKWebView) async -> Bool {
+        (try? await web.callAsyncJavaScript("return window.currentControl(key)",arguments:["key":control],
+            in:nil,contentWorld:Self.world)) as? Bool == true
+    }
+
+    private func deliverTextPaste(_ text:String?, job:String, web:WKWebView) {
+        guard let text, !text.isEmpty else { return denyPaste(job,web:web) }
+        web.callAsyncJavaScript("dispatchEvent(new CustomEvent('card-paste-reply',{detail:{job,text}}))",
+                                arguments:["job":job,"text":text],in:nil,in:.page) { _ in }
     }
 
     private func denyPaste(_ job:String, web:WKWebView) {
@@ -269,23 +376,78 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
                                 arguments:["job":job],in:nil,in:.page) { _ in }
     }
 
-    func offerImagePaste(_ inputs:[AttachmentStore.Input]) -> Bool {
-        guard acceptsPaste, let web, inputs.allSatisfy(\.mayBeImage) else { return false }
-        deliverPaste(inputs,job:nil,web:web)
+    // Resolve the receiving control before reading file bytes. Don't guess
+    // between compatible controls or route a command-bar attachment here.
+    func offerFiles(_ inputs:[AttachmentStore.Input],drop:Bool) -> Bool {
+        guard acceptsPaste, let web, let project = activeBinding(in:web), !inputs.isEmpty else { return false }
+        let metadata = inputs.enumerated().map { i,input -> [String:String] in
+            if case .file(let url) = input {
+                return ["name":url.lastPathComponent,"type":UTType(filenameExtension:url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"]
+            }
+            return ["name":"Image-\(i+1).png","type":"image/png"]
+        }
+        Task { [weak self, weak web] in
+            guard let self, let web, let model = self.projectModel, project.current() else { return }
+            do {
+                let token = try await web.callAsyncJavaScript("return cardObjects.reserve(metadata,drop)",
+                    arguments:["metadata":metadata,"drop":drop],in:nil,contentWorld:Self.world) as? Int
+                guard project.current(), self.acceptsPaste else { return }
+                if let token, token>0 {
+                    let rows = try await Self.filePayload(inputs,metadata:metadata)
+                    guard project.current(), self.acceptsPaste else { return }
+                    let ok = try await web.callAsyncJavaScript("return cardObjects.importFiles(token,rows)",
+                        arguments:["token":token,"rows":rows],in:nil,contentWorld:Self.world)
+                    if ok as? Bool != true && project.current() {
+                        self.onFileError?("输入位置已改变，请重新选择。","The input changed. Choose the file again.")
+                    }
+                    return
+                }
+                if !drop && inputs.allSatisfy(\.mayBeImage) {
+                    self.deliverPaste(inputs,job:nil,web:web,current:project.current)
+                } else {
+                    try model.storeAttachments(inputs,to:project.id)
+                }
+            } catch {
+                if project.current() { model.attachmentIssue = (project.id,error.localizedDescription) }
+            }
+        }
         return true
+    }
+
+    @concurrent private static func filePayload(_ inputs:[AttachmentStore.Input],metadata:[[String:String]]) async throws -> [[String:String]] {
+        var rows = metadata, remaining = 32 * 1024 * 1024
+        for (index,input) in inputs.enumerated() {
+            try Task.checkCancellation()
+            let data:String
+            switch input {
+            case .file(let url):
+                data = try AttachmentStore.fileBytes(url,invalidFile:"Invalid file").base64EncodedString()
+            case .image:
+                data = try await WorkflowMedia.pasteImages([input])[0]
+            case .clipboardText: throw CocoaError(.fileReadCorruptFile)
+            }
+            remaining -= data.utf8.count / 4 * 3
+            guard remaining >= -2 else { throw CocoaError(.fileReadTooLarge) }
+            rows[index]["bytes"] = data
+        }
+        return rows
     }
 
     // Cmd+V and the approved button share a single conversion. Keep the original
     // inputs for the tray if the focused document declines the paste.
-    private func deliverPaste(_ inputs:[AttachmentStore.Input], job:String?, web:WKWebView) {
+    private func deliverPaste(_ inputs:[AttachmentStore.Input], job:String?, web:WKWebView,
+                              control:String? = nil, current:@escaping () -> Bool = { true }) {
         Task { [weak self, weak web, weak window = web.window] in
             let images = try? await WorkflowMedia.pasteImages(inputs)
             guard let self, let web, let window, self.web === web, web.window === window,
-                  self.isolated || self.acceptsPaste else {
+                  self.isolated || self.acceptsPaste && current() else {
                 if let job, let web { self?.denyPaste(job,web:web) }
                 return
             }
             if let images {
+                if let control, let job {
+                    guard await self.pasteControlIsCurrent(control,in:web), current() else { return self.denyPaste(job,web:web) }
+                }
                 do {
                     let handled = try await web.callAsyncJavaScript("""
                         const files=images.map((data,i)=>{
@@ -391,6 +553,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
         return board
     }
     var readOnly = Set<String>()
+    private(set) var explicitActions = Set<String>()
     private(set) var clipboardReceipt:ClipboardReceipt?
     private(set) var copyControl:String?
     var copied:String? {
@@ -403,6 +566,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
     private(set) var exportResult: ExportResult?
     private(set) var exportControl: String?
     private var exportID: Int?
+    private var exportJob: String?
     var exported: WorkflowOutput? {
         if case .generated(let output) = exportResult { return output }
         return nil
@@ -426,6 +590,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
 
     private(set) var probeStep = ""
     func beginFileProbe() {
+        finishExportJob("AbortError")
         pendingCopy = nil
         clipboardReceipt = nil
         copyControl = nil
@@ -437,9 +602,10 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
     var onFileError: ((String,String) -> Void)?
     private var filePanel: NSSavePanel?
     var interfaceLanguage = CommandBarLanguage.automatic
-    private static let exportLimit = 32 * 1024 * 1024
+    static let exportLimit = 32 * 1024 * 1024
     #if DEBUG
     var testSelection: [URL]?
+    var chooseTestFiles: (() -> [URL]?)?
     #endif
     var persist: (([String:String]) -> Bool)?
     var action: ((String,[String:String]) -> Void)?
@@ -497,7 +663,10 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
     }
     """
 
-    func makeView() -> WKWebView {
+    private(set) var hasStopControl = false
+
+    func makeView(explicitActions: Set<String> = [], observeStop: Bool = false) -> WKWebView {
+        self.explicitActions = explicitActions
         let config = WKWebViewConfiguration()
         CardVisibility.install(config,world:Self.world)
         config.websiteDataStore = .nonPersistent()
@@ -509,6 +678,19 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
         (() => {
           const send = message => window.webkit.messageHandlers.app.postMessage(message);
           const isolated = \(isolated ? "true" : "false");
+          const explicitActions = new Set(\(JSONText.encode(Array(explicitActions))));
+          if (\(observeStop)) {
+            let previous = false;
+            const reportStop = () => {
+              const visible = Array.from(document.querySelectorAll('[data-stop]')).some(el =>
+                !el.closest(':disabled,[aria-disabled=true],[inert]') && cardVisible(el));
+              if (previous !== visible) { previous = visible; send({stopVisible:visible}); }
+            };
+            new MutationObserver(reportStop).observe(document.body, {subtree:true,childList:true,
+              attributeFilter:['data-stop','hidden','disabled','aria-disabled','inert','class','style']});
+            addEventListener('resize', reportStop);
+            reportStop();
+          }
           const updatePicker=input=>{
             if (input.files?.length && input.multiple) input.dataset.ferrilaPicked=input.files.length;
             else delete input.dataset.ferrilaPicked;
@@ -527,7 +709,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
           },true);
           addEventListener('input', event => {
             const input = event.target;
-            if (!event.isTrusted || !input.matches?.('textarea[data-field],input[data-field]') ||
+            if ((!event.isTrusted && !window.cardObjects?.authored(event)) || !input.matches?.('textarea[data-field],input[data-field]') ||
                 ['file','password','radio','checkbox','hidden'].includes(input.type)) return;
             send({field:input.dataset.field, value:input.value});
           }, true);
@@ -569,14 +751,30 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
           };
           window.downloadBindings = () => bindingsFor('[data-download],a[download]');
           window.copyBindings = () => bindingsFor('[data-copy]');
+          const bindings = new WeakMap();
+          window.installControls = fragment => {
+            document.body.innerHTML=fragment;
+            for(const el of document.querySelectorAll('button,[role=button],input[type=button]'))
+              bindings.set(el,{selector:window.cardSelector(el),paste:el.dataset.paste,device:el.dataset.devicePreview});
+          };
+          window.registerLegacyControls = () => {
+            for(const el of document.querySelectorAll('button,[role=button],input[type=button]'))
+              if (!bindings.has(el) && !el.hasAttribute('data-paste') && !el.hasAttribute('data-device-preview'))
+                bindings.set(el,{selector:window.cardSelector(el)});
+          };
+          window.currentControl = key => {
+            const el=document.querySelector(key), spec=bindings.get(el);
+            return !!(spec && spec.selector===key && eligible(el) && el.dataset.paste===spec.paste &&
+              !el.closest('[data-download],[data-copy],[data-action],[data-device-preview],[data-stop]'));
+          };
           \(Self.clipboardObserver)
-          function claim(name) {
+          function claim(name,job='') {
             const active = click;
             if (!active || active.event.eventPhase === Event.NONE) return;
             click = null;
             const binding = {name, operation:++operation, control:active.binding,
                              step:window.fileProbeStep || ''};
-            send({...binding,fileStart:true});
+            send({...binding,fileStart:true,job});
             return binding;
           }
           addEventListener('click', event => {
@@ -596,9 +794,9 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             const {name,url,job,start} = JSON.parse(event.detail);
             if (!job) return download(claim(name),url);
             if (start) {
-              if (!click?.control.matches('[data-download]')) return;
-              const binding = claim(name);
+              const binding = click?.control.matches('[data-download]') && claim(name,job);
               if (binding) pending = {job,binding};
+              else dispatchEvent(new CustomEvent('orvlet-receipt',{detail:JSON.stringify({job,status:'NotAllowedError'})}));
             } else if (pending?.job === job) {
               const {binding} = pending;
               pending = null;
@@ -630,7 +828,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             const key = keyEvent;
             if (!key || key.eventPhase === Event.NONE || !key.defaultPrevented ||
                 key.target !== document.activeElement || !eligible(key.target) || !eligible(control)) return false;
-            if (key.key === 'Enter' && !key.shiftKey && !key.altKey &&
+            if (key.key === 'Enter' && !key.shiftKey && !key.altKey && !key.ctrlKey && !key.metaKey &&
                 key.target.matches('input[data-field],textarea[data-field]')) return true;
             const shortcut = [key.ctrlKey && 'Control',key.altKey && 'Alt',key.shiftKey && 'Shift',
               key.metaKey && 'Meta',key.key].filter(Boolean).join('+').toLowerCase();
@@ -641,12 +839,16 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
           addEventListener('click', event => {
             const button = event.target.closest?.('[data-stop],[data-action],[data-copy]');
             if (!button || button.closest(':disabled,[aria-disabled=true],[inert]')) return;
-            if (button.dataset.action === 'process' && !button.matches('button,[role=button],input[type=button]')) return;
+            const explicit = explicitActions.has(button.dataset.action);
+            if (explicit && !button.matches('button,[role=button],input[type=button],input[type=submit]')) return;
             if (!event.isTrusted && !forwarded(button)) return;
             keyEvent = null;
             if (button.hasAttribute('data-stop')) { send({stop:true}); return; }
             if (button.hasAttribute('data-action')) {
-              send({action:button.dataset.action,fields:readFields()});
+              const submit = explicit || button.type === 'submit';
+              const validate = submit && !button.hasAttribute('formnovalidate') && !button.form?.noValidate;
+              const fields = readFields(validate,button.form);
+              if (fields) send({action:button.dataset.action,fields});
               return;
             }
             const el = event.target.closest?.('[data-copy]');
@@ -682,14 +884,21 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
           addEventListener('click', event => {
             const control = event.target.closest?.('button[data-device-preview]');
             if (!event.isTrusted || !eligible(control)) return;
+            click=null;
             const transform = window.previewTransform(control);
-            const message = {preview:control.dataset.devicePreview};
+            const binding=bindings.get(control);
+            const message = {preview:control.dataset.devicePreview,
+              bound:!!binding && binding.device===control.dataset.devicePreview && !binding.paste &&
+                binding.selector===window.cardSelector(control) && !control.closest('[data-action],[data-stop],[data-copy],[data-download]')};
             if (transform !== undefined) message.transform = transform;
             send(message);
           },true);
           addEventListener('ferrila-preview', () => {
-            if (click && click.event.eventPhase !== Event.NONE && eligible(click.control))
+            if (click && click.event.eventPhase !== Event.NONE && eligible(click.control) &&
+                !click.control.closest('[data-paste],[data-download],a[download]')) {
+              click=null;
               send({preview:'camera'});
+            }
           },true);
           addEventListener('ferrila-read', e => {
             if (typeof e.detail !== 'string' || e.detail.length > 180) return;
@@ -704,7 +913,10 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             lastSignal=now;lastPhase=data.phase;send({activity:data});
           },true);
           addEventListener('orvlet-save', e => {
-            if (typeof e.detail === 'string' && e.detail.length <= \(CardProgram.storageBudget * 6)) send({patch:e.detail}); else send({error:true});
+            if (typeof e.detail !== 'string') return;
+            const {job,patch} = JSON.parse(e.detail);
+            if (typeof job !== 'string' || job.length > 64 || typeof patch !== 'string') return;
+            send({saveJob:job,patch:patch.length <= \(CardProgram.storageBudget * 6) ? patch : ''});
           },true);
           addEventListener('orvlet-error', () => send({error:true}), true);
           addEventListener('focusin',()=>send({focus:true}),true);
@@ -731,7 +943,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             forMainFrameOnly:true,in:Self.world))
         config.userContentController.addUserScript(WKUserScript(source:Self.clipboardAPI,injectionTime:.atDocumentStart,
             forMainFrameOnly:true,in:.page))
-        let view = WKWebView(frame:.zero,configuration:config)
+        let view = CardObjectView(frame:.zero,configuration:config)
         view.navigationDelegate = self
         view.uiDelegate = self
         view.setValue(false,forKey:"drawsBackground")
@@ -807,21 +1019,49 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
         const sheet = document.createElement('style');
         sheet.textContent = styles;
         document.head.append(sheet);
-        document.body.innerHTML = fragment;
         \(CardSymbols.titles)
-        // Detached download links do not bubble clicks to the document.
-        const fileEvent = detail => window.dispatchEvent(new CustomEvent('orvlet-download',{detail:JSON.stringify(detail)}));
-        const exportFile = async (name,content) => {
+        // Existing cards can draw optimistically. A late rejection must not undo a newer edit.
+        const confirmed = Object.assign(Object.create(null),state), pending = new Map();
+        const receipt = values => {
           const job = crypto.getRandomValues(new Uint32Array(4)).join('-');
-          fileEvent({start:true,name,job});
-          let url;
-          try {
-            const blob = await content;
-            if (blob instanceof Blob) url = URL.createObjectURL(blob);
-            fileEvent({job,url:url || blob});
-          } catch { fileEvent({job}); }
-          finally { if (url) URL.revokeObjectURL(url); }
+          const promise = new Promise((resolve,reject)=>pending.set(job,{values,resolve,reject}));
+          promise.catch(()=>{}); // Older scripts deliberately ignore the return value.
+          return {job,promise};
         };
+        const refresh = changes => {
+          for (const key of Object.keys(changes)) {
+            if (!Object.hasOwn(state,key) || key===watchKey) continue;
+            let value=confirmed[key];
+            for (const {values} of pending.values()) {
+              if (values && Object.hasOwn(values,key)) value=values[key];
+            }
+            state[key]=value;
+          }
+        };
+        addEventListener('orvlet-receipt',event=>{
+          const {job,status}=JSON.parse(event.detail);
+          const request=pending.get(job);
+          if (!request) return;
+          pending.delete(job);
+          if (request.values) {
+            if (status==='saved') Object.assign(confirmed,request.values);
+            refresh(request.values);
+          }
+          if (status==='saved' || status==='generated') request.resolve(status);
+          else request.reject(new DOMException('Operation did not complete',status));
+        });
+        const fileEvent = detail => window.dispatchEvent(new CustomEvent('orvlet-download',{detail:JSON.stringify(detail)}));
+        const exportFile = (name,content) => {
+          const {job,promise}=receipt();
+          fileEvent({start:true,name,job});
+          Promise.resolve(content).then(blob=>{
+            const url=blob instanceof Blob ? URL.createObjectURL(blob) : null;
+            try { fileEvent({job,url:url || blob}); }
+            finally { if (url) URL.revokeObjectURL(url); }
+          }).catch(()=>fileEvent({job}));
+          return promise;
+        };
+        // Detached download links do not bubble clicks to the document.
         const clickAnchor = HTMLAnchorElement.prototype.click;
         HTMLAnchorElement.prototype.click = function() {
           if (this.isConnected || !this.hasAttribute('download')) return clickAnchor.call(this);
@@ -834,17 +1074,19 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
           for (const [k,v] of Object.entries(patch)) {
             if (!Object.hasOwn(state,k) || protectedKeys.includes(k)) throw Error('Unavailable state key');
             values[k] = typeof v === 'string' ? v : JSON.stringify(v);
+            if (typeof values[k] !== 'string') throw TypeError('Use a serializable value');
           }
+          const {job,promise}=receipt(values);
           Object.assign(state,values);
-          window.dispatchEvent(new CustomEvent('orvlet-save',{detail:JSON.stringify(values)}));
+          window.dispatchEvent(new CustomEvent('orvlet-save',{detail:JSON.stringify({job,patch:JSON.stringify(values)})}));
+          return promise;
         };
         const turns = initialTurns;
         const handlers = new Set();
         const onUpdate = callback => { handlers.add(callback); return () => handlers.delete(callback); };
         window.addEventListener('orvlet-update', ({detail}) => {
-          for (const [key,value] of Object.entries(detail.changes)) {
-            if (Object.hasOwn(state,key)) state[key]=value;
-          }
+          Object.assign(confirmed,detail.changes);
+          refresh(detail.changes);
           if (detail.turns) turns.splice(0,turns.length,...detail.turns);
           for (const handler of handlers) handler(detail);
         });
@@ -876,12 +1118,15 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             }
             guard self.web === webView else { return }
             do {
-                let listens = try await webView.callAsyncJavaScript(source,arguments:["probing":self.isolated,"reduceMotion":self.reduceMotion,"resources":(program.resources ?? [:]).mapValues(\.dataURL),"fragment":program.html,"styles":program.css ?? "",
+                _ = try await webView.callAsyncJavaScript("window.installControls(fragment)",arguments:["fragment":program.html],in:nil,contentWorld:Self.world)
+                let listens = try await webView.callAsyncJavaScript(source,arguments:["probing":self.isolated,"reduceMotion":self.reduceMotion,"resources":(program.resources ?? [:]).mapValues(\.dataURL),"styles":program.css ?? "",
                     "state":self.state,"watchKey":self.observeInputRead ?? "","protectedKeys":Array(self.readOnly),"drafts":self.drafts,"accent":self.accent,"initialTurns":self.turns.map { ["input":$0.input,"output":$0.output] }],in:nil,contentWorld:.page)
                 guard self.web === webView else { return }
                 if program.live == true && (listens as? Bool) != true {
                     return self.fail("Register onUpdate in a live app to render changes without reloading.")
                 }
+                _ = try await webView.callAsyncJavaScript("window.registerLegacyControls(); window.cardObjects?.refresh()",arguments:[:],in:nil,contentWorld:Self.world)
+                guard self.web === webView else { return }
                 self.ready = true
                 for update in self.pendingUpdates { self.dispatch(update) }
                 self.pendingUpdates.removeAll()
@@ -914,27 +1159,29 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             return completionHandler([sample])
         }
         #if DEBUG
-        if isolated || privateClipboard { return completionHandler(testSelection) }
+        if isolated { return completionHandler(testSelection) }
         #else
         if isolated { return completionHandler(nil) }
         #endif
-        guard mount?.ready() == true, let window = webView.window else { return completionHandler(nil) }
-        if let model = projectModel, let mount, hasActiveProject {
-            let picker = AttachmentPicker(model:model, owner:mount.id, multiple:parameters.allowsMultipleSelection)
-            if let menu = picker.menu() {
-                menu.popUp(positioning:nil, at:webView.convert(window.mouseLocationOutsideOfEventStream,from:nil), in:webView)
-                guard web === webView, mount.ready(), hasActiveProject else { return completionHandler(nil) }
-                switch picker.choice {
-                case .cancelled: return completionHandler(nil)
-                case .attached(let items):
-                    do { completionHandler(try picker.files(items)) }
-                    catch {
-                        completionHandler(nil)
-                        onFileError?("无法读取所选附件。请重新选择。","Unable to read the selected attachments. Choose again.")
-                    }
-                    return
-                case .finder: break
+        guard let binding = activeBinding(in:webView), let model = projectModel, let window = webView.window else { return completionHandler(nil) }
+        let finish:([URL]?) -> Void = { urls in completionHandler(binding.current() ? urls : nil) }
+        #if DEBUG
+        if privateClipboard { return finish(chooseTestFiles?()) }
+        #endif
+        let picker = AttachmentPicker(model:model, owner:binding.id, multiple:parameters.allowsMultipleSelection)
+        if let menu = picker.menu() {
+            menu.popUp(positioning:nil, at:webView.convert(window.mouseLocationOutsideOfEventStream,from:nil), in:webView)
+            guard binding.current() else { return completionHandler(nil) }
+            switch picker.choice {
+            case .cancelled: return completionHandler(nil)
+            case .attached(let items):
+                do { finish(try picker.files(items)) }
+                catch {
+                    completionHandler(nil)
+                    onFileError?("无法读取所选附件。请重新选择。","Unable to read the selected attachments. Choose again.")
                 }
+                return
+            case .finder: break
             }
         }
         Diagnostics.record("card_file", ["stage":"open_panel"])
@@ -944,12 +1191,24 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
         filePanel = panel
         panel.begin { [weak self] response in
             self?.filePanel = nil
-            completionHandler(response == .OK && self?.web === webView && self?.mount?.ready() == true && webView.window === window ? panel.urls : nil)
+            finish(response == .OK && webView.window === window ? panel.urls : nil)
         }
     }
 
-    private func fileError(_ zh:String, _ en:String) {
+    private func reply(to job:String?, status:String) {
+        guard let job, !job.isEmpty else { return }
+        web?.callAsyncJavaScript("dispatchEvent(new CustomEvent('orvlet-receipt',{detail:JSON.stringify({job,status})}))",
+            arguments:["job":job,"status":status],in:nil,in:.page) { _ in }
+    }
+
+    private func finishExportJob(_ status:String) {
+        reply(to:exportJob,status:status)
+        exportJob = nil
+    }
+
+    private func fileError(_ zh:String, _ en:String, status:String = "NotReadableError") {
         exportResult = .failed
+        finishExportJob(status)
         if isolated || privateClipboard { return fail(en) }
         Diagnostics.record("card_file", ["stage":"export_failed"])
         onFileError?(zh,en)
@@ -957,18 +1216,13 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
 
     private func offerExport(_ name: String, base64: String) {
         guard ready, filePanel == nil, let operation = exportID else { return }
-        guard !name.isEmpty, name.utf8.count <= 200, !name.hasPrefix("."),
-              !name.contains(where: { "/:\\".contains($0) || $0.isNewline }),
-              name.rangeOfCharacter(from:.controlCharacters) == nil,
-              base64.utf8.count <= ((Self.exportLimit + 2) / 3) * 4,
-              let data = Data(base64Encoded:base64), !data.isEmpty, data.count <= Self.exportLimit
-        else { return fileError("请检查文件名和大小，导出上限为 32 MiB。","Check the filename and file size. The export limit is 32 MiB.") }
-        let output = WorkflowOutput(filename:name,data:data)
-        do { try output.verifyPreview() }
-        catch { return fileError("导出内容与文件类型不符。","The exported content does not match its file type.") }
+        guard let output = WorkflowOutput.exported(name:name,base64:base64) else {
+            return fileError("请检查文件名、类型和大小，导出上限为 32 MiB。","Check the filename, type and size. The export limit is 32 MiB.")
+        }
         exportResult = .generated(output)
-        if isolated || privateClipboard { return }
-        guard mount?.ready() == true, web?.window != nil else { return }
+        if isolated { return finishExportJob("generated") }
+        if privateClipboard { return }
+        guard mount?.ready() == true, web?.window != nil else { return finishExport(to:nil) }
         Diagnostics.record("card_file", ["stage":"save_panel"])
         let panel = output.savePanel()
         filePanel = panel
@@ -983,14 +1237,16 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
         guard case .generated(let output) = exportResult else { return }
         guard let destination else {
             exportResult = .cancelled
+            finishExportJob("AbortError")
             Diagnostics.record("card_file", ["stage":"cancelled"])
             return
         }
         do {
             try output.writeVerified(to:destination)
             exportResult = .saved
+            finishExportJob("saved")
             Diagnostics.record("card_file", ["stage":"saved"])
-        } catch { fileError("未能确认文件已保存，请检查保存位置。","Could not verify the saved file. Check the destination.") }
+        } catch { fileError("未能确认文件已保存，请检查保存位置。","Could not verify the saved file. Check the destination.",status:"NotWritableError") }
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -1019,6 +1275,11 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let web, message.webView === web, message.frameInfo.isMainFrame,
               let body = message.body as? [String:Any] else { return }
+        if let visible = body["stopVisible"] as? Bool {
+            hasStopControl = visible
+            projectModel?.objectWillChange.send()
+            return
+        }
         if let signal = body["activity"] as? [String:Any] {
             receiveActivity(signal)
             return
@@ -1027,8 +1288,9 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             handleProjectRead(body, web:web)
             return
         }
-        if let job = body["paste"] as? String {
-            requestImagePaste(job,step:body["step"] as? String,web:web)
+        if let job = body["paste"] as? String, let control = body["control"] as? String {
+            requestPaste(job,textOnly:body["textOnly"] as? Bool == true,step:body["step"] as? String,
+                         control:control,declared:body["declared"] as? String ?? "",web:web)
             return
         }
         if isolated, body["clipboardRejected"] as? Bool == true {
@@ -1045,8 +1307,14 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             return
         }
         if let id = body["operation"] as? Int {
-            guard ready, filePanel == nil, !isolated || body["step"] as? String == probeStep else { return }
+            guard ready, filePanel == nil, !isolated || body["step"] as? String == probeStep else {
+                if body["fileStart"] as? Bool == true { reply(to:body["job"] as? String,status:"NotAllowedError") }
+                else if id == exportID, exportResult == nil { finishExportJob("AbortError") }
+                return
+            }
             if body["fileStart"] as? Bool == true {
+                finishExportJob("AbortError")
+                exportJob = body["job"] as? String
                 exportID = id
                 exportResult = nil
                 exportControl = body["control"] as? String
@@ -1064,14 +1332,23 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
         else if let name = body["action"] as? String, let fields = body["fields"] as? [String:String] {
             action?(name,fields)
         } else if let raw = body["patch"] as? String {
+            var status = "InvalidStateError"
+            defer { reply(to:body["saveJob"] as? String,status:status) }
             guard raw.utf8.count <= CardProgram.storageBudget * 6, let patch = try? JSONDecoder().decode([String:String].self,from:Data(raw.utf8)),
                   patch.keys.allSatisfy({ state[$0] != nil && !readOnly.contains($0) }), CardProgram.fits(state.merging(patch) { _,new in new }) else {
-                return fail("Save declared keys within the card storage budget.")
+                status = "QuotaExceededError"
+                if isolated { fail("Save declared keys within the card storage budget.") }
+                else { onFileError?("未保存，请检查字段和存储空间。","Not saved. Check the fields and storage space.") }
+                return
             }
             let changes = patch.filter { state[$0.key] != $0.value }
-            guard !changes.isEmpty else { return }
-            guard persist?(changes) ?? isolated else { return fail("This card changed. Reopen it to continue.") }
+            if !changes.isEmpty, !(persist?(changes) ?? isolated) {
+                if isolated { fail("This card changed. Reopen it to continue.") }
+                else { onFileError?("更改未保存。请检查卡片版本和存储后重试。","Not saved. Check the card version and storage before retrying.") }
+                return
+            }
             state.merge(changes) { _, new in new }
+            status = "saved"
         } else if body["error"] != nil { fail("App event failed. Check your handlers and saved state keys.") }
         else if let focus = body["focus"] as? Bool { interaction?(focus) }
         else if let height = body["height"] as? Double, height.isFinite, height > 0,
@@ -1092,25 +1369,30 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
                       surface.markup.program == self.program else { return }
                 let phase: String
                 var text = ""
+                var failure: [String:Any]?
                 switch event {
                 case .started: phase = "started"
                 case .progress(let preview): phase = "progress"; text = preview
                 case .completed(let result): phase = "completed"; text = result
-                case .failed: phase = "failed"
+                case .failed(let cause):
+                    phase = "failed"
+                    failure = cause.details(model.settings.commandBarLanguage)
                 case .cancelled: phase = "cancelled"
                 }
                 self.update(surface.state, phase:phase, text:text, action:token.action, runID:token.id.uuidString,
-                            history:phase == "completed" ? model.work.artifact(artifact)?.displayHistory : nil)
+                            history:phase == "completed" ? model.work.artifact(artifact)?.displayHistory : nil,
+                            failure:failure)
             }
         }
     }
 
     func update(_ values: [String:String], phase: String = "state", text: String = "", action: String = "",
-                runID: String = "", history: [CardTurn]? = nil) {
+                runID: String = "", history: [CardTurn]? = nil, failure: [String:Any]? = nil) {
         let changes = values.filter { state[$0.key] != $0.value }
         guard !changes.isEmpty || phase != "state" else { return }
         state = values
         var detail: [String:Any] = ["changes":changes, "phase":phase, "text":text, "action":action, "runID":runID]
+        detail["error"] = failure
         if let history {
             turns = history
             detail["turns"] = history.map { ["input":$0.input,"output":$0.output] }
@@ -1132,6 +1414,8 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
     }
 
     func invalidate() {
+        finishExportJob("AbortError")
+        pasteJob?.cancel()
         pasteMenu?.cancelTracking()
         pendingSample = nil
         for file in probeFiles { try? FileManager.default.removeItem(at:file.deletingLastPathComponent()) }
@@ -1194,9 +1478,10 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
         session.privateClipboard = model.isLiveTest
         #endif
         session.interfaceLanguage = CommandBarLanguage(interfaceLanguage:model.settings.preferredInterfaceLanguage)
-        let web = session.makeView()
         let id = task.id
         let app = task.presentation.program
+        let web = session.makeView(explicitActions: task.taskSurface?.explicitActions ?? [],
+                                   observeStop: app?.live == true && task.modelWorkflow != nil)
         let selected = model.work.view(id)?.selected
         coordinator.selected = selected
         let mount = ProjectSurface.Mount(web, id:id) { [weak session, weak model] in
@@ -1205,6 +1490,8 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
                 model.sideTasks.first(where:{ $0.id == id })?.presentation.program == app
         }
         session.mount = mount
+        (web as? CardObjectView)?.objects.model = model
+        (web as? CardObjectView)?.objects.mount = mount
         session.activity.toggle = { [weak session, weak mount] in
             guard mount?.ready() == true else { return }
             session?.toggleActivity()
@@ -1311,13 +1598,14 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
 
     func update(_ container: NSView, coordinator: Coordinator) {
         coordinator.session.interaction = interaction
-        if task.presentation.program?.live == true, coordinator.selected == model.work.view(task.id)?.selected,
+        let bindingsChanged = coordinator.session.explicitActions != (task.taskSurface?.explicitActions ?? [])
+        if !bindingsChanged, task.presentation.program?.live == true, coordinator.selected == model.work.view(task.id)?.selected,
            let surface = task.taskSurface, surface.state.keys == coordinator.session.state.keys {
             coordinator.session.readOnly = surface.hostOutputKeys
             coordinator.session.update(surface.state)
             return
         }
-        guard coordinator.selected != model.work.view(task.id)?.selected ||
+        guard bindingsChanged || coordinator.selected != model.work.view(task.id)?.selected ||
               coordinator.session.state != (task.taskSurface?.state ?? [:]) else { return }
         coordinator.session.invalidate()
         container.subviews.forEach { $0.removeFromSuperview() }

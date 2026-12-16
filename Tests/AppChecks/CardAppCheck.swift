@@ -54,15 +54,12 @@ enum CardAppCheck {
 
     static func checkMountedPreview(_ page:WKWebView, model:AppModel, id:UUID, mirrored:Bool) async throws {
         guard model.isLiveTest, let session = page.uiDelegate as? CardAppSession else { throw PipelineFailure.presentation }
+        session.testFrame = try sampleFrame().0
+        defer { session.testFrame = nil }
         try await CardAppProbe.click(page,"button[data-device-preview]")
-        try await GoalProtocolCheck.waitFor { session.preview?.superview != nil }
-        guard let preview = session.preview, !preview.running, let allow = confirmation(preview) else {
-            throw AppError.message("No native approval for the delivered preview")
-        }
+        try await GoalProtocolCheck.waitFor { session.preview?.running == true }
+        guard let preview = session.preview, confirmation(preview) == nil else { throw PipelineFailure.presentation }
         defer { preview.dismiss() }
-        preview.simulatedFrame = try sampleFrame().0
-        allow.performClick(nil)
-        try await GoalProtocolCheck.waitFor { preview.running }
         try checkImage(preview,mirrored:mirrored,model:model,id:id)
     }
 
@@ -195,7 +192,7 @@ enum CardAppCheck {
         }
         try press("request-all-permissions")
         try await GoalProtocolCheck.waitFor {
-            model.cameraStatus == .projectApproval && model.microphoneReadiness == .ready && model.calendarReadiness == .ready
+            model.cameraStatus == .systemAuthorized && model.microphoneReadiness == .ready && model.calendarReadiness == .ready
         }
         guard MacPrivacy.allCases.allSatisfy({ $0.info.route == .prompt ? $0.state(model) == .ready : $0.state(model) == .unchecked }) else {
             throw AppError.message("Permission batch omitted a request or claimed access it could not grant")
@@ -290,6 +287,7 @@ enum CardAppCheck {
         _ = try await page.evaluateJavaScript("document.querySelector('button').click()")
         try await Task.sleep(for:.milliseconds(100))
         guard session.preview == nil else { throw AppError.message("A synthetic click requested the camera") }
+        model.preferences.set("ask",forKey:OperationReview.modeKey)
         try await CardAppProbe.click(page,"button")
         try await GoalProtocolCheck.waitFor { session.preview?.superview != nil }
         guard let cancelled = session.preview, let stale = confirmation(cancelled) else { throw PipelineFailure.presentation }
@@ -310,7 +308,7 @@ enum CardAppCheck {
         try await GoalProtocolCheck.waitFor { session.preview?.superview != nil }
         guard let preview = session.preview, !preview.running, model.cameraStatus == .permissionNeeded,
               let allow = confirmation(preview) else {
-            throw AppError.message("Missing native per-project confirmation")
+            throw AppError.message("Ask Every Time did not offer camera confirmation")
         }
         preview.layoutSubtreeIfNeeded()
         guard !allow.visibleRect.isEmpty, preview.bounds.contains(allow.convert(allow.bounds,to:preview)),
@@ -329,16 +327,21 @@ enum CardAppCheck {
         preview.checkAccess()
         guard !preview.running, preview.layer?.contents == nil, SystemAccess.camera.state(in:model) == .blocked else { throw AppError.message("Preview survived camera revocation") }
         preview.dismiss()
+        model.preferences.set("automatic",forKey:OperationReview.modeKey)
+        model.simulatedCameraStatus = .permissionNeeded
+        try await checkMountedPreview(page,model:model,id:id,mirrored:true)
+        guard model.cameraStatus == .systemAuthorized else { throw PipelineFailure.execution }
+        try await checkMountedPreview(page,model:model,id:id,mirrored:true)
         for (name,ext) in [("microphone","m4a"),("screen","png"),("screen","mov")] {
             try await checkCapture(name,ext:ext,page:page,session:session,model:model,id:id)
         }
-        model.simulatedCameraStatus = .projectApproval
+        model.simulatedCameraStatus = .systemAuthorized
         _ = try await page.evaluateJavaScript("document.querySelector('button').removeAttribute('data-device-preview'); document.querySelector('button').onclick=()=>navigator.mediaDevices.getUserMedia({video:true,audio:false}).catch(()=>{});true")
         try await CardAppProbe.click(page,"button")
         try await GoalProtocolCheck.waitFor { session.preview?.superview != nil }
         guard let next = session.preview, next !== preview, !next.running,
               let consent = confirmation(next) else {
-            throw AppError.message("System approval bypassed the next project confirmation")
+            throw AppError.message("An unbound media request bypassed the native review")
         }
         next.simulatedFrame = pixels
         consent.performClick(nil)
@@ -356,7 +359,7 @@ enum CardAppCheck {
                 "Same-name clipboard queues preserve identity, ignore stale sessions and protect newer contents on return and reopen",
                 "A delayed copy succeeds alone and cannot overwrite a later copy from a second WebKit card",
                 "A mounted WebKit card reads real thermal pressure, and display dimensions match the host",
-                "Synthetic clicks and isolated probes cannot request hardware. A trusted click requires native confirmation",
+                "One bound click renders the simulated frame with or without prior system permission. Unbound requests still require review",
                 "Opening permission details is passive. Explicit setup covers daily and advanced access without enabling external services",
                 "Trusted microphone and screen controls round-trip synthetic M4A, PNG and MOV. Denial, cancellation and stale saves leave no private attachment",
                 "Retake and cancelled saves keep control of synthetic media. Reopened JPEG files preserve original and transformed pixels",
@@ -446,6 +449,174 @@ enum CardAppCheck {
         }
     }
 
+    private static func pasteText() async throws {
+        let trial = FreshExperiment(), model = trial.model
+        let launcher = GoalProtocolCheck.launcher(model), id = UUID()
+        let board = NSPasteboard.withUniqueName()
+        defer {
+            board.releaseGlobally()
+            model.removePresentation(id)
+            launcher.commandPanel?.orderOut(nil)
+            launcher.panel.orderOut(nil)
+            trial.finish()
+        }
+        let app = CardProgram(html:"""
+            <textarea rows="3" style="width:100%">Draft</textarea>
+            <button id="paste">Paste</button><button id="item" data-paste="text">Read item</button><button id="copy">Copy</button>
+            <output>Ready</output>
+            """,script:"""
+            const field=document.querySelector('textarea'), out=document.querySelector('output');
+            document.querySelector('#paste').onclick=async()=>{
+              try {field.value=await navigator.clipboard.readText();out.textContent=field.value}
+              catch(e){out.textContent=e.name}
+            };
+            document.querySelector('#item').onclick=async()=>{
+              try {
+                const [item]=await navigator.clipboard.read();
+                if(item.types.join()!=='text/plain') throw Error();
+                field.value=await (await item.getType('text/plain')).text();
+                out.textContent=field.value;
+              } catch(e){out.textContent=e.name}
+            };
+            document.querySelector('#copy').onclick=async()=>{
+              try {await navigator.clipboard.writeText(field.value);out.textContent='Copied'}
+              catch(e){out.textContent=e.name}
+            };
+            """,checks:[.init(selector:"#paste",value:"Lab notes",text:"Lab notes",sampleFile:"notes.txt"),
+                        .init(selector:"#item",value:"蓝莓 42",text:"蓝莓 42",sampleFile:"fruit.txt"),
+                        .init(selector:"#copy",copied:"蓝莓 42")])
+        let surface = TaskSurface(title:"Notebook",markup:try app.markup(),fields:[],actions:[],state:[:])
+        try await CardAppProbe.verify(surface)
+        try model.commitTaskSurface(surface,id:id,ticket:nil)
+        model.hideCommandPanel(restoreFocus:false)
+        model.detachTask(id,at:NSPoint(x:-16000,y:-16000))
+        let web = try await GoalProtocolCheck.deliveredWeb(id,model:model,launcher:launcher,containing:["Ready"])
+        guard let session = web.uiDelegate as? CardAppSession, session.privateClipboard else { throw PipelineFailure.presentation }
+        session.testClipboard = board
+        var approvals = 0
+        session.testPasteMenu = { menu in
+            guard menu.items.count == 1, menu.items[0].isEnabled,
+                  ["允许粘贴文字","Allow Text Paste"].contains(menu.items[0].title) else { return false }
+            approvals += 1
+            if approvals == 2 {
+                board.clearContents()
+                board.setString("newer value",forType:.string)
+            }
+            return approvals != 1
+        }
+        func click(_ target:String, synthetic:Bool = false) async throws -> [String] {
+            _ = try await web.evaluateJavaScript("document.querySelector('output').textContent='Ready'")
+            if synthetic { _ = try await web.evaluateJavaScript("document.querySelector('#paste').click()") }
+            else { try await CardAppProbe.click(web,target) }
+            try await GoalProtocolCheck.waitFor { try await web.evaluateJavaScript("document.querySelector('output').textContent!=='Ready'") as? Bool == true }
+            return try await web.evaluateJavaScript("[document.querySelector('textarea').value,document.querySelector('output').textContent]") as? [String] ?? []
+        }
+        let denied = ["Draft","NotAllowedError"]
+        board.clearContents()
+        board.setString("original",forType:.string)
+        guard try await click("#paste",synthetic:true) == denied, approvals == 0,
+              try await click("#paste") == ["original","original"], approvals == 0 else {
+            throw AppError.message("Bound text paste must fill the actual field with no extra review. Prompts: \(approvals)")
+        }
+        model.preferences.set("ask",forKey:OperationReview.modeKey)
+        _ = try await web.evaluateJavaScript("document.querySelector('textarea').value='Draft'")
+        guard try await click("#paste") == denied, approvals == 1,
+              try await click("#paste") == denied, approvals == 2 else {
+            throw AppError.message("A synthetic, cancelled or stale text paste reached the page")
+        }
+        board.clearContents()
+        guard try await click("#paste") == denied, approvals == 2 else { throw AppError.message("Empty paste changed the draft") }
+        let input = "蓝莓 🌊\n</textarea> 'quoted' \\math{n}\n" + String(repeating:"task-switching ",count:4700)
+        board.setString(input,forType:.string)
+        guard try await click("#paste") == [input,input], approvals == 3 else {
+            throw AppError.message("Approved clipboard text did not reach the existing field intact")
+        }
+        board.clearContents()
+        board.setString("Round trip",forType:.string)
+        model.preferences.set("automatic",forKey:OperationReview.modeKey)
+        guard try await click("#item") == ["Round trip","Round trip"], approvals == 3 else { throw PipelineFailure.execution }
+        board.clearContents()
+        guard try await click("#copy") == ["Round trip","Copied"], board.string(forType:.string) == "Round trip",
+              model.attachments(for:id).isEmpty, model.workJobs.isEmpty else { throw PipelineFailure.execution }
+        _ = try await web.evaluateJavaScript("document.querySelector('#item').dataset.paste='image';true")
+        board.clearContents()
+        board.setString("different",forType:.string)
+        guard try await click("#item") == ["Round trip","NotAllowedError"], approvals == 3 else {
+            throw AppError.message("A modified paste declaration inherited approval")
+        }
+    }
+
+    private static func legacyControls() async throws {
+        let trial = FreshExperiment(), model = trial.model
+        let launcher = GoalProtocolCheck.launcher(model), id = UUID()
+        let board = NSPasteboard.withUniqueName()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".txt")
+        defer {
+            try? FileManager.default.removeItem(at:file)
+            board.releaseGlobally()
+            model.removePresentation(id)
+            launcher.commandPanel?.orderOut(nil)
+            launcher.panel.orderOut(nil)
+            trial.finish()
+        }
+        let program = CardProgram(html:"""
+            <textarea>Draft</textarea><button id="a">Import</button><button id="b">Paste</button>
+            <input type="file"><output>Ready</output>
+            """,script:"""
+            const field=document.querySelector('textarea'), out=document.querySelector('output');
+            const read=()=>navigator.clipboard.readText();
+            document.querySelector('#a').onclick=async()=>{
+                const results=await Promise.allSettled([read(),read()]);
+                field.value=results[0].value||'Blocked';
+                out.textContent=results[1].status;
+            };
+            document.querySelector('#b').onclick=async()=>{
+                try { out.textContent=await read() } catch(e) { out.textContent=e.name }
+            };
+            document.querySelector('input').onchange=async e=>{
+                out.textContent=await e.target.files[0].text();
+            };
+            """,checks:[.init(selector:"output",visibleText:"Ready")])
+        try model.commitTaskSurface(TaskSurface(title:"Index",markup:try program.markup(),fields:[],actions:[],state:[:]),id:id,ticket:nil)
+        model.hideCommandPanel(restoreFocus:false)
+        model.detachTask(id,at:NSPoint(x:-16000,y:-16000))
+        let web = try await GoalProtocolCheck.deliveredWeb(id,model:model,launcher:launcher,containing:["Ready"])
+        guard let session = web.uiDelegate as? CardAppSession, session.privateClipboard else { throw PipelineFailure.presentation }
+        session.testClipboard = board
+        var prompts = 0
+        session.testPasteMenu = { _ in prompts += 1; return false }
+        board.clearContents()
+        board.setString("Specimen 47",forType:.string)
+        func output() async throws -> String {
+            try await web.evaluateJavaScript("document.querySelector('output').textContent") as? String ?? ""
+        }
+        try await CardAppProbe.click(web,"#a")
+        try await GoalProtocolCheck.waitFor { try await output() == "rejected" }
+        guard try await web.evaluateJavaScript("document.querySelector('textarea').value") as? String == "Specimen 47",
+              prompts == 0 else { throw AppError.message("Old control did not fill the draft exactly once") }
+        board.clearContents()
+        board.setString("Keep private",forType:.string)
+        try await CardAppProbe.click(web,"#b")
+        try await GoalProtocolCheck.waitFor { try await output() != "rejected" }
+        guard try await output() == "NotAllowedError", prompts == 0 else { throw AppError.message("An unrelated button read clipboard text") }
+        try Data("From disk".utf8).write(to:file)
+        var picks = 0
+        session.chooseTestFiles = {
+            picks += 1
+            if picks == 2 { OperationReview.revoke(UUID(),defaults:model.preferences) }
+            return [file]
+        }
+        defer { session.chooseTestFiles = nil }
+        try await CardAppProbe.click(web,"input")
+        try await GoalProtocolCheck.waitFor { try await output() == "From disk" }
+        _ = try await web.evaluateJavaScript("document.querySelector('input').value='';true")
+        try await CardAppProbe.click(web,"input")
+        try await GoalProtocolCheck.waitFor { picks == 2 }
+        guard try await web.evaluateJavaScript("document.querySelector('input').files.length") as? Int == 0, prompts == 0 else {
+            throw AppError.message("Revoked picker selection reached the project")
+        }
+    }
+
     private static func pasteImages() async throws {
         let trial = FreshExperiment(), model = trial.model
         let launcher = GoalProtocolCheck.launcher(model), id = UUID()
@@ -524,9 +695,11 @@ enum CardAppCheck {
         try await GoalProtocolCheck.waitFor { try await result() == "NotAllowedError" }
         guard approvals == 0 else { throw AppError.message("A synthetic click reached the paste menu") }
         _ = try await web.evaluateJavaScript("document.querySelector('output').textContent='Ready'")
+        model.preferences.set("ask",forKey:OperationReview.modeKey)
         try await CardAppProbe.click(web,"button")
         try await GoalProtocolCheck.waitFor { try await result() == "NotAllowedError" }
         guard approvals == 1 else { throw AppError.message("Paste cancellation was not honored") }
+        model.preferences.set("automatic",forKey:OperationReview.modeKey)
         _ = try await web.evaluateJavaScript("document.querySelector('output').textContent='Ready'")
         try await CardAppProbe.click(web,"button")
         try await GoalProtocolCheck.waitFor { try await result() != "Ready" }
@@ -536,7 +709,7 @@ enum CardAppCheck {
               try paste() else { throw PipelineFailure.execution }
         try await GoalProtocolCheck.waitFor { try await result() != button || !model.attachments(for:id).isEmpty }
         let key = try await result(), attachments = model.attachments(for:id).count
-        guard button == "1 × 48×24", key == "2 × 48×24", attachments == 0 else {
+        guard button == "1 × 48×24", key == "2 × 48×24", attachments == 0, approvals == 1 else {
             throw AppError.message("Image paste failed. Button: \(button), Cmd+V: \(key), attachments: \(attachments)")
         }
         guard try await web.evaluateJavaScript("""
@@ -720,7 +893,7 @@ enum CardAppCheck {
         defer { panel.setContentSize(originalSize) }
         for dark in [false,true] {
             let session = CardAppSession()
-            session.privateClipboard = true
+            session.isolated = true
             session.interfaceLanguage = .chinese
             let web = session.makeView()
             web.appearance = NSAppearance(named:dark ? .darkAqua : .aqua)
@@ -954,6 +1127,134 @@ enum CardAppCheck {
         catch let error as ToolArgumentError where error.path == "$.app.checks" {}
     }
 
+    private static func runtimeReceipts(_ panel:NSPanel) async throws {
+        var failures = [String]()
+        let session = CardAppSession()
+        session.privateClipboard = true
+        session.isolated = true
+        let web = session.makeView(explicitActions:["sendMail"])
+        panel.contentView = web
+        defer { session.invalidate(); panel.contentView = nil }
+        var actions = [String]()
+        session.action = { name, _ in actions.append(name) }
+        let app = CardProgram(html:"""
+            <input type="email" data-field="input" required>
+            <button id="submit" type="button" data-action="sendMail">Send</button>
+            <button id="reset" type="button" data-action="process">Reset</button>
+            <button id="plain" data-action="ordinary">Submit</button>
+            <button id="export" data-download="report">Export</button>
+            <button id="reject" data-download="bad">Bad export</button>
+            <button id="save">Save</button>
+            """, script:"""
+            const field=document.querySelector('input'), submit=document.querySelector('#submit');
+            field.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();submit.click()}};
+            window.field=field;window.sendControl=submit;
+            window.receipts={};
+            const track=async(name,promise)=>{
+              receipts[name]='pending';
+              try { receipts[name]=String(await promise) }
+              catch(e) { receipts[name]=e.name }
+            };
+            document.querySelector('#export').onclick=()=>track('file',exportFile('item.txt',new Blob(['café'])));
+            document.querySelector('#reject').onclick=()=>track('error',exportFile('bad.txt',Promise.reject(Error('no bytes'))));
+            document.querySelector('#save').onclick=()=>track('state',save({note:'proposal'}));
+            window.note=()=>state.note;
+            window.persistNote=(id,note)=>track(id,save({note}));
+            """,valueKey:"note",checks:[.init(selector:"#save",expect:["note":"proposal"])])
+        session.load(try app.markup(),state:["input":"invalid","note":"original"])
+        try await GoalProtocolCheck.waitFor { session.ready || session.issue != nil }
+        func click(_ target: String) async throws {
+            try await CardAppProbe.click(web,target)
+            _ = try await web.evaluateJavaScript("void 0")
+            try await Task.sleep(for:.milliseconds(65))
+        }
+        func receipt(_ name:String) async throws -> String {
+            try await web.evaluateJavaScript("receipts.\(name) || 'absent'") as? String ?? "missing"
+        }
+        try await click("#submit")
+        try await click("#plain")
+        if !actions.isEmpty { failures.append("invalid email submitted") }
+        actions.removeAll()
+        try await click("#reset")
+        if actions != ["process"] { failures.append("non-submit action blocked") }
+        actions.removeAll()
+        _ = try await web.evaluateJavaScript("field.value='a@example.org';field.focus()")
+        try CardAppProbe.press(web,flags:.control)
+        try await Task.sleep(for:.milliseconds(95))
+        if !actions.isEmpty { failures.append("undeclared shortcut submitted") }
+        actions.removeAll()
+        _ = try await web.evaluateJavaScript("sendControl.setAttribute('aria-keyshortcuts','Control+Enter');field.focus()")
+        try CardAppProbe.press(web,flags:.control)
+        try await Task.sleep(for:.milliseconds(95))
+        if actions != ["sendMail"] { failures.append("declared shortcut not delivered") }
+        session.isolated = false
+        try await click("#export")
+        try await GoalProtocolCheck.waitFor { session.exported != nil }
+        if try await receipt("file") != "pending" { failures.append("export resolved before save") }
+        session.finishExport(to:nil)
+        try await Task.sleep(for:.milliseconds(70))
+        if try await receipt("file") != "AbortError" { failures.append("cancelled export reported success") }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".txt")
+        defer { try? FileManager.default.removeItem(at:url) }
+        try await click("#export")
+        try await GoalProtocolCheck.waitFor { session.exported != nil }
+        session.finishExport(to:url)
+        try await Task.sleep(for:.milliseconds(70))
+        if try await receipt("file") != "saved" || (try? String(contentsOf:url,encoding:.utf8)) != "café" {
+            failures.append("verified export receipt missing")
+        }
+        try await click("#export")
+        try await GoalProtocolCheck.waitFor { session.exported != nil }
+        session.finishExport(to:url.appendingPathComponent("invalid"))
+        try await Task.sleep(for:.milliseconds(70))
+        if try await receipt("file") != "NotWritableError" { failures.append("write failure reported success") }
+        try await click("#reject")
+        if try await receipt("error") != "NotReadableError" { failures.append("rejected bytes reported success") }
+        session.persist = { _ in false }
+        try await click("#save")
+        let state = try await web.evaluateJavaScript("window.note()") as? String
+        if state != "original" || session.state["note"] != "original" { failures.append("failed save left divergent state") }
+        if try await receipt("state") != "InvalidStateError" { failures.append("missing rejection for failed save") }
+        session.persist = { $0["note"] == "latest" }
+        let rapid = try await web.callAsyncJavaScript("""
+            const first=persistNote('first','rejected'), second=persistNote('second','latest');
+            const immediate=note();
+            await Promise.all([first,second]);
+            await persistNote('third','rejected');
+            return [immediate,note(),receipts.first,receipts.second,receipts.third];
+            """, arguments:[:],in:nil,contentWorld:.page) as? [String]
+        if rapid != ["latest","latest","InvalidStateError","saved","InvalidStateError"] || session.state["note"] != "latest" {
+            failures.append("overlapping saves lost the latest confirmed edit")
+        }
+        var partial = CardProgram(html:"<button id='advance'>Next</button><button id='stop'>Stop</button><output>Ready</output>",
+            script:"document.querySelector('#advance').onclick=()=>save({n:'1'})",
+            valueKey:"n",checks:[.init(selector:"#advance",expect:["n":"1"]),.init(selector:"#stop",text:"Ready")])
+        func queue() throws -> TaskSurface {
+            TaskSurface(title:"Queue",markup:try partial.markup(),fields:[],actions:[],state:["n":"0"])
+        }
+        do {
+            try await CardAppProbe.verify(queue())
+            failures.append("one success hid a second unchanged result")
+        } catch let error as ToolArgumentError where error.checkFailure == .coverage && error.checkStep == 2 {}
+        let goals = try DeliveryGoal.decode([["evidence":"project","target":"new","result":"Queue controls",
+                                              "interactions":["advance","stop"]] as [String:Any]])
+        try DeliveryGoal.validate(goals)
+        let required = Set(goals[0].interactions ?? [])
+        partial.checks = [.init(selector:"#advance",expect:["n":"1"],goal:"advance")]
+        for checks in [partial.checks,partial.checks + [.init(selector:"output",visibleText:"Ready",goal:"stop")]] {
+            partial.checks = checks
+            do {
+                try await CardAppProbe.verify(queue(),interactions:required)
+                failures.append("a missing interaction passed verification")
+            } catch let error as ToolArgumentError where error.checkFailure == .coverage && error.issue.contains("stop") {}
+        }
+        partial.html += "<button id='alsoStop'>Pause</button>"
+        partial.script += "; document.querySelector('#alsoStop').onclick=document.querySelector('#stop').onclick=()=>save({n:'2'})"
+        partial.checks[1] = .init(selector:"#stop",expect:["n":"2"],goal:"stop")
+        try await CardAppProbe.verify(queue(),interactions:required)
+        if !failures.isEmpty { throw AppError.message(failures.joined(separator:" / ")) }
+    }
+
     static func run() async throws -> [String] {
         var results = [String]()
         results += try await GeneratedToolCheck.run()
@@ -968,6 +1269,19 @@ enum CardAppCheck {
         let panel = NSPanel(contentRect:NSRect(x:0,y:0,width:300,height:220),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
         panel.isReleasedWhenClosed = false
         defer { panel.contentView = nil; panel.close() }
+        try await cardModelProgress(panel)
+        results.append("A floating card keeps AI progress, output and cancellation local while an unrelated request remains in the strip")
+        results.append("Card feedback persists the stronger model only for the selected project and the footer restores a manual or default choice")
+        try await readingModelChoice(panel)
+        results.append("Reading cards use the same controls and retain the choice through follow-ups without replaying earlier inputs")
+        try await cardModelSettings()
+        results.append("Card generation defaults to Luna Standard and keeps per-card settings separate from response modes and custom endpoints")
+        try await runtimeReceipts(panel)
+        results.append("Save and export receipts reflect actual outcomes, shortcuts and validity are honored, each asserted effect needs its own proof")
+        try await pasteText()
+        results.append("Text paste preserves drafts on cancellation, stale data and synthetic clicks. Both clipboard read APIs and copying work in a rendered card")
+        try await legacyControls()
+        results.append("An older unsampled paste fills one field once. A misleading caption grants no read. A picker only returns the current selection")
         try await pasteImages()
         results.append("A real card button and Cmd+V draw PNG and TIFF pixels once each without duplicating attachments or consuming text")
         results += try await deviceAccess()
@@ -1135,7 +1449,7 @@ enum CardAppCheck {
             try require(model.work.view(id)?.markup?.program?.css == style, "A whole stylesheet can change alongside a precise HTML edit")
             var stale = false
             do { _ = try await call("present_ui",["title":"Seats","appEdit":["edits":edits]]) }
-            catch let error as ToolArgumentError { stale = error.path == "$.appEdit.edits" }
+            catch let error as ToolArgumentError { stale = error.path == "$.appEdit.edits[0].find" && error.reasonCode == "fragment_missing" }
             try require(stale && model.work.artifact(key)?.values["seat"] == "B",
                         "A precise code edit preserves user state and a stale edit cannot overwrite it")
             _ = try await call("present_ui",["title":"Seats","restorePrevious":true])
@@ -1276,7 +1590,7 @@ enum CardAppCheck {
             """,css:"")
         try markup.validateModelButton()
         try markup.validateActions(coordinator.allowed,fields:["name","input"])
-        let state = HTMLCardView.renderState(["workflowStatus":"Ready","name":"name","input":"sample"],compact:false,formMode:true)
+        let state = HTMLCardView.renderState(["workflowStatus":"Ready","name":"name","input":"sample"],compact:false,formMode:true,interactive:["process"])
         web.loadHTMLString(HTMLCardView.document(fragment:markup.html,css:"",initialState:state),baseURL:nil)
         try await GoalProtocolCheck.waitFor { !web.isLoading }
         _ = try await web.evaluateJavaScript("document.querySelector('[role=button]').click();document.querySelector('input').focus()")
@@ -1365,6 +1679,263 @@ enum CardAppCheck {
                                               sampleProgress:"Bloom",action:"process",submitted:["input":"Orchid"])])
     }
 
+    private static func picker(_ view: NSView, _ name: String = "card-model") -> NSPopUpButton? {
+        if let control = view as? NSPopUpButton, control.identifier?.rawValue == name { return control }
+        for child in view.subviews { if let button = picker(child, name) { return button } }
+        return nil
+    }
+
+    private static func cardModelSettings() async throws {
+        let trial = FreshExperiment(), model = trial.model
+        defer { trial.finish() }
+        model.settings = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        model.settings.selectModelProvider(.gpt)
+        guard model.settings.defaultCardModel == .luna else { throw PipelineFailure.execution }
+        for mode in GPTMode.allCases {
+            var saved = model.settings.main
+            saved.gptMode = mode
+            for choice in CardModel.allCases {
+                let route = ModelWorkload.card(choice)
+                let endpoint = try route.endpoint(for: saved)
+                let payload = try ModelWire.body(endpoint: endpoint, messages: [["role":"user","content":"Fixture"]],
+                    tools: [], reasoning: false, requiredTool: nil, budget: .standard)
+                var custom = saved
+                custom.baseURL = "https://example.invalid/v1"
+                guard payload["model"] as? String == (choice == .luna ? "gpt-6-luna" : "gpt-6.2-sol"),
+                      payload["service_tier"] as? String == "default", try route.endpoint(for: custom) == custom else {
+                    throw AppError.message("Wrong card model for " + choice.title + " in " + mode.rawValue)
+                }
+            }
+        }
+        let host = NSHostingView(rootView: SettingsView(model: model, initialTab: 1))
+        let panel = NSPanel(contentRect: NSRect(x: -20000, y: -20000, width: 520, height: 710),
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.contentView = host
+        panel.orderBack(nil)
+        defer { panel.orderOut(nil); panel.contentView = nil }
+        let name = "default-card-model"
+        try await GoalProtocolCheck.waitFor { picker(host, name)?.title == "Luna" }
+        for choice in [CardModel.sol, .luna] {
+            guard let control = picker(host, name), let menu = control.menu,
+                  let item = control.item(withTitle: choice.title) else { throw PipelineFailure.presentation }
+            menu.performActionForItem(at: menu.index(of: item))
+            try await GoalProtocolCheck.waitFor { picker(host, name)?.title == choice.title }
+            guard let save = DebugHarness.accessibleElement("save-model-settings", in: host) else { throw PipelineFailure.presentation }
+            _ = save.perform(#selector(NSAccessibilityProtocol.accessibilityPerformPress))
+            try await GoalProtocolCheck.waitFor { model.settings.defaultCardModel == choice }
+            let saved = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(model.settings))
+            guard saved.defaultCardModel == choice, saved.main.gptMode == .performance else { throw PipelineFailure.execution }
+        }
+        try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-card-settings.png")
+    }
+
+    private static func readingModelChoice(_ panel: NSPanel) async throws {
+        let trial = FreshExperiment(), model = trial.model, id = UUID()
+        model.settings.main = Endpoint(baseURL: "https://api.openai.com/v1", model: AcceptanceModel.name)
+        model.settings.useFast = false
+        model.settings.defaultCardModel = .luna
+        let launcher = GoalProtocolCheck.launcher(model)
+        let prior = CardInference.checkWorkload
+        defer {
+            CardInference.checkWorkload = prior
+            model.readingRequests.cancel(id)
+            model.removePresentation(id)
+            launcher.commandPanel?.orderOut(nil)
+            launcher.panel.orderOut(nil)
+            panel.contentView = nil
+            trial.finish()
+        }
+        var routes = [ModelWorkload]()
+        CardInference.checkWorkload = { routes.append($0) }
+        model.readingRequests.completionCheck = { _, _ in "Two flights" }
+        let request = "Summarize the trip with two flights and a train"
+        let mid = model.appendMessage(request, isUser: true, taskID: id)
+        _ = model.readingRequests.begin(request, id: id, messageID: mid, intent: .summary, input: .inline)
+        try await GoalProtocolCheck.waitFor { model.cardModelSelection(id)?.canUpgrade == true }
+        guard let task = model.sideTasks.first(where: { $0.id == id }), let original = model.cardModelSelection(id) else {
+            throw PipelineFailure.presentation
+        }
+        let card = NSHostingView(rootView: ReadingCardView(model: model, task: task))
+        card.sizingOptions = []
+        panel.contentView = card
+        try await GoalProtocolCheck.waitFor { picker(card)?.title == "Luna" }
+        model.openTaskConversation(id)
+        model.commandUnderstandingCheck = { _ in #"{"action":"readingLayout","target":"t0","fontSize":18}"# }
+        try await GoalProtocolCheck.enter("This is too small to read. Enlarge the text.", model: model, launcher: launcher)
+        guard model.sideTasks.first(where: { $0.id == id })?.reading?.fontSize == 18,
+              model.cardModelSelection(id) == original else { throw AppError.message("Layout feedback changed the model") }
+        model.openTaskConversation(id)
+        model.commandUnderstandingCheck = { _ in #"{"action":"upgradeCardModel","target":"t0"}"# }
+        try await GoalProtocolCheck.enter("The summary left out a whole leg of my journey.", model: model, launcher: launcher)
+        try await GoalProtocolCheck.waitFor { picker(card)?.title == "Sol" }
+        guard routes == [.card(.luna)] else { throw AppError.message("A model change replayed the reading") }
+        do {
+            try model.setCardModel(.luna, in: id, expecting: original)
+            throw AppError.message("A stale model choice replaced a newer choice")
+        } catch PipelineFailure.targetUnavailable {}
+        model.readingRequests.submit("Include all connections", id: id)
+        try await GoalProtocolCheck.waitFor { model.sideTasks.first(where: { $0.id == id })?.reading?.phase == .complete }
+        let restored = try JSONDecoder().decode(ReadingContent.self, from: JSONEncoder().encode(model.sideTasks.first { $0.id == id }?.reading))
+        guard restored.cardModel == .sol, routes == [.card(.luna), .card(.sol)] else { throw PipelineFailure.execution }
+        try await GoalProtocolCheck.waitFor { picker(card)?.title == "Sol" }
+        try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-model-reading.png")
+        model.settings.main = Endpoint(baseURL: "https://example.invalid/v1", model: "custom")
+        try await GoalProtocolCheck.waitFor { picker(card) == nil }
+    }
+
+    private static func cardModelProgress(_ panel: NSPanel) async throws {
+        let trial = FreshExperiment()
+        let model = trial.model
+        let id = UUID()
+        let previous = CardInference.completionCheck
+        let previousRoute = CardInference.checkWorkload
+        var routes = [ModelWorkload]()
+        CardInference.checkWorkload = { routes.append($0) }
+        model.settings.appearance = .light
+        model.settings.main = Endpoint(baseURL: "https://api.openai.com/v1", model: AcceptanceModel.name)
+        model.settings.defaultCardModel = .luna
+        model.settings.useFast = false
+        defer {
+            CardInference.completionCheck = previous
+            CardInference.checkWorkload = previousRoute
+            for job in model.workJobs.values { job.cancel() }
+            panel.contentView = nil
+            trial.finish()
+        }
+        let plan = ProjectProgram(source: .field, steps: [.init(op: .generate, instruction: "Translate into Chinese")])
+        let app = CardProgram(html: """
+            <main class="calm-stack"><textarea data-field="input"></textarea>
+            <button data-action="process">翻译</button><output></output></main>
+            """, script: """
+            const out = document.querySelector('output');
+            onUpdate(e => { out.textContent = e.phase === 'progress' ? e.text : state.result });
+            """, checks: [.init(selector: "button", text: "早安", sampleProgress: "早安")], live: true)
+        let surface = TaskSurface(title: "中文翻译工具", markup: try app.markup(), fields: ["input"],
+            actions: [.init(workflow: plan, id: "process", kind: .workflow)],
+            state: ["input":"", "result":"", "workflowStatus":""])
+        let key = try model.commitTaskSurface(surface, id: id, ticket: nil)
+        let strip = UserActivityStrip(model: model)
+        let shell = UserActivityCheck.mount(model)
+        defer { strip.closeDetails(); shell.orderOut(nil); shell.contentView = nil }
+        let card = NSHostingView(rootView: FloatingTaskCard(model: model, id: id, pinned: false))
+        card.sizingOptions = []
+        panel.contentView = card
+        card.layoutSubtreeIfNeeded()
+        try await GoalProtocolCheck.waitFor {
+            guard let web = GoalProtocolCheck.web(card) else { return false }
+            return try await web.evaluateJavaScript("!!document.querySelector('button')") as? Bool == true
+        }
+        guard let web = GoalProtocolCheck.web(card) else { throw PipelineFailure.presentation }
+        guard picker(card)?.title == "Luna" else {
+            throw AppError.message("Expected a Luna model selector on the expanded card, found " + (picker(card)?.title ?? "no control"))
+        }
+        try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-model-card-light.png")
+        var inputs = [String](), release = false
+        CardInference.completionCheck = { messages, stream in
+            inputs.append(messages.last?["content"] as? String ?? "")
+            stream?("早")
+            while !release { try await Task.sleep(for: .milliseconds(15)) }
+            return ["content":"早安"]
+        }
+        func translate() async throws {
+            _ = try await web.evaluateJavaScript("document.querySelector('textarea').value='Good morning'")
+            try await CardAppProbe.click(web, "button")
+            try await GoalProtocolCheck.waitFor {
+                try await web.evaluateJavaScript("document.querySelector('output').textContent === '早'") as? Bool == true
+            }
+        }
+        try await translate()
+        try await Task.sleep(for: .milliseconds(320))
+        strip.open()
+        guard inputs == ["Good morning"], model.commandRuns.isEmpty, !model.commandPanelVisible,
+              model.userActivities.isEmpty, !model.showsRequestProgress, strip.details == nil else {
+            throw AppError.message("Card AI reached global progress: \(model.userActivities.map(\.detail)), dots=\(model.showsRequestProgress), panel=\(strip.details != nil)")
+        }
+        let stopID = "stop-card-inference"
+        guard DebugHarness.accessibleElement(stopID, in: card) != nil else { throw AppError.message("Missing local stop") }
+        try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-card-inference.png")
+        _ = try await web.evaluateJavaScript("document.querySelector('main').insertAdjacentHTML('beforeend','<button data-stop>停止</button>')")
+        try await GoalProtocolCheck.waitFor { DebugHarness.accessibleElement(stopID, in: card) == nil }
+        _ = try await web.evaluateJavaScript("document.querySelector('[data-stop]').disabled = true")
+        try await GoalProtocolCheck.waitFor { DebugHarness.accessibleElement(stopID, in: card) != nil }
+        _ = try await web.evaluateJavaScript("document.querySelector('[data-stop]').remove()")
+        let launcher = GoalProtocolCheck.launcher(model)
+        defer { launcher.commandPanel?.orderOut(nil); launcher.panel.orderOut(nil) }
+        model.selectChat(false, restoreFocus: false)
+        launcher.shortcut.receive(pressed: true)
+        launcher.shortcut.receive(pressed: false)
+        model.commandUnderstandingCheck = { _ in #"{"action":"answer","message":"Forty-two."}"# }
+        try await GoalProtocolCheck.enter("What is six times seven?", model: model, launcher: launcher)
+        for run in model.commandRuns { await run.job?.value }
+        guard model.messages.contains(where: { !$0.isUser && $0.text == "Forty-two." }),
+              model.workJobs[key] != nil, inputs == ["Good morning"] else {
+            throw AppError.message("A shortcut answer did not finish independently of card inference")
+        }
+        release = true
+        try await GoalProtocolCheck.waitFor {
+            guard DebugHarness.accessibleElement(stopID, in: card) == nil else { return false }
+            return try await web.evaluateJavaScript("document.querySelector('output').textContent === '早安'") as? Bool == true
+        }
+        guard model.work.artifact(key)?.values["result"] == "早安", model.workJobs[key] == nil, routes == [.card(.luna)] else {
+            throw AppError.message("Card did not settle")
+        }
+        let sibling = UUID()
+        let otherKey = try model.commitTaskSurface(surface, id: sibling, ticket: nil)
+        model.openTaskConversation(id)
+        var offered = false
+        model.commandUnderstandingCheck = { turns in
+            offered = turns.contains { ($0["content"] as? String)?.contains("upgradeCardModel") == true }
+            return #"{"action":"upgradeCardModel","target":"t0"}"#
+        }
+        try await GoalProtocolCheck.enter("这个输出把原文的意思弄反了", model: model, launcher: launcher)
+        try await GoalProtocolCheck.waitFor { picker(card)?.title == "Sol" }
+        let saved = WorkRepository(defaults: model.preferences)
+        guard offered, saved.artifact(key)?.cardModel == .sol, saved.artifact(otherKey)?.cardModel == nil,
+              saved.artifact(key)?.values["result"] == "早安", inputs.count == 1,
+              model.settings.defaultCardModel == .luna else {
+            throw AppError.message("Feedback must persist on just the chosen card without replaying private inputs")
+        }
+        model.selectChat(false, restoreFocus: false)
+        model.settings.appearance = .dark
+        try await Task.sleep(for: .milliseconds(180))
+        try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-model-card-dark.png")
+        let other = model.directAction("Index", detail: "Running") { try? await Task.sleep(for: .seconds(8)) }
+        defer { other.cancel() }
+        release = false
+        try await translate()
+        try await GoalProtocolCheck.waitFor { model.showsRequestProgress }
+        let press = #selector(NSAccessibilityProtocol.accessibilityPerformPress)
+        guard model.userActivities.map(\.title) == ["Index"], let stop = DebugHarness.accessibleElement(stopID, in: card),
+              stop.responds(to: press) else { throw AppError.message("Card and global controls were mixed") }
+        try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-card-inference-dark.png")
+        _ = stop.perform(press)
+        try await GoalProtocolCheck.waitFor { model.workJobs[key] == nil }
+        guard model.work.artifact(key)?.status == "Stopped", model.work.artifact(key)?.values["result"] == "早安",
+              routes == [.card(.luna),.card(.sol)], !other.isCancelled, model.userActivities.map(\.title) == ["Index"] else {
+            throw AppError.message("Local cancellation affected the last result or another request")
+        }
+        func choose(_ value: String) async throws {
+            try await GoalProtocolCheck.waitFor { picker(card)?.isEnabled == true }
+            guard let menu = picker(card)?.menu,
+                  let index = menu.items.firstIndex(where: { $0.representedObject as? String == value }),
+                  menu.items[index].action != nil else { throw AppError.message("Missing model option " + value) }
+            menu.performActionForItem(at: index)
+            try await Task.sleep(for: .milliseconds(120))
+        }
+        try await choose("luna")
+        model.settings.defaultCardModel = .sol
+        try await GoalProtocolCheck.waitFor { picker(card)?.item(at: 1)?.title.contains("Sol") == true }
+        guard picker(card)?.title == "Luna", WorkRepository(defaults: model.preferences).artifact(key)?.cardModel == .luna,
+              model.cardModelSelection(id)?.canUpgrade == false else { throw AppError.message("A manual Luna choice was lost") }
+        try await choose("default")
+        guard picker(card)?.title == "Sol", model.work.artifact(key)?.cardModel == nil else { throw PipelineFailure.presentation }
+        model.settings.defaultCardModel = .luna
+        try await GoalProtocolCheck.waitFor { picker(card)?.title == "Luna" }
+        try await choose("sol")
+        guard picker(card)?.title == "Sol", model.work.artifact(key)?.cardModel == .sol,
+              model.work.artifact(key)?.values["result"] == "早安", inputs.count == 2 else { throw PipelineFailure.presentation }
+    }
+
     private static func liveApp(_ model: AppModel, panel: NSPanel, defaults: UserDefaults) async throws {
         let recipe = ProjectProgram(source:.field,steps:[.init(op:.generate,instruction:"Respond briefly")],
                                   button:"Send",label:"Message",history:true)
@@ -1381,8 +1952,10 @@ enum CardAppCheck {
             };
             onUpdate(e=>{
               if(e.phase==='state')return;
+              if(e.phase==='started')window.began=e.runID;
+              if(e.phase==='failed')window.problem={...e.error,sameRun:!!e.runID && e.runID===window.began};
               out.dataset.phase=e.phase;
-              out.textContent=e.phase==='completed' ? turns.map(t=>t.output).join(' ') : e.text;
+              out.textContent=['completed','failed'].includes(e.phase) ? turns.map(t=>t.output).join(' ') : e.text;
             });
             """, valueKey:"workflowStatus",checks:[.init(selector:"button[data-action]",text:"fictional",sampleProgress:"fictional")],testState:state,live:true)
         let surface = TaskSurface(title:"Exchange",markup:try app.markup(),fields:["input"],
@@ -1458,6 +2031,9 @@ enum CardAppCheck {
             }
         }
         try await send(keyboard:true)
+        guard model.userActivities.isEmpty, DebugHarness.accessibleElement("stop-card-inference", in: mounted) == nil else {
+            throw AppError.message("A card with its own Stop control also got a global or duplicate control")
+        }
         _ = try await web.evaluateJavaScript("""
             const draft=document.querySelector('textarea');draft.value='my draft';draft.focus();draft.setSelectionRange(2,4);
             draft.dispatchEvent(new Event('input'));document.querySelector('button').click();
@@ -1470,6 +2046,21 @@ enum CardAppCheck {
         }
         guard GoalProtocolCheck.web(mounted) === web, WorkRepository(defaults:defaults).artifact(key)?.cardHistory == [CardTurn(input:"one",output:"final")] else {
             throw AppError.message("Live app lost its document or history")
+        }
+        let lastOutput = model.work.artifact(key)?.workflowOutput
+        _ = try await web.evaluateJavaScript("draft.value='sk-blocked-example';draft.dispatchEvent(new Event('input'))")
+        try await CardAppProbe.click(web,"button svg")
+        try await GoalProtocolCheck.waitFor {
+            try await web.evaluateJavaScript("document.querySelector('output').dataset.phase==='failed'") as? Bool == true
+        }
+        guard try await web.evaluateJavaScript("""
+              problem.cause==='inputProtection' && problem.inputCategory==='credential' &&
+              problem.sameRun && problem.step===1 && !!problem.message &&
+              !JSON.stringify(problem).includes('sk-blocked-example') && draft.value==='sk-blocked-example' &&
+              document.querySelector('output').textContent==='final'
+              """) as? Bool == true, inputs.count == 1, lastOutput != nil,
+              model.work.artifact(key)?.workflowOutput == lastOutput else {
+            throw AppError.message("Failed card operation lost its safe diagnosis, run ID, draft or previous result")
         }
         release=false
         try await send(keyboard:false)

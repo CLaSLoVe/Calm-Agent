@@ -61,6 +61,8 @@ enum StructuredResponse {
                 if let field { details["fieldPath"] = field }
                 if let reason = (error as? ToolArgumentError)?.reasonCode {
                     details["reasonCode"] = reason
+                } else if error as? PipelineFailure == .targetUnavailable {
+                    details["reasonCode"] = "target_unavailable"
                 } else if field == "$.action" {
                     switch error {
                     case DecodingError.keyNotFound: details["reasonCode"] = "missing_action"
@@ -91,7 +93,9 @@ enum StructuredResponse {
                 let repair: String
                 if name == "resolve_command" {
                     // The same tool definitions are already sent on the repair turn.
-                    let issue = argumentError.map { $0.path + " — " + $0.issue } ?? error.localizedDescription
+                    let issue = error as? PipelineFailure == .targetUnavailable
+                        ? "A selected reference or revision could not be bound. Check the listed handles and capabilities. Preserve the intended object. If the binding is unclear, ask. Showing a record cannot perform an edit."
+                        : argumentError.map { $0.path + " — " + $0.issue } ?? error.localizedDescription
                     repair = "No action ran. Correct the decision and return one complete tool call. Preserve the requested outcomes. " + issue
                 } else {
                     let parameters = (schema["function"] as? [String: Any])?["parameters"] ?? [:]

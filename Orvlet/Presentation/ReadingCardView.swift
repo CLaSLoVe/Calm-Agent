@@ -48,6 +48,9 @@ struct ReadingCardView: View {
                         .font(.system(size: 14)).lineLimit(1...4).textFieldStyle(.plain)
                         .onSubmit { send() }
                         .accessibilityIdentifier("reading-draft")
+                    if let selection = model.cardModelSelection(task.id) {
+                        CardModelControl(model: model, id: task.id, selection: selection)
+                    }
                     if current.phase == .complete && current.copyButton != false && !current.answer.isEmpty {
                         Button {
                             copied = model.copyReading(task.id)

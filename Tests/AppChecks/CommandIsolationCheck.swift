@@ -407,7 +407,7 @@ enum CommandIsolationCheck {
                 .offsetBy(dx:editor.textContainerOrigin.x,dy:editor.textContainerOrigin.y)
             try verify(!rect.isEmpty && field.bounds.contains(field.convert(NSPoint(x:rect.midX,y:rect.midY),from:editor)) &&
                        layout.usedRect(for:container).height <= field.bounds.height + 1,
-                       "The final glyph is visible with the stop button and a \(count)-character draft")
+                       "The final glyph is visible in a \(count)-character new-task draft while another task runs")
         }
         model.busy = false
         model.command = ""

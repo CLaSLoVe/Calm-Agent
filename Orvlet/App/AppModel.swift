@@ -309,6 +309,7 @@ final class AppModel: ObservableObject {
         let selection: NSRange?
     }
     enum ChatDestination: Equatable {
+        case shortcut
         case history
         case conversation(UUID, showing: UUID?)
         case reminder(UUID)
@@ -321,6 +322,7 @@ final class AppModel: ObservableObject {
     var commandSessionActive: Bool { commandPanelVisible || commandParked }
     var goalConversations=GoalConversationMemory()
     var dialogueTurns: [DialogueTurn] = []
+    var displayedQuestionID: UUID?
     var failedTurn: DialogueTurn?
     @Published var dialogueIndex: Int?
     var acceptedDialogueIndex: Int?
@@ -335,6 +337,7 @@ final class AppModel: ObservableObject {
 
     @Published var dialogue: CommandDialogue? {
         didSet {
+            displayedQuestionID = dialogue?.choices.isEmpty == false ? dialogueTurns.last?.messageID : nil
             pendingRevision = commandThinking ? commandRevision : nil
             dialogueIndex = nil
             acceptedDialogueIndex = nil
@@ -683,8 +686,6 @@ final class AppModel: ObservableObject {
     let presentedCapsules = NSHashTable<ProjectSurface.Marker>.weakObjects()
     let presentedProjects = NSHashTable<ProjectSurface.Marker>.weakObjects()
     let projectMounts = NSHashTable<ProjectSurface.Mount>.weakObjects()
-    var onPresentTask: ((PresentationDisplay) -> Void)?
-    var onParkCapsule: (() -> Void)?
     var onHide: (() -> Void)?
     var onShow: (() -> Void)?
     var onSettings: (() -> Void)?

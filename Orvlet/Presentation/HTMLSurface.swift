@@ -24,10 +24,10 @@ enum CardVisibility {
 
 enum CardFieldScript {
     static let read = """
-        function readFields(validate = false) {
+        function readFields(validate = false, form = null) {
           const values = Object.create(null);
           for (const field of document.querySelectorAll('input[data-field],textarea[data-field],select[data-field]')) {
-            if (field.matches(':disabled') || field.type === 'file') continue;
+            if ((form && field.form !== form) || field.matches(':disabled') || field.type === 'file') continue;
             if (validate && !field.reportValidity()) return null;
             if (field.type === 'radio' && !field.checked) continue;
             values[field.dataset.field] = field.type === 'checkbox' ? String(field.checked) : field.value;
@@ -193,13 +193,18 @@ struct CardMarkup: Codable, Equatable {
     }
 
     func validateModelButton() throws {
+        try validateExplicitButton("process")
+    }
+
+    func validateExplicitButton(_ id:String) throws {
         let html = program?.html ?? self.html
         let options: String.CompareOptions = [.regularExpression,.caseInsensitive]
-        guard html.range(of: #"\bdata-action\s*=\s*["']process["']"#,options:options) != nil,
-              html.range(of: #"\bdata-(?:input|change)\s*=\s*["']process["']"#,options:options) == nil,
-              compactHTML.range(of: #"\bdata-(?:action|input|change|enter)\s*=\s*["']process["']"#,options:options) == nil else {
+        let key = NSRegularExpression.escapedPattern(for:id)
+        guard html.range(of: #"\bdata-action\s*=\s*["']\#(key)["']"#,options:options) != nil,
+              html.range(of: #"\bdata-(?:input|change)\s*=\s*["']\#(key)["']"#,options:options) == nil,
+              compactHTML.range(of: #"\bdata-(?:action|input|change|enter)\s*=\s*["']\#(key)["']"#,options:options) == nil else {
             throw ToolArgumentError(path:program == nil ? "$.markup.html" : "$.app.html",
-                issue:"Bind process to a visible control on the expanded card. Keep it off input and change handlers.")
+                issue:"Bind \(id) to a visible control on the expanded card. Keep it off input and change handlers.")
         }
     }
 
@@ -440,13 +445,19 @@ struct HTMLCardView: NSViewRepresentable {
         config.websiteDataStore = .nonPersistent()
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         config.userContentController.add(coordinator, name: "card")
-        let view = WKWebView(frame: .zero, configuration: config)
+        let view: WKWebView
+        if project != nil && !compact {
+            CardVisibility.install(config,world:CardObjects.world)
+            view = CardObjectView(frame:.zero,configuration:config)
+        } else { view = WKWebView(frame:.zero,configuration:config) }
         view.setValue(false, forKey: "drawsBackground")
         view.navigationDelegate = coordinator
         coordinator.view = view
         if let (model,id) = project {
             let mount = ProjectSurface.Mount(view, id:id) { [weak coordinator] in coordinator?.loaded == true }
             coordinator.mount = mount
+            (view as? CardObjectView)?.objects.model = model
+            (view as? CardObjectView)?.objects.mount = mount
             model.projectMounts.add(mount)
         }
         update(view, coordinator)
@@ -459,6 +470,15 @@ struct HTMLCardView: NSViewRepresentable {
         c.action = action
         c.interaction = interaction
         c.allowed = allowedActions
+        c.interactive = project.map { model, id -> Set<String> in
+            guard let view = model.work.view(id) else { return [] }
+            if let controls = view.composition?.controls {
+                return Set(controls.compactMap { link in
+                    model.work.artifact(link.result)?.definition.actions.contains(where:{ $0.id == link.action && $0.needsButton }) == true ? link.name : nil
+                })
+            }
+            return Set(model.work.artifact(view.selected)?.definition.actions.filter(\.needsButton).map(\.id) ?? [])
+        } ?? []
         c.contentLayout = contentLayout
         c.measuresHeight = measuresContent && !compact
         let fragment = compact ? markup.compactHTML : markup.html
@@ -466,7 +486,7 @@ struct HTMLCardView: NSViewRepresentable {
         let signature = fragment + "\0" + markup.css + "\0" + (markup.interfaceLanguage ?? "") + (scene?.geometry ?? "") + String(scene?.duration ?? 0)
         c.state = Self.renderState(state, compact: compact, appearance: appearance, accent: accent,
                                    formMode: collectFields, measureContent: c.measuresHeight,
-                                   mediaActions: mediaActions, reduceMotion: reduceMotion, compactHasGlyph: compactHasGlyph)
+                                   mediaActions: mediaActions, reduceMotion: reduceMotion, compactHasGlyph: compactHasGlyph, interactive:c.interactive)
         if c.imageURLs != imageURLs {
             c.imageURLs = imageURLs
             if signature == c.signature && c.loaded { c.updateImages() }
@@ -484,8 +504,8 @@ struct HTMLCardView: NSViewRepresentable {
     }
     static func renderState(_ values: [String: String], compact: Bool, appearance: AppAppearance = .system,
                             accent: String = "#a49bdf", formMode: Bool = false, measureContent: Bool = false,
-                            mediaActions: [String: String] = [:], reduceMotion: Bool = false, compactHasGlyph: Bool = true) -> [String: [String: String]] {
-        ["values": values, "view": ["compact": String(compact), "appearance": appearance.rawValue,
+                            mediaActions: [String: String] = [:], reduceMotion: Bool = false, compactHasGlyph: Bool = true, interactive:Set<String> = []) -> [String: [String: String]] {
+        ["values": values, "view": ["interactive":JSONText.encode(interactive.sorted()), "compact": String(compact), "appearance": appearance.rawValue,
             "accent": accent, "formMode": String(formMode), "measureContent": String(measureContent),
             "mediaActions": JSONText.encode(mediaActions), "reduceMotion": String(reduceMotion), "compactHasGlyph": String(compactHasGlyph)]]
     }
@@ -503,6 +523,7 @@ struct HTMLCardView: NSViewRepresentable {
         var state: [String: [String: String]] = [:]
         var lastState = ""
         var allowed: Set<String> = []
+        var interactive: Set<String> = []
         var loaded = false
         var dragOrigin: NSPoint?
         var dragStart: NSPoint?
@@ -583,7 +604,8 @@ struct HTMLCardView: NSViewRepresentable {
                 interaction(focus)
                 return
             }
-            guard let id = body["action"] as? String, allowed.contains(id) else { return }
+            guard let id = body["action"] as? String, allowed.contains(id),
+                  !interactive.contains(id) || body["trusted"] as? Bool == true else { return }
             guard let value = body["value"] as? String else {
                 action(id, nil)
                 return
@@ -613,6 +635,7 @@ struct HTMLCardView: NSViewRepresentable {
             html[data-compact="true"] body{padding:0;font-size:11px}html[data-compact="true"] #surface{overflow:hidden}html[data-compact="true"] h1,html[data-compact="true"] h2{font-size:14px}
             [hidden],dialog:not([open]){display:none!important}.clock-zone .choice-trigger{grid-area:1/1/2/3}.data-input .choice-trigger{grid-area:2/1/3/3}.choice-trigger{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.choice-dialog{padding:8px;width:min(240px,92vw);max-height:92vh;background:Canvas;color:CanvasText;border:1px solid var(--line);border-radius:10px}.choice-dialog[open]{display:flex;flex-direction:column;gap:6px}.choice-dialog::backdrop{background:#5552}.choice-dialog div{overflow:auto}.choice-dialog input{flex:none;width:100%}.choice-dialog button{display:block;width:100%;text-align:start;background:transparent;border:0}.choice-dialog button:hover,.choice-dialog button:focus-visible{background:var(--soft)}
             [data-images]:empty{display:none}[data-images] img{width:100%;max-width:100%;max-height:124px;object-fit:contain;border-radius:8px}
+            [data-bind],output{-webkit-user-select:text;user-select:text}
             [data-output]{overflow-wrap:anywhere;user-select:text}[data-output]:empty{display:none}
             [data-output="text"]{white-space:pre-wrap}
             .output-item{display:flex;align-items:baseline;gap:12px;padding:8px 0}
@@ -632,7 +655,7 @@ struct HTMLCardView: NSViewRepresentable {
             const payload=\(payload);
             document.documentElement.lang=payload.locale;
             const permitted=new Set('\(CardMarkup.elements)'.split(' ')), inert=\(JSONText.encode(CardMarkup.inertElements));
-            const reservedIDs=new Set(['surface','webkit','updateCard','showImages','protectedProcess','formMode','measureContent','isCompact']);
+            const reservedIDs=new Set(['surface','webkit','updateCard','showImages','formMode','measureContent','isCompact']);
             const attributes=new Set(['class','style','title','for','formnovalidate','aria-describedby','aria-labelledby','aria-controls','aria-expanded','aria-pressed','aria-checked','aria-invalid','aria-required','aria-selected','aria-orientation','aria-label','aria-hidden','aria-current','aria-live','role','scope','hidden','disabled','readonly','open','colspan','rowspan','label','cols','maxlength','inputmode','data-fold-long','data-catalog','data-column','data-series','data-x','data-x-format','data-action','data-field','data-input','data-change','data-enter','tabindex','aria-disabled','data-bind','data-output','data-key','data-images','placeholder','type','value','min','max','step','rows','required','selected','checked']);
             const safeCSS=s=>!/[\\\\]|@(?!media\\b|supports\\b|container\\b|keyframes\\b)|url\\s*\\(|expression\\s*\\(|image-set\\s*\\(/i.test(s);
             const template=document.createElement('template');template.innerHTML=payload.html;
@@ -839,9 +862,10 @@ struct HTMLCardView: NSViewRepresentable {
             }));
             \(CardFieldScript.read)
             \(CardFieldScript.restore)
-            const dirtyFields = new Set();
+            const dirtyFields = new Set(), interactive = new Set();
             window.updateCard=({values:s,view})=>{
-              window.protectedProcess=Object.hasOwn(s,'workflowStatus');
+              interactive.clear();
+              for(const id of JSON.parse(view.interactive||'[]'))interactive.add(id);
               renderOutput(s.$output || '');
               document.documentElement.dataset.runtime=s.runtimeStatus||'';
               document.documentElement.dataset.reduceMotion=view.reduceMotion||'false';window.measureContent=view.measureContent==='true';window.formMode=view.formMode==='true';if(window.formMode)restoreFields(s,dirtyFields);
@@ -906,13 +930,13 @@ struct HTMLCardView: NSViewRepresentable {
               (\(CalmVisualStyle.observeLayout))(document.querySelector('#surface'),reportHeight);
             }
             function submitAction(id,automatic=false,trusted=false,control=null){
-              if(id==='process' && window.protectedProcess && (automatic || !trusted))return;
+              if(interactive.has(id) && (automatic || !trusted || !control))return;
               if(!automatic) cancelPendingInput();
               const fields=readFields(window.formMode && !automatic && !control?.hasAttribute('formnovalidate'));
               if(!fields)return;
               const value=window.formMode ? JSON.stringify(fields) : fields[id] ?? null;
               dirtyFields.clear();
-              window.webkit.messageHandlers.card.postMessage({action:id,value});
+              window.webkit.messageHandlers.card.postMessage({action:id,value,trusted:trusted&&!automatic});
             }
             const inputTimers=new Map();
             function cancelPendingInput(){
@@ -941,11 +965,11 @@ struct HTMLCardView: NSViewRepresentable {
               const b=e.target.closest('[data-action]');
               if(!b){if(window.isCompact&&!['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName))window.webkit.messageHandlers.card.postMessage({action:'expand'});return;}
               if(!activeControl(b)) return;
-              if(window.protectedProcess && b.dataset.action==='process' && !b.matches('button,[role=button],input[type=button]'))return;
+              if(interactive.has(b.dataset.action) && !b.matches('button,[role=button],input[type=button],input[type=submit]'))return;
               submitAction(b.dataset.action,false,e.isTrusted,b);
             });
             let drag=null;
-            document.addEventListener('mousedown',e=>{if(e.button!==0||e.altKey||e.target.closest('button,input,textarea,select,summary,[data-action],[data-field]'))return;const surface=document.querySelector('#surface');if(surface.scrollHeight>surface.clientHeight&&e.clientX>=surface.getBoundingClientRect().right-12)return;drag={x:e.screenX,y:e.screenY,moved:false};window.webkit.messageHandlers.card.postMessage({drag:'start',x:e.screenX,y:e.screenY})});
+            document.addEventListener('mousedown',e=>{if(e.button!==0||e.altKey||e.target.closest('button,input,textarea,select,summary,[data-action],[data-field],[data-bind],[data-output],output,img,[data-export]'))return;const surface=document.querySelector('#surface');if(surface.scrollHeight>surface.clientHeight&&e.clientX>=surface.getBoundingClientRect().right-12)return;drag={x:e.screenX,y:e.screenY,moved:false};window.webkit.messageHandlers.card.postMessage({drag:'start',x:e.screenX,y:e.screenY})});
             document.addEventListener('mousemove',e=>{if(!drag)return;if(!drag.moved&&Math.hypot(e.screenX-drag.x,e.screenY-drag.y)<5)return;drag.moved=true;window.getSelection()?.removeAllRanges();window.webkit.messageHandlers.card.postMessage({drag:'move',x:e.screenX,y:e.screenY})});
             document.addEventListener('mouseup',e=>{
               if(!drag)return;
@@ -965,7 +989,7 @@ struct HTMLCardView: NSViewRepresentable {
                 (window.formMode ? field.dataset.input || field.dataset.change : field.dataset.field));
               if(!id)return;
               const control=[...document.querySelectorAll('[data-action]')].find(b=>b.dataset.action===id && activeControl(b));
-              if(!control && (field.dataset.enter || (id==='process' && window.protectedProcess)))return;
+              if(!control && (field.dataset.enter || interactive.has(id)))return;
               e.preventDefault();submitAction(id,false,true,control);
             });
             document.addEventListener('focusin',e=>{if(['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName))window.webkit.messageHandlers.card.postMessage({focus:true})});

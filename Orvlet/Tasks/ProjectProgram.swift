@@ -268,20 +268,21 @@ struct ProjectProgram: Codable, Equatable {
 
     enum Value { case artifact(WorkflowOutput), files([URL],[String],[String:String]), text(String), images([Data]), image(Data,String), multimodal(String,[Data]) }
 
-    @MainActor func run(_ initial: Value, model: AppModel, testing: Bool = false,
-                        history: [CardTurn] = [], onStream: ((String) -> Void)? = nil) async throws -> WorkflowOutput {
+    @MainActor func run(_ initial: Value, model: AppModel, testing: Bool = false, userInitiated: Bool = false,
+                        cardModel: CardModel? = nil, history: [CardTurn] = [], onStream: ((String) -> Void)? = nil) async throws -> WorkflowOutput {
         try validate()
         let runtime = CardRuntime.shared
         try runtime.enter(model.settings.commandBarLanguage)
         defer { runtime.leave() }
+        let workload: ModelWorkload = testing ? .background : .card(cardModel ?? model.settings.defaultCardModel)
         return try await DecisionLimit.run(seconds:90) {
-            try await execute(initial, model: model, testing: testing,
+            try await execute(initial, model: model, workload: workload, testing: testing, userInitiated: userInitiated && !testing,
                               history: self.history == true && !testing ? history : [],
                               onStream: streamsText && !testing ? onStream : nil)
         }
     }
 
-    private func execute(_ initial: Value, model: AppModel, testing: Bool,
+    private func execute(_ initial: Value, model: AppModel, workload: ModelWorkload, testing: Bool, userInitiated: Bool,
                          history: [CardTurn], onStream: ((String) -> Void)?) async throws -> WorkflowOutput {
         var value = initial
         var retained = [0:initial]
@@ -290,6 +291,8 @@ struct ProjectProgram: Codable, Equatable {
             for ref in step.references { lastUse[ref] = index }
         }
         var remaining = 64 * 1024 * 1024
+        // One trusted click covers one send. Follow-on model calls are automatic.
+        var directSend = userInitiated
         for (index,step) in steps.enumerated() {
             try Task.checkCancellation()
             do {
@@ -303,7 +306,7 @@ struct ProjectProgram: Codable, Equatable {
                     if step.op == .python { joined = values }
                     else {
                         let texts = try values.map { try $0.utf8Text() }
-                        guard texts.reduce(0, { $0 + $1.utf8.count }) <= 262144 else { throw CocoaError(.fileReadTooLarge) }
+                        guard texts.reduce(0, { $0 + $1.utf8.count }) <= CardProgram.storageBudget else { throw CocoaError(.fileReadTooLarge) }
                         value = .text(JSONText.encode(texts))
                     }
                 } else if let ref = step.from {
@@ -315,8 +318,9 @@ struct ProjectProgram: Codable, Equatable {
                 case (_, .python):
                     value = .artifact(try await step.process(value, joined: joined))
                 case (_, .generate):
-                    value = .text(try await CardInference.generate(value, step: step, model: model,
+                    value = .text(try await CardInference.generate(value, step: step, model: model, workload: workload, userInitiated: directSend,
                         history: history, onStream: index == steps.count - 1 ? onStream : nil))
+                    directSend = false
                 case (.multimodal(let text,let images),.transform):
                     value = .multimodal(try await model.taskCode.transform(code:step.code ?? "",text:text,dependencies:step.dependencies ?? [],modules:step.scripts), images)
                 case (.artifact(let file),.transform):
@@ -337,7 +341,11 @@ struct ProjectProgram: Codable, Equatable {
                 let detail = !testing && error is TaskCodeError
                     ? language.text("本地脚本执行出错。请检查输入格式或修改处理逻辑后重试。","Local script failed. Check the input format or revise the transformation and retry.")
                     : error.localizedDescription
-                if error is CardModelFailure { throw CardModelFailure.message(progress + detail) }
+                if var failure = error as? CardModelFailure {
+                    failure.diagnosis.step = index + 1
+                    if steps.count > 1 { failure.detail = progress + failure.detail }
+                    throw failure
+                }
                 throw AppError.message(progress + detail)
             }
         }
@@ -370,7 +378,7 @@ struct ProjectProgram: Codable, Equatable {
         case .textFiles, .files:
             let example = usesModel ? JSONText.encode(["A short example.", "A meeting is planned for Monday."]) : trialInput ?? ""
             guard let files = try? JSONDecoder().decode([String].self,from:Data(example.utf8)),
-                  (1...32).contains(files.count), files.reduce(0,{ $0 + $1.utf8.count }) <= 65_536 else {
+                  (1...32).contains(files.count), files.reduce(0,{ $0 + $1.utf8.count }) <= CardProgram.storageBudget else {
                 throw AppError.message("Use a synthetic JSON array of file texts for the textFiles sample.")
             }
             for text in files {

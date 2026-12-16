@@ -40,7 +40,7 @@ enum SystemAccess: String, CaseIterable {
         case .camera:
             switch model.cameraStatus {
             case .permissionNeeded: return .permissionNeeded
-            case .projectApproval: return .ready
+            case .systemAuthorized: return .ready
             case .denied: return .blocked
             case .restricted: return .unavailable(model.userText("系统策略限制","Restricted by policy"))
             case .noHardware: return .unavailable(model.userText("没有摄像头","No camera"))
@@ -204,8 +204,8 @@ extension AppModel {
             text("按住快捷键时录音，由 OpenAI 转写。", "Hold the shortcut to record. OpenAI transcribes the audio."),
             group: .everyday, permissions: [.microphone]))
         entries.append(AccessFeature("calendar", "calendar", text("日历与日程", "Calendar events"),
-            text("通过自动化和日历完整访问查重、创建并核对日程。",
-                 "Use Automation and full access to check for duplicates, create and verify events."),
+            text("允许查询、创建、修改和删除日程。修改或删除前会请你确认。",
+                 "Find and create events. Review each update or deletion before it runs."),
             group: .everyday, permissions: [.calendar]))
         entries.append(AccessFeature("codex-handoff","arrow.up.right.square",
             text("连接 Codex","Connect to Codex"),

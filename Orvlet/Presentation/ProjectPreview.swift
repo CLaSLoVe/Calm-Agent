@@ -146,7 +146,7 @@ final class ProjectPreview: NSView {
 
     required init?(coder:NSCoder) { nil }
 
-    func present(in container:NSView) {
+    func present(in container:NSView, direct:Bool = false) {
         guard valid(), superview == nil else { return }
         frame = container.bounds
         container.addSubview(self)
@@ -156,6 +156,7 @@ final class ProjectPreview: NSView {
                 self.checkAccess()
             }
         }
+        if direct && (offered == .systemAuthorized || offered == .permissionNeeded) { confirm() }
     }
 
     override func layout() {
@@ -194,7 +195,7 @@ final class ProjectPreview: NSView {
         action.isHidden = false
         action.title = text("重试","Retry")
         switch status {
-        case .projectApproval, .permissionNeeded:
+        case .systemAuthorized, .permissionNeeded:
             message.stringValue = text("允许“\(title)”使用摄像头？\n可在本机取景、拍照和保存。",
                 "Use the camera in “\(title)”?\nPreview, take and save photos locally.")
             action.title = text("允许一次","Allow once")
@@ -214,16 +215,16 @@ final class ProjectPreview: NSView {
         let state = model.cameraStatus
         guard state == offered else { show(state); return }
         if state == .denied { SystemAccess.camera.openSettings(for:.blocked); return }
-        guard state == .permissionNeeded || state == .projectApproval else { show(state); return }
+        guard state == .permissionNeeded || state == .systemAuthorized else { show(state); return }
         guard capture == nil else { return }
         action.isHidden = true
         message.stringValue = model.userText("正在连接摄像头…","Connecting to camera…")
         request = Task { [weak self] in
             guard !Task.isCancelled, self?.valid() == true else { return }
-            await SystemAccess.camera.request(in:model)
+            if state == .permissionNeeded { await SystemAccess.camera.request(in:model) }
             guard !Task.isCancelled, let self, self.valid(), self.superview != nil else { return }
             self.request = nil
-            guard model.cameraStatus == .projectApproval else { self.show(model.cameraStatus); return }
+            guard model.cameraStatus == .systemAuthorized else { self.show(model.cameraStatus); return }
             #if DEBUG
             if model.isLiveTest || MemoryDatabase.runsChecks {
                 let image = CALayer()
@@ -341,9 +342,9 @@ final class ProjectPreview: NSView {
         guard let model, valid(), superview != nil else { dismiss(); return }
         if running || capture != nil {
             let status = model.cameraStatus
-            if status != .projectApproval || (running && capture?.capture.isRunning == false) {
+            if status != .systemAuthorized || (running && capture?.capture.isRunning == false) {
                 stop()
-                show(status == .projectApproval ? .unavailable : status)
+                show(status == .systemAuthorized ? .unavailable : status)
             }
         }
     }

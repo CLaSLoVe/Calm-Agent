@@ -45,6 +45,7 @@ struct SideTask: Identifiable, Codable {
     var clipboardOrder: ClipboardOrder?
     var collectionDesign: CollectionDesign?
     var gallery: CollectionDesign? { attachmentCollection == true ? collectionDesign ?? CollectionDesign() : nil }
+    var isFileCollection: Bool { kind == .result && attachmentCollection == true && clipboardOrder == nil }
     var isRetainedCard: Bool { kind != .result || attachmentCollection == true || reading?.references != nil }
     var showsAttachmentTray: Bool?
     var offersAttachmentTray: Bool { showsAttachmentTray == true || taskSurface?.attachmentTray == true }

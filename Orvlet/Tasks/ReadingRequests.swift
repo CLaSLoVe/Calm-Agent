@@ -47,6 +47,7 @@ struct ReadingContent: Codable {
     var requiresPage = false
     var references: [DocumentReference]?
     var excerptOnly: Bool?
+    var cardModel: CardModel?
 
 }
 
@@ -237,6 +238,7 @@ final class ReadingRequests {
     private func run(_ id: UUID, source: TaskSource.Page? = nil, selection: String? = nil, selectionKey: String? = nil) {
         guard let i = index(id), let content = model.sideTasks[i].reading else { return }
         let profile = model.settings.mainConnection
+        let workload = ModelWorkload.card(content.cardModel ?? model.settings.defaultCardModel)
         let document = selectionKey ?? source.map { PredictionEngine.sourceKey($0.browser) }
         let attempt = UUID()
         let job = Task { [weak self] in
@@ -281,9 +283,7 @@ final class ReadingRequests {
                 self.reveal(id, content: content)
             }
             do {
-                let quickEdit = current == 0 && (content.intent == .translation || content.intent == .rewrite)
-                    && source == nil && (selection ?? material ?? content.prompt).count <= 1000
-                let answer = try await complete(profile, payload, workload: quickEdit ? .realtime : .foreground, paint: paint)
+                let answer = try await complete(profile, payload, workload: workload, paint: paint)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 try Task.checkCancellation()
                 guard let i = activeIndex(id, attempt: attempt, message: content.messageID) else { return }
@@ -305,7 +305,10 @@ final class ReadingRequests {
     private func complete(_ profile: ModelConnection, _ payload: [[String: String]], workload: ModelWorkload,
                           paint: @escaping (String) -> Void) async throws -> String {
         #if DEBUG
-        if let completionCheck { return try await completionCheck(payload, paint) }
+        if let completionCheck {
+            CardInference.checkWorkload?(workload)
+            return try await completionCheck(payload, paint)
+        }
         #endif
         let endpoint = profile.endpoint
         guard endpoint.isConfigured else { throw AppError.message("Connect a model in Settings first.") }

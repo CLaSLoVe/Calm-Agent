@@ -139,12 +139,14 @@ struct ServiceSettings:View {
     }
 }
 
-private struct ReviewSettings:View {
+struct ReviewSettings:View {
     let model: AppModel
+    @State var expanded = false
     @State private var endpoint = ""
     @State private var method = "POST"
     @State private var field = ""
     @State private var bearer = ""
+    @State private var includeSubpaths = false
     @State private var notice = ""
     @State private var revision = 0
     private var settings:UserDefaults { model.preferences }
@@ -168,10 +170,17 @@ private struct ReviewSettings:View {
                     .accessibilityIdentifier("review-revoke")
             }
         }
-        DisclosureGroup("API access") {
+        DisclosureGroup("API access",isExpanded:$expanded) {
             ForEach(ServiceAccess.entries(settings)) { item in
                 HStack {
-                    Text(item.method + " " + item.address).lineLimit(1).truncationMode(.middle)
+                    VStack(alignment:.leading,spacing:2) {
+                        Text(item.method + " " + item.address)
+                            .font(.system(.callout,design:.monospaced)).fixedSize(horizontal:false,vertical:true)
+                            .textSelection(.enabled)
+                        if item.includeSubpaths == true {
+                            Text(model.userText("含子路径","Includes subpaths")).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer()
                     Button("Remove") {
                         do { try item.revoke(settings); revision += 1 }
@@ -182,15 +191,18 @@ private struct ReviewSettings:View {
             HStack {
                 Picker("Method",selection:$method) {
                     ForEach(["GET","POST","PUT","PATCH","DELETE"],id:\.self) { Text($0) }
-                }.labelsHidden().frame(width:78)
-                TextField("Exact HTTPS endpoint",text:$endpoint)
+                }.labelsHidden().frame(width:88)
+                TextField(model.userText("HTTPS 或含端口的本机地址","HTTPS or local URL with port"),text:$endpoint)
             }
             SecureField("Bearer token (optional)",text:$bearer)
-            if method == "POST" { TextField("Read-only query field (optional)",text:$field) }
+            Toggle(model.userText("包含子路径","Include subpaths"),isOn:$includeSubpaths)
+                .frame(maxWidth:.infinity,alignment:.leading)
+            if method == "POST" && !includeSubpaths { TextField("Read-only query field (optional)",text:$field) }
             Button("Add endpoint") {
                 do {
-                    try ServiceAccess.add(endpoint,method:method,queryField:method == "POST" ? field : "",token:bearer,defaults:settings)
-                    endpoint = ""; field = ""; bearer = ""; notice = ""; revision += 1
+                    try ServiceAccess.add(endpoint,method:method,queryField:method == "POST" && !includeSubpaths ? field : "",
+                                          token:bearer,defaults:settings,includeSubpaths:includeSubpaths)
+                    endpoint = ""; field = ""; bearer = ""; includeSubpaths = false; notice = ""; revision += 1
                 } catch { notice = error.localizedDescription }
             }.disabled(endpoint.isEmpty)
             if !notice.isEmpty { Text(notice).foregroundStyle(.secondary) }

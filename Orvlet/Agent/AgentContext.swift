@@ -47,12 +47,12 @@ enum AgentContext {
     static func modelValues(_ state: [String:String], definition: WorkDefinition) -> [String:String] {
         guard definition.privateState != true else { return [:] }
         let actions = definition.actions
-        if actions.contains(where: { $0.folder != nil }) { return [:] }
+        if actions.contains(where: { $0.folder != nil || $0.hostCalls != nil }) { return [:] }
         guard actions.contains(where: { $0.workflow != nil }) else { return state }
         let privateOutput = actions.contains { $0.workflow?.usesModel == true }
         return state.filter { $0.key != "input" && (!privateOutput || $0.key != "result") }
     }
-    static func task(_ task: SideTask, definition: Bool = false) -> [String: Any] {
+    static func task(_ task: SideTask, definition: Bool = false, liveObjects: Bool = false) -> [String: Any] {
         if definition, var surface = task.taskSurface {
             let state = modelValues(task.state, surface: surface)
             let keys = surface.state.keys.sorted()
@@ -74,7 +74,13 @@ enum AgentContext {
             "purpose": String((task.intent ?? "").prefix(800)),
         ]
         if let gallery = task.gallery {
-            result["renderer"] = "Native local gallery. Paste, drop, drag-out copies, preview, copy, remove and persistent storage are built in. Use manage_task(revise_view) for visual feedback, including a brief negative reaction to the current design. present_ui replaces the gallery with a workspace and is only for new behavior."
+            result["renderer"] = "Native local gallery. Paste, drop, drag-out copies, preview, copy, remove and persistent storage are built in. Use manage_task(revise_view) for layout-only changes."
+            if task.isFileCollection {
+                result["capabilities"] = "For per-item computation and display use present_ui with title, fileView including detail, and complete:true. Keep the existing layout unless asked to change it. The local program runs on the actual files. For additional interactive tools combine fileView with an app, form or workflow."
+                if let data = try? JSONEncoder().encode(gallery) {
+                    result["fileView"] = try? JSONSerialization.jsonObject(with:data)
+                }
+            }
             result["layout"] = gallery.description
         }
         if let ids = task.artifactIDs { result["resultIDs"] = ids.map(\.uuidString) }
@@ -85,8 +91,12 @@ enum AgentContext {
                 app.resources = nil
                 app.testState = nil
                 result["stateKeys"] = surface.state.keys.sorted()
-                result["renderer"] = "Current local app with its checks. Live values and test fixtures are private. Omitted code, state and checks carry over in appEdit."
-                if let bytes = try? JSONEncoder().encode(app) { result["app"] = try? JSONSerialization.jsonObject(with:bytes) }
+                if liveObjects {
+                    result["renderer"] = "Live app. For current content or selection use inspect_results with objectsFor set to this view id, then operate_result. For code edits fetch control_task inspect with detail=definition. Keep private inputs local."
+                } else {
+                    result["renderer"] = "Current local app with its checks. Live values and test fixtures are private. Omitted code, state and checks carry over in appEdit."
+                    if let bytes = try? JSONEncoder().encode(app) { result["app"] = try? JSONSerialization.jsonObject(with:bytes) }
+                }
             }
             result["inputs"] = surface.fields
             let state = modelValues(task.liveValues ?? surface.state, surface:surface)
@@ -144,11 +154,46 @@ enum AgentContext {
 }
 
 @MainActor
+extension AppModel {
+    // Only pass host facts about the selected result. A prior output may still be
+    // on screen after a failed attempt, and is not evidence that it succeeded.
+    func lastCardFailure(_ id: UUID) -> [String: Any]? {
+        guard let view = work.view(id), view.closed != true,
+              let item = work.artifact(view.selected), item.issue != nil,
+              let plan = item.definition.actions.compactMap(\.workflow).first else { return nil }
+        var facts: [String: Any] = ["previousOutput": item.workflowOutput != nil,
+                                    "modelInputRequiresUserClick": plan.usesModel]
+        if let failure = item.modelFailure {
+            facts["cause"] = failure.cause.rawValue
+            facts["step"] = failure.step
+            facts["inputCategory"] = failure.risk?.rawValue
+        } else {
+            // Older builds stored only a combined error. Check the current field
+            // locally without asserting that it caused the earlier failure.
+            facts["cause"] = "unknown"
+            if plan.source.needsText, plan.steps.first?.op == .generate,
+               let text = item.values["input"], !text.isEmpty {
+                facts["currentFieldPrivacyCheck"] = CardInference.risk(in:text, submitted:true)?.rawValue ?? "passed"
+            }
+        }
+        return facts
+    }
+
+    func resolvedTaskContext(_ task: SideTask, definition: Bool = false) -> [String: Any] {
+        let mounted = !definition && activeRequest?.submittedTaskID == task.id &&
+            projectMounts.allObjects.contains { $0.id == task.id && ($0.view as? CardObjectView)?.objects.binding() != nil }
+        var result = AgentContext.task(modelTaskDescription(task), definition:definition,liveObjects:mounted)
+        result["lastCardFailure"] = lastCardFailure(task.id)
+        return result
+    }
+}
+
+@MainActor
 extension AgentController {
     func recordReading(on card: inout SideTask, message: UUID, answer: String, references: [DocumentReference]) {
         card.intent = currentRequest
         card.reading = ReadingContent(intent: .analysis, prompt: currentRequest, messageID: message,
-            answer: answer, phase: .complete, references: references)
+            answer: answer, phase: .complete, references: references, cardModel: card.reading?.cardModel)
     }
 
     func resultTitle(limit: Int) -> String { String(currentRequest.prefix(limit)) }

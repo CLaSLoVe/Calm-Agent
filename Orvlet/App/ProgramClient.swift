@@ -20,7 +20,7 @@ extension ProgramProcess {
         try await transfer(files,receiving:false)
         try Task.checkCancellation()
         service.execute(try JSONEncoder().encode(self),stdin:stdin,output:output,files:files) { result.yield($0); result.finish() }
-        let status = try await DecisionLimit.run(seconds:15) {
+        let status = try await DecisionLimit.run(seconds:TimeInterval(seconds) + 3) {
             for await status in stream where status >= 0 { return status }
             try Task.checkCancellation()
             throw issue

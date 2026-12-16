@@ -62,14 +62,15 @@ extension AppModel {
     }
 
     func handleAttachmentPaste(from board: NSPasteboard, to target: UUID?, in window: NSWindow? = nil) -> Bool {
+        let focusedCard = projectMounts.allObjects.first { mount in
+            guard let target, let window, let focus = window.firstResponder as? NSView,
+                  mount.id == target, let view = mount.view, view.window === window else { return false }
+            return focus === view || focus.isDescendant(of:view)
+        }?.view as? CardObjectView
+        if focusedCard?.objects.editingText == true && board.types?.contains(.string) == true { return false }
         do {
-            return try pasteAttachments(from: board, to: target) { [self] inputs in
-                guard let target, let window, let focus = window.firstResponder as? NSView,
-                      let mount = projectMounts.allObjects.first(where: { mount in
-                          guard mount.id == target, let view = mount.view, view.window === window else { return false }
-                          return focus === view || focus.isDescendant(of:view)
-                      }), let web = mount.view as? WKWebView, let session = web.uiDelegate as? CardAppSession else { return false }
-                return session.offerImagePaste(inputs)
+            return try pasteAttachments(from:board,to:target) { inputs in
+                (focusedCard?.uiDelegate as? CardAppSession)?.offerFiles(inputs,drop:false) == true
             }
         }
         catch {
@@ -78,10 +79,16 @@ extension AppModel {
         }
     }
 
-    func handleAttachmentDrop(_ urls: [URL], to target: UUID?) -> Bool {
+    func handleAttachmentDrop(_ urls: [URL], to target: UUID?, inCard:Bool = false) -> Bool {
         guard !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
         let owner = target ?? Self.globalAttachmentDraft
         guard !urls.contains(where: { AttachmentDrag.owners[$0.resolvingSymlinksInPath()] == owner }) else { return false }
+        if inCard, let target {
+            let mounts = projectMounts.allObjects.filter { $0.id == target && $0.ready() && $0.view?.window != nil }
+            if mounts.count == 1, let web = mounts.first?.view as? CardObjectView,
+               let session = web.uiDelegate as? CardAppSession,
+               session.offerFiles(urls.map(AttachmentStore.Input.file),drop:true) { return true }
+        }
         do { try importAttachments(urls, to: target); return true }
         catch { attachmentIssue = (target, error.localizedDescription); return false }
     }
@@ -232,11 +239,12 @@ final class AttachmentPicker: NSObject {
 private struct FileDrop: ViewModifier {
     @ObservedObject var model: AppModel
     let target: UUID?
+    var inCard = false
     @State private var hovering = false
     func body(content: Content) -> some View {
         content.contentShape(Rectangle())
             .dropDestination(for: URL.self) { urls, _ in
-                model.handleAttachmentDrop(urls, to: target)
+                model.handleAttachmentDrop(urls, to: target, inCard:inCard)
             } isTargeted: { hovering = $0 }
             .overlay {
                 if hovering {
@@ -294,6 +302,43 @@ private struct CardAttachments: ViewModifier {
     @ObservedObject var model: AppModel
     let id: UUID
     @State private var selected: LocalAttachment?
+    @Environment(\.colorScheme) private var scheme
+
+    private var hasStopControl: Bool {
+        model.projectMounts.allObjects.contains { mount in
+            guard mount.id == id, let web = mount.view as? WKWebView, web.window != nil, mount.ready(),
+                  let session = web.uiDelegate as? CardAppSession else { return false }
+            return session.hasStopControl
+        }
+    }
+
+    @ViewBuilder private var modelProgress: some View {
+        if let view = model.work.view(id), let token = model.workJobTokens[view.selected],
+           token.workflowOwner == id, case .card = token.progress, !hasStopControl {
+            let tint = CalmVisualStyle.tint(model.accent, scheme: scheme)
+            let ink = scheme == .dark ? Color.white.opacity(0.88) : Color.black.opacity(0.72)
+            let label = model.userText("停止生成", "Stop generating")
+            Button {
+                guard let current = model.work.view(id), current.closed != true,
+                      model.workJobTokens[current.selected] == token else { return }
+                model.cancelWorkflow(in: current)
+                model.commitTaskChanges()
+            } label: {
+                HStack(spacing: 7) {
+                    ProgressLights(tint: tint, reduced: model.motionReduced)
+                    ZStack {
+                        Circle().strokeBorder(ink, lineWidth: 1.2)
+                        RoundedRectangle(cornerRadius: 0.9).fill(ink).frame(width: 5.5, height: 5.5)
+                    }.frame(width: 14, height: 14)
+                }
+                .padding(.horizontal, 14)
+                .frame(height: WorkflowDisclosure.height).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).help(label).accessibilityLabel(label)
+            .accessibilityIdentifier("stop-card-inference")
+        }
+    }
+
     func body(content: Content) -> some View {
         let output = model.workflowOutput(for: id)
         let issue = model.workflowIssue(for:id)
@@ -304,8 +349,14 @@ private struct CardAttachments: ViewModifier {
             ZStack {
                 VStack(spacing: 0) {
                     content
-                    if let plan = task?.modelWorkflow, let markup {
-                        WorkflowDisclosure(plan: plan, design: markup).equatable()
+                    if task?.reading == nil, let plan = task?.modelWorkflow, let markup {
+                        HStack(spacing: 0) {
+                            WorkflowDisclosure(plan: plan, design: markup).equatable()
+                            if let selection = model.cardModelSelection(id) {
+                                CardModelControl(model: model, id: id, selection: selection)
+                                    .padding(.trailing, 10)
+                            } else { modelProgress }
+                        }
                     }
                     if let issue {
                         Text(issue).font(.system(size:12)).foregroundStyle(.secondary)
@@ -337,7 +388,7 @@ private struct CardAttachments: ViewModifier {
             }
             if (task?.taskSurface?.fileView == nil || inlineImages) { AttachmentIssue(model: model, target: id) }
         }
-        .modifier(FileDrop(model: model, target: id))
+        .modifier(FileDrop(model: model, target: id, inCard:true))
         .onChange(of: model.attachments(for: id).isEmpty) { _, _ in
             if model.selectedTaskID == id && !model.collapsed { model.onResize?(model.windowSize) }
         }
@@ -428,6 +479,10 @@ struct AttachmentCollectionView: View {
                                     AttachmentTile(model: model, item: item, target: id, compact: false,
                                                    radius: CGFloat(design.radius)) { selected = item }
                                         .frame(maxWidth: .infinity).frame(height: CGFloat(design.tileHeight))
+                                    if let detail = design.detail, detail.accepts(item), item.captured != true {
+                                        AttachmentDetailView(model:model, owner:id, item:item, detail:detail)
+                                            .frame(height:CGFloat(detail.height))
+                                    }
                                     if design.showNames && item.isImage {
                                         Text(verbatim: item.name).font(.system(size: 11)).foregroundStyle(.secondary)
                                             .lineLimit(1).truncationMode(.middle)
@@ -447,6 +502,39 @@ struct AttachmentCollectionView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .acceptsFileDrop(model, target: id)
         .accessibilityIdentifier("attachment-collection")
+    }
+}
+
+private struct AttachmentDetailView: View {
+    let model: AppModel
+    let owner: UUID
+    let item: LocalAttachment
+    let detail: CollectionDetail
+    @State private var marks: [CollectionDetail.Mark] = []
+    @State private var failed = false
+
+    var body: some View {
+        Canvas { context, bounds in
+            context.scaleBy(x:bounds.width/160,y:1)
+            for mark in marks { mark.paint(in:&context) }
+        }
+        .clipped()
+        .accessibilityLabel(marks.compactMap(\.label).joined(separator:" "))
+        .overlay {
+            if failed {
+                Text(model.userText("未能计算","Unavailable")).font(.system(size:10)).foregroundStyle(.secondary)
+            }
+        }
+        .task(id:detail) {
+            marks = []
+            failed = false
+            do {
+                guard model.attachments(for:owner).contains(item) else { return }
+                let next = try await detail.render(item,model:model)
+                guard !Task.isCancelled, model.attachments(for:owner).contains(item) else { return }
+                marks = next
+            } catch is CancellationError {} catch { failed = true }
+        }
     }
 }
 

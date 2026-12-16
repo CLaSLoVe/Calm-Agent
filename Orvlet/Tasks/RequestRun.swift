@@ -86,7 +86,7 @@ final class RequestRun {
         return receipt.message == submittedDraft?.id && receipt.files == localFiles.map(\.id) && receipt.text == text
     }
     var submittedDraft: ChatMessage?
-    var localFileSource: UUID?
+    var pendingQuestionID: UUID?
     var localFiles: [LocalAttachment] = []
     var acceptanceCriteria: [String] = []
     let forceNewTask: Bool

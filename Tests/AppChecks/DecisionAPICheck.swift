@@ -123,6 +123,8 @@ enum DecisionAPICheck {
         let cases: [(ModelWorkload, String, String, String)] = [
             (.realtime, "gpt-6-luna", "fast", "none"),
             (.background, "gpt-6.2-sol", "default", "low"),
+            (.card(.luna), "gpt-6-luna", "default", "none"),
+            (.card(.sol), "gpt-6.2-sol", "default", "low"),
             (.foreground, "gpt-6.2-sol", "ultrafast", "low")
         ]
         for (workload, id, tier, effort) in cases {

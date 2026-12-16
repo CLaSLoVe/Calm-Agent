@@ -156,11 +156,15 @@ nonisolated enum PublicDataClient {
         var errorDescription: String? { "The public data source is temporarily unavailable (HTTP " + String(status) + ")." }
     }
 
+    static func temporary(_ error:Error) -> Bool {
+        let transport = (error as? URLError)?.code
+        return error is TemporaryHTTPFailure || transport == .timedOut || transport == .networkConnectionLost
+    }
+
     static func readWithRetry<T>(_ read: () async throws -> T) async throws -> T {
         do { return try await read() }
         catch {
-            let transport = (error as? URLError)?.code
-            guard error is TemporaryHTTPFailure || transport == .timedOut || transport == .networkConnectionLost else { throw error }
+            guard temporary(error) else { throw error }
             try await MainActor.run {
                 if RequestRun.current != nil {
                     guard DecisionLimit.budget != nil else { throw error }

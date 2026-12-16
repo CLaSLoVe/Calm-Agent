@@ -120,7 +120,9 @@
                     "Generated action controls are excluded from background dragging")
             }
             model.collapse()
+            delegate.panel.moveInteraction(true)
             delegate.panel.setFrame(original, display: true)
+            delegate.panel.moveInteraction(false)
             model.command = "A draft to preserve"
             model.selectChat(true)
             try await pause()

@@ -606,7 +606,7 @@ enum GoalRoundCheck {
                     panel.contentView = nil
                     let restored = AppModel(defaults:UserDefaults(suiteName:trial.suite)!)
                     restored.isLiveTest = true
-                    restored.simulatedCameraStatus = .projectApproval
+                    restored.simulatedCameraStatus = .systemAuthorized
                     defer { restored.taskClock?.invalidate(); restored.taskRuntime.stopAll(); restored.browser.dispose() }
                     restored.loadSideTasks()
                     checks["closed"] = restored.work.view(card.id)?.closed == true

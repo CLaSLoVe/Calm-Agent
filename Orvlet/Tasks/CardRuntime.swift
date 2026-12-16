@@ -25,11 +25,12 @@ final class CardRuntime {
     }
     func leave() { active -= 1 }
 
-    func chargeInference(_ language: CommandBarLanguage) throws {
+    func chargeInference(_ language: CommandBarLanguage, userInitiated: Bool) throws {
+        guard !userInitiated else { return }
         let now = ContinuousClock.now
         calls.removeAll { $0 <= now - .seconds(60) }
         guard calls.count < 12 else {
-            throw CardModelFailure.message(language.text("本分钟的卡片模型调用已达上限，请一分钟后重试。","Card request limit reached. Retry in one minute."))
+            throw CardModelFailure.message(language.text("本分钟的自动模型调用已达上限，请一分钟后重试。","Automatic request limit reached. Retry in one minute."))
         }
         calls.append(now)
     }

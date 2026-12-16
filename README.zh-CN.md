@@ -4,7 +4,7 @@
 
 <p align="center">一种全新的人与 Agent 交互范式。</p>
 
-<p align="center">macOS · <a href="https://github.com/CLaSLoVe/Calm-Agent/releases/download/v1.14.5/Ferrila-WebKit-1.14.5-59.zip">下载 Mac 版</a> · <a href="https://claslove.github.io/Calm-Agent/?lang=zh">产品介绍</a> · <a href="#开始使用">开始使用</a> · <a href="README.md">English</a></p>
+<p align="center">macOS · <a href="https://github.com/CLaSLoVe/Calm-Agent/releases/download/v1.15.0/Ferrila-WebKit-1.15.0-78.zip">下载 Mac 版</a> · <a href="https://claslove.github.io/Calm-Agent/?lang=zh#watch">观看 57 秒演示</a> · <a href="https://claslove.github.io/Calm-Agent/?lang=zh">产品介绍</a> · <a href="#开始使用">开始使用</a> · <a href="README.md">English</a></p>
 
 ## 一句话，把需求变成可交互的桌面卡片。
 
@@ -15,27 +15,25 @@
 
 ---
 
-**做个浮在幻灯片旁边的小工具，把 LaTeX 公式转成 SVG。**
+**放点爵士乐，调出色轮，再设一个 40 秒的专注计时。**
 
 <p align="center">
-  <img src="docs/assets/ferrila-create.gif" width="600" alt="输入一句话，Ferrila 在幻灯片旁生成公式转换器">
+  <a href="https://claslove.github.io/Calm-Agent/?lang=zh#watch"><img src="docs/assets/ferrila-create.gif" width="720" alt="桌面上依次出现音乐播放器、色轮和专注计时器。"></a>
 </p>
 
-**把它改得好看一点。**<br>
-把改好的转换器拖到幻灯片旁边。换个公式，点一下，就能复制下一张图。
+**拖动演出照片，同时预览竖版海报和方形缩略图。**
 
 <p align="center">
-  <img src="docs/assets/ferrila-refine.gif" width="600" alt="转换器换上更大的输入框和新的预览区。用同一张卡转换两条公式，放进幻灯片并排比较。">
+  <a href="https://claslove.github.io/Calm-Agent/?lang=zh#watch-14"><img src="docs/assets/ferrila-refine.gif" width="720" alt="在实时裁剪工具里调整照片，两种构图同步更新。"></a>
 </p>
 
-**帮我找出这句话引用的是哪篇论文。**<br>
-你接着做幻灯片，Ferrila 在后台查出处。
+**让 Ferrila 查引文出处，你继续给幻灯片排版。**
 
 <p align="center">
-  <img src="docs/assets/ferrila-source.gif" width="600" alt="选中幻灯片上的一句话，Ferrila 找到论文并给出引用和原文链接">
+  <a href="https://claslove.github.io/Calm-Agent/?lang=zh#watch-30"><img src="docs/assets/ferrila-source.gif" width="720" alt="Ferrila 找到 Mark Weiser 1991 年的文章，用户把引文信息贴回幻灯片。"></a>
 </p>
 
-*动图节选自模拟桌面演示，已缩短操作时间。*
+*动图节选自 [57 秒模拟桌面演示](https://claslove.github.io/Calm-Agent/?lang=zh#watch)，已加速。点击动图可从对应片段开始观看有声原片。*
 
 ## 为什么叫 Calm Agent？
 
@@ -46,11 +44,11 @@
 <details>
 <summary>在 Mac 上设置 Ferrila</summary>
 
-Ferrila 的 WebKit 版需要 macOS 14 或更高版本。拿到安装包后，解压并将 `Ferrila-WebKit.app` 拖进「应用程序」。
+Ferrila 的 WebKit 版需要 macOS 14 或更高版本。拿到安装包后，解压并将 `Ferrila-WebKit.app` 拖进「应用程序」。此版本使用本地签名，尚未经过 Apple 公证。
 
 1. 在 Ferrila 的 **Settings → Models** 里填入 OpenAI API 密钥。如果看不到密钥框，按住 <kbd>⌥</kbd> 选择 **GPT**。其他服务商选 **Custom**。
 2. 点击 **Test connection**，连接成功后点击 **Save changes**。
-3. 按 <kbd>⌥</kbd> + <kbd>空格</kbd>，输入上面制作公式卡的请求并按回车。卡片做好后，粘贴 `E = mc^2` 试试。
+3. 按 <kbd>⌥</kbd> + <kbd>空格</kbd>，输入「做一个能显示十六进制色值的色轮」并按回车。点选颜色，查看对应的色值。
 
 </details>
 

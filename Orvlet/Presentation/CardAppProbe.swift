@@ -42,7 +42,7 @@ enum CardAppProbe {
         session.isolated = true
         session.observeInputRead = key
         session.readOnly = surface.hostOutputKeys.union([key])
-        let web = session.makeView()
+        let web = session.makeView(explicitActions:surface.explicitActions)
         let checks = surface.markup.program?.checks ?? []
         web.frame = CGRect(x:0,y:0,width:300,height:min(900,max(160,surface.markup.height)))
         let panel = mount(web, checks: checks)
@@ -76,18 +76,55 @@ enum CardAppProbe {
         catch { throw ToolArgumentError(path:"$.localTextKey",issue:"The app must read its private string array on load or during a checked interaction and leave the binding intact. Check parsing and initialization locally.") }
     }
 
+    // Cards saved before paste checks existed can still demonstrate the
+    // exact control-to-field binding without access to the real pasteboard.
+    static func insertsSample(_ surface:TaskSurface, binding:CardAppSession.PasteBinding) async -> Bool {
+        let session = CardAppSession()
+        session.isolated = true
+        let web = session.makeView(explicitActions:surface.explicitActions)
+        web.frame = CGRect(x:0,y:0,width:300,height:min(900,max(160,surface.markup.height)))
+        let panel = mount(web,checks:[])
+        defer { session.invalidate(); panel.contentView = nil; panel.close() }
+        do {
+            return try await DecisionLimit.run(seconds:3) {
+                session.load(surface.markup,state:surface.state.mapValues { _ in "" })
+                while !session.ready {
+                    if session.issue != nil { return false }
+                    try await Task.sleep(for:.milliseconds(20))
+                }
+                session.beginFileProbe()
+                let sample = UUID().uuidString
+                try session.prepareSample(name:"sample.txt",value:sample)
+                _ = try await web.callAsyncJavaScript("window.fileProbeStep=step",arguments:["step":session.probeStep],in:nil,contentWorld:world)
+                try await click(web,binding.control)
+                for _ in 0..<20 {
+                    try await Task.sleep(for:.milliseconds(25))
+                    if session.issue != nil { return false }
+                    if session.sampledPastes.contains(binding),
+                       try await web.callAsyncJavaScript("""
+                           return Array.from(document.querySelectorAll('textarea,input:not([type]),input[type=text]'))
+                             .some(el=>cardVisible(el) && !el.disabled && !el.readOnly && el.value===sample)
+                           """,arguments:["sample":sample],in:nil,contentWorld:world) as? Bool == true { return true }
+                }
+                return false
+            }
+        } catch { return false }
+    }
+
     struct Verification {
         let copied: Set<ClipboardFormat>
         let height: Double
+        var pastes = Set<CardAppSession.PasteBinding>()
     }
 
     @discardableResult
-    static func verify(_ surface: TaskSurface, required: Set<ProjectSignal> = []) async throws -> Verification {
+    static func verify(_ surface: TaskSurface, required: Set<ProjectSignal> = [], interactions: Set<String> = []) async throws -> Verification {
         guard let app = surface.markup.program else {
-            if !required.isEmpty { throw failure("Render and exercise the declared outputs with a programmable app.",.coverage) }
+            if !required.isEmpty || !interactions.isEmpty { throw failure("Render and exercise the declared outputs with a programmable app.",.coverage) }
             return Verification(copied:[],height:surface.markup.height)
         }
-        return try await run(surface, steps: app.checks, mode: .verify, required: required.union(app.signals ?? [])).verification
+        return try await run(surface, steps: app.checks, mode: .verify, required: required.union(app.signals ?? []),
+                             interactions:interactions).verification
     }
 
     static func operate(_ surface: TaskSurface, steps: [CardProgram.Check], preview: Bool) async throws
@@ -175,7 +212,8 @@ enum CardAppProbe {
     private enum Mode { case verify, preview, edit }
 
     private static func run(_ surface: TaskSurface, steps: [CardProgram.Check], mode: Mode,
-                            settings: AppSettings? = nil, size: CGSize? = nil, required: Set<ProjectSignal> = []) async throws
+                            settings: AppSettings? = nil, size: CGSize? = nil, required: Set<ProjectSignal> = [],
+                            interactions: Set<String> = []) async throws
         -> (patch: [String:String], observation: [String:Any], verification:Verification) {
         guard let app = surface.markup.program else { throw failure("Choose a programmable card.") }
         let fixture: [String:String]
@@ -199,7 +237,7 @@ enum CardAppProbe {
         session.probeSignals = required
         if let settings { session.accent = settings.theme.hex }
         session.readOnly = surface.hostOutputKeys
-        let web = session.makeView()
+        let web = session.makeView(explicitActions:surface.explicitActions)
         let scheme = CardPreview.scheme(settings)
         web.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
         web.frame = CGRect(origin:.zero, size:size ?? CGSize(width:300,height:min(900,max(160,surface.markup.height))))
@@ -226,7 +264,7 @@ enum CardAppProbe {
                 if mode == .verify { try verifyBindings(surface, controls: controls) }
                 var downloadControls = Set(controls.compactMap { $0["downloadControl"] as? String })
                 var testedDownloads = Set<String>()
-                var goals = Set<String>()
+                var goals = interactions
                 var verifiedGoals = Set<String>()
                 var localProof = false
                 var copyControls = Set(controls.compactMap { $0["copyControl"] as? String })
@@ -260,7 +298,8 @@ enum CardAppProbe {
                     if let goal = check.goal, !goal.isEmpty {
                         goals.insert(goal)
                         switch outcome {
-                        case .display, .local(true), .copy(true), .host(true): verifiedGoals.insert(goal)
+                        case .display where !interactions.contains(goal): verifiedGoals.insert(goal)
+                        case .local(true), .copy(true), .host(true): verifiedGoals.insert(goal)
                         default: break
                         }
                     }
@@ -331,7 +370,7 @@ enum CardAppProbe {
                     observation["changed"] = patch.count
                 }
                 try Task.checkCancellation()
-                return (patch, observation, Verification(copied:verifiedFormats,height:height))
+                return (patch, observation, Verification(copied:verifiedFormats,height:height,pastes:session.sampledPastes))
             }
         } catch is CancellationError {
             throw CancellationError()
@@ -356,7 +395,7 @@ enum CardAppProbe {
         let buttons = controls.filter { $0["kind"] as? String == "host" }
         for button in buttons {
             guard let id = button["action"] as? String, surface.actions.contains(where: { $0.id == id }),
-                  button["reachable"] as? Bool == true, id != "process" || button["activatable"] as? Bool == true else {
+                  button["reachable"] as? Bool == true, !surface.explicitActions.contains(id) || button["activatable"] as? Bool == true else {
                 throw failure("Bind each visible data-action to a registered host action on a reachable control.")
             }
         }
@@ -594,14 +633,14 @@ enum CardAppProbe {
             }
         }
         if let sample = step.sampleProgress {
-            let process = (mode == .verify ? activated.first?.action : bound) == "process"
-            guard mode != .edit, kind == "host", surface.markup.program?.live == true, process,
+            guard let operation = mode == .verify ? activated.first?.action : bound,
+                  mode != .edit, kind == "host", surface.markup.program?.live == true,
                   !sample.isEmpty, sample.count <= 1024, let text, !matches(priorText, text),
-                  surface.actions.contains(where: { $0.workflow?.streamsText == true })
+                  surface.actions.contains(where: { $0.id == operation && $0.workflow?.streamsText == true })
             else { throw failure("Use sampleProgress on a live text workflow button and assert new visible text.") }
             let run = UUID().uuidString
-            session.update(session.state,phase:"started",action:"process",runID:run)
-            session.update(session.state,phase:"progress",text:sample,action:"process",runID:run)
+            session.update(session.state,phase:"started",action:operation,runID:run)
+            session.update(session.state,phase:"progress",text:sample,action:operation,runID:run)
         } else if kind == "host", mode != .verify {
             throw failure("\(label) requires a separate host action.")
         }
@@ -611,7 +650,7 @@ enum CardAppProbe {
             if let issue = session.issue { throw failure("\(label) \(issue)",session.issueKind) }
             let error: String
             if kind == "import" && session.pendingSample != nil {
-                error = "did not request the sample through the picker or image paste button"
+                error = "did not request the sample through the picker or paste button"
             } else if !expected.allSatisfy({ session.state[$0.key] == $0.value }) {
                 error = "did not produce the expected saved values"
             } else if let text, !matches(try await visibleText(web, result:step.resultSelector),text) {
@@ -642,6 +681,9 @@ enum CardAppProbe {
                     return .host(changed)
                 }
                 if kind == "field" && !changed { return .field }
+                if mode == .verify && !changed && (text != nil || !expected.isEmpty || step.visual == true) {
+                    throw failure("\(label) only matched the prior result. Verify a change from this action, or use it as setup without an assertion.",.coverage)
+                }
                 return .local(changed)
             }
             if ContinuousClock.now >= deadline {

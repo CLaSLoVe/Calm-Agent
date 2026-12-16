@@ -41,6 +41,7 @@ enum GoalProtocolCheck {
         model.onCommandPanel = { [weak delegate] visible, _ in
             guard let input = delegate?.commandPanel else { return }
             if visible {
+                delegate?.prepareCommandPanelForDisplay(input)
                 input.ignoresMouseEvents = false
                 input.alphaValue = 1
                 input.orderBack(nil)
@@ -49,14 +50,20 @@ enum GoalProtocolCheck {
         return delegate
     }
 
-    static func enter(_ request:String, model:AppModel, launcher:AppDelegate) async throws {
+    static func enter(_ request:String, model:AppModel, launcher:AppDelegate, file:StaticString = #fileID, line:UInt = #line) async throws {
         guard let panel = launcher.commandPanel else { throw PipelineFailure.presentation }
-        try await waitFor {
-            guard panel.isVisible, !panel.ignoresMouseEvents, let field = model.composerField,
-                  field.window === panel, field.isEditable, !field.isHiddenOrHasHiddenAncestor,
-                  !field.visibleRect.isEmpty, panel.makeFirstResponder(field),
-                  let editor = field.currentEditor() as? NSTextView else { return false }
-            return editor.isEditable && !editor.hasMarkedText() && editor.string == model.command
+        do {
+            try await waitFor {
+                guard panel.isVisible, !panel.ignoresMouseEvents, let field = model.composerField,
+                      field.window === panel, field.isEditable, !field.isHiddenOrHasHiddenAncestor,
+                      !field.visibleRect.isEmpty, panel.makeFirstResponder(field),
+                      let editor = field.currentEditor() as? NSTextView else { return false }
+                return editor.isEditable && !editor.hasMarkedText() && editor.string == model.command
+            }
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            let field = model.composerField, editor = field?.currentEditor() as? NSTextView
+            throw AppError.message("Command entry \(file):\(line) visible=\(panel.isVisible), ignores=\(panel.ignoresMouseEvents), expected=\(model.commandPanelVisible), field=\(field?.window === panel), editable=\(field?.isEditable == true), hidden=\(field?.isHiddenOrHasHiddenAncestor == true), clipped=\(field?.visibleRect.isEmpty == true), editor=\(editor?.isEditable == true), matches=\(editor?.string == model.command)")
         }
         guard let field = model.composerField, let editor = field.currentEditor() as? NSTextView else {
             throw AppError.message("The command editor was detached before submission.")

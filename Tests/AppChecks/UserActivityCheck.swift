@@ -145,7 +145,10 @@ enum UserActivityCheck {
         try await Task.sleep(for: .milliseconds(250))
         try verify(strip.details == nil, "Passing across the centre never opens a distracting panel")
         try hover(dots, true)
-        try await Task.sleep(for: .milliseconds(300))
+        let deadline = ContinuousClock.now + .seconds(1)
+        while strip.details?.isVisible != true && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
         guard let details = strip.details, details.isVisible else { throw AppError.message("Missing hover panel") }
         try hover(dots, false)
         try hover(details, true)

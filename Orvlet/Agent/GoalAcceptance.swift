@@ -11,7 +11,7 @@ extension AgentController {
         let destination = tool == .presentUi
             ? presentationDestination().flatMap { model.work.view($0)?.selected }
             : explicit ?? model.work.view(activeTaskID)?.selected
-        guard tool.capability.writes(arguments), destination == binding.artifact,
+        guard try HostOperation.resolve(tool,arguments:arguments,agent:self).writes, destination == binding.artifact,
               let item = model.work.artifact(binding.artifact) else {
             throw ToolArgumentError(path:"$.goal", issue:"No action ran. Use the declared project with a tool that updates that project.", reasonCode:"project_mismatch")
         }

@@ -271,8 +271,8 @@
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Ferrila uses the camera for local previews and photos you choose to take and save.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Record audio locally in a project. Only dictation sends its recording to OpenAI for transcription.";
-				INFOPLIST_KEY_NSCalendarsUsageDescription = "Ferrila reads calendars to check for duplicates and verify events you ask it to create.";
-				INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = "Ferrila needs full calendar access to check for duplicates, create the events you request and verify they were saved.";
+				INFOPLIST_KEY_NSCalendarsUsageDescription = "Ferrila finds events you request and verifies calendar changes.";
+				INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = "Ferrila uses full access to find and create events and to verify changes. You can review each update or deletion before it runs.";
 				INFOPLIST_KEY_NSAppleEventsUsageDescription = "Ferrila verifies requested Calendar entries and creates and checks unsaved TextEdit drafts after your approval.";
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
@@ -308,8 +308,8 @@
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Ferrila uses the camera for local previews and photos you choose to take and save.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Record audio locally in a project. Only dictation sends its recording to OpenAI for transcription.";
-				INFOPLIST_KEY_NSCalendarsUsageDescription = "Ferrila reads calendars to check for duplicates and verify events you ask it to create.";
-				INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = "Ferrila needs full calendar access to check for duplicates, create the events you request and verify they were saved.";
+				INFOPLIST_KEY_NSCalendarsUsageDescription = "Ferrila finds events you request and verifies calendar changes.";
+				INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = "Ferrila uses full access to find and create events and to verify changes. You can review each update or deletion before it runs.";
 				INFOPLIST_KEY_NSAppleEventsUsageDescription = "Ferrila verifies requested Calendar entries and creates and checks unsaved TextEdit drafts after your approval.";
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";

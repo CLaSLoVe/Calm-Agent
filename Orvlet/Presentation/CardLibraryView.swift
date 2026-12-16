@@ -98,7 +98,7 @@ private struct CardLibraryContent: View {
     @State private var undoStack = [[UUID: Date]]()
     @State private var purge = [UUID: Date]()
     @State private var emptyTrashRequest: [UUID: Date]?
-    @State private var pendingDeletion = Set<UUID>()
+    @State private var pendingDeletion:(ids:Set<UUID>,scope:String)?
     @State private var protectedNotice: UUID?
     @State private var toastID: UUID?
     @State private var countdown = 3
@@ -185,7 +185,7 @@ private struct CardLibraryContent: View {
             if section == .open { refreshUsageOrder() }
         }
         .onReceive(commands) { key in
-            guard emptyTrashRequest == nil, pendingDeletion.isEmpty, purge.isEmpty else { return }
+            guard emptyTrashRequest == nil, pendingDeletion == nil, purge.isEmpty else { return }
             if key == "a" { selection = CardLibrarySelection(ids: Set(order), anchor: order.first) }
             if key == "z" { undo() }
             if key == "delete", !searching, section != .trash, !selected.isEmpty, moving.isEmpty, marquee == nil {
@@ -214,12 +214,15 @@ private struct CardLibraryContent: View {
             toastID = nil
         }
         .onDisappear { endDrag() }
-        .alert(model.userText("删除所选卡片？", "Delete the selected cards?"), isPresented: Binding(get: { !pendingDeletion.isEmpty },
-            set: { if !$0 { pendingDeletion.removeAll() } }), presenting: pendingDeletion) { ids in
+        .alert(model.userText("删除所选卡片？", "Delete the selected cards?"), isPresented: Binding(get: { pendingDeletion != nil },
+            set: { if !$0 { pendingDeletion = nil } }), presenting: pendingDeletion) { request in
             Button(model.userText("取消", "Cancel"), role: .cancel) {}
-            Button(model.userText("删除", "Delete"), role: .destructive) { Task { _ = await model.trashLibraryCards(ids) } }
-        } message: { _ in
-            Text(model.builtInRemovalWarning)
+            Button(model.userText("删除", "Delete"), role: .destructive) { Task {
+                guard model.trashReview(request.ids).scope == request.scope else { return }
+                _ = await model.trashLibraryCards(request.ids)
+            } }
+        } message: { request in
+            Text(model.trashWarning(request.ids))
         }
         .alert(model.userText("永久删除所选卡片？", "Permanently delete the selected cards?"),
                isPresented: Binding(get: { !purge.isEmpty }, set: { if !$0 { purge = [:] } }),
@@ -560,8 +563,12 @@ private struct CardLibraryContent: View {
 
     private func trash(_ ids: Set<UUID>) {
         guard model.permitsCardDeletion(ids) else { protectedNotice = UUID(); return }
-        if !ids.isDisjoint(with: InstalledProject.ids) { pendingDeletion = ids; return }
-        Task { _ = await model.trashLibraryCards(ids) }
+        let review = model.trashReview(ids)
+        if review.policy(model.preferences) == .ask { pendingDeletion = (ids,review.scope); return }
+        Task {
+            guard model.trashReview(ids).scope == review.scope else { return }
+            _ = await model.trashLibraryCards(ids)
+        }
     }
 
     private func stamps(for ids: Set<UUID>) -> [UUID: Date] {

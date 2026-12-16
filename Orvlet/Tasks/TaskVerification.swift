@@ -83,6 +83,12 @@ enum TaskVerification {
         let checks = surface.checks ?? []
         guard checks.count <= TaskValues.keyLimit else { throw ToolArgumentError(path: "$.checks", issue: "use at most \(TaskValues.keyLimit) representative action checks") }
         let actions = surface.actions.filter { $0.kind == .code }
+        var verifiedHostActions = Set<String>()
+        for action in actions {
+            if let calls = action.hostCalls {
+                _ = try ProgramInvocation.bindings(calls.map { try $0.object() },background:false,card:true)
+            }
+        }
         if required, !actions.isEmpty {
             let missing = Set(actions.map(\.id)).subtracting(checks.filter { $0.expectedError == nil }.map(\.action))
             guard missing.isEmpty else {
@@ -130,7 +136,31 @@ enum TaskVerification {
             if !executed.insert(signature).inserted { continue }
             let input, output, result: [String:String]
             do {
-                if let folder = action.folder {
+                if let calls = action.hostCalls {
+                    input = surface.state.filter { surface.fields.contains($0.key) }.merging(check.input) { _,new in new }
+                    let base = surface.state.merging(input) { _,new in new }
+                    let bindings = try ProgramInvocation.bindings(calls.map { try $0.object() },background:false,card:true)
+                    let worker = ProgramInvocation.Worker(values:input,sourceValues:nil,sourceNotes:"",requiredReads:[])
+                    var issued = false
+                    let response = try await ProgramInvocation.drive(worker:worker,bindings:bindings,
+                        current:{ try Task.checkCancellation() },revision:{ _ in nil },step:{ step in
+                            if let worker = runtime as? TaskCodeRuntime {
+                                return try await worker.calculate(code:action.code ?? "",input:step,state:base)
+                            }
+                            return try await runtime.run(code:action.code ?? "",input:step.values,state:base,declaredInputs:Array(step.values.keys))
+                        },invoke:{ binding,_ in
+                            guard let sample = binding.sample else { throw PipelineFailure.interpretation }
+                            issued = true
+                            return ["result":sample]
+                        })
+                    output = try checkedActionOutput(response,at:path)
+                    result = base.merging(output) { _,new in new }
+                    guard CardProgram.fits(result) else { throw ToolArgumentError(path:path,issue:"Project storage exceeded.") }
+                    if issued {
+                        verifiedHostActions.insert(action.id)
+                        fileChecks[action.id] = "Simulated with fictional host receipts. No service or real file invoked."
+                    }
+                } else if let folder = action.folder {
                     input = check.input
                     let base = surface.state.merging(input) { _, new in new }
                     let proof = try await folder.probe(code: action.code ?? "", fields: input, state: base, runtime: runtime)
@@ -173,6 +203,11 @@ enum TaskVerification {
                 try await surface.markup.checkRenderedTransition(action:action.id,input:input,before:surface.state,after:result,expected:check.expected)
                 rendered.insert(action.id)
                 fileChecks[action.id,default:""] += " Rendered control submitted the checked fields; expanded view displayed the checked output."
+            }
+        }
+        if required {
+            for action in actions where action.hostCalls != nil && !verifiedHostActions.contains(action.id) {
+                throw ToolArgumentError(path:"$.checks",issue:"Exercise the host request and use its fictional receipt in a successful output check.")
             }
         }
         return fileChecks

@@ -27,6 +27,7 @@ struct ToolArgumentError: LocalizedError {
     var checkFailure: CardCheckFailure?
     var checkStep: Int?
     var rejectedDraft: DraftScope?
+    var cardDraft: ProgramWorkspace.CardDraft?
     var reasonCode:String? = nil
     var errorDescription: String? {
         "Invalid tool arguments at \(path): \(issue). Correct the arguments using the tool schema."

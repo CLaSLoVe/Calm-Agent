@@ -5,18 +5,28 @@ struct FailedStep {
     static let tools: Set<String> = ["present_ui", "query_api", "build_data_tool", "run_code", "compose_ui"]
     let name: String
     let arguments: [String: Any]
+    let cardDraft: ProgramWorkspace.CardDraft?
+    private let completeArguments: [String:Any]?
     // Once the normal replan is spent, only the rejected draft can be revised.
     var draftOnly: DraftScope?
-    @MainActor init(name: String, arguments: [String: Any]) {
+    @MainActor init(name: String, arguments: [String: Any], cardDraft: ProgramWorkspace.CardDraft? = nil, previous: FailedStep? = nil) {
         self.name = name
         self.arguments = ToolContract.normalizedCardArguments(name, arguments)
+        self.cardDraft = cardDraft
+        // An invalid delta may also have changed checks, bindings or options.
+        // Keep those changes only for an explicit correction of that same delta.
+        if let cardDraft, cardDraft.applied {
+            completeArguments = self.arguments
+        } else if let cardDraft, previous?.cardDraft?.version == cardDraft.version {
+            completeArguments = previous?.completeArguments
+        } else { completeArguments = nil }
     }
 
     static let schema = ToolSchema.function("repair_step",
         "Repair the retained failed tool call. Patch only the affected arguments. Use the exact reported field path as a changes key to replace one value, including a single array item. For example a key named $.actions[0].code replaces only that handler body. Nested object patches also merge. Other arguments and verified work are preserved. Send changes as an object. Set an unexpected key to null to remove it. Example: {\u{22}checks\u{22}:[...]}. The host reruns validation before publishing.",
         ["changes": ["type": ["object", "string"]]], required: ["changes"])
 
-    func repaired(_ input: [String: Any]) throws -> [String: Any] {
+    func repaired(_ input: [String: Any], amending: () -> Void = {}) throws -> [String: Any] {
         let changes: [String: Any]?
         if let patch = input["changes"] as? [String: Any] { changes = patch }
         else if let encoded = input["changes"] as? String, encoded.utf8.count <= 120_000 {
@@ -56,7 +66,23 @@ struct FailedStep {
             fields[key] = value
         }
         guard !fields.isEmpty || !paths.isEmpty else { throw ToolArgumentError(path:"$.changes",issue:"Supply a correction.") }
-        var patched = merge(arguments, fields)
+        var retained = arguments
+        if let cardDraft {
+            // An indexed correction amends the submitted delta. A fresh delta
+            // starts from the last whole candidate, never from half a patch.
+            let indexed = paths.keys.contains { $0.hasPrefix("$.appEdit.edits[") }
+            if !indexed { retained = completeArguments ?? retained }
+            var edit = retained["appEdit"] as? [String:Any] ?? [:]
+            edit["base"] = cardDraft.version
+            if indexed {
+                amending()
+            } else {
+                edit["edits"] = nil
+                for part in CardProgram.editableParts { edit[part] = nil }
+            }
+            retained["appEdit"] = edit
+        }
+        var patched = merge(retained, fields)
         for path in paths.keys.sorted() {
             guard path.range(of: #"^\$(?:\.[A-Za-z_][A-Za-z0-9_-]*|\[[0-9]{1,4}\])+$"#, options: .regularExpression) != nil else {
                 throw ToolArgumentError(path: "$.changes", issue: "use the exact reported field path")
@@ -79,6 +105,10 @@ struct FailedStep {
                 throw invalid
             }
             patched = try replace(patched, at: 0) as! [String: Any]
+        }
+        if let cardDraft, var edit = patched["appEdit"] as? [String:Any] {
+            if edit["base"] == nil { edit["base"] = cardDraft.version }
+            patched["appEdit"] = edit
         }
         return patched
     }
@@ -329,8 +359,14 @@ extension AgentController {
             try DecisionLimit.claimRetry()
         } else if let draft {
             failedStep?.draftOnly = draft
-            Diagnostics.record("draft_revision", ["name":tool, "budget":recovery.remainingDrafts,
-                "requestID":model.activeRequest?.id.uuidString ?? ""])
+            var fields:[String:Any] = ["name":tool,"budget":recovery.remainingDrafts,
+                "requestID":model.activeRequest?.id.uuidString ?? ""]
+            if let card = failedStep?.cardDraft {
+                fields["revision"] = card.target.revision
+                fields["stage"] = card.applied ? "validation" : "patch"
+                fields["reasonCode"] = (error as? ToolArgumentError)?.reasonCode
+            }
+            Diagnostics.record("draft_revision",fields)
         } else if novel {
             Diagnostics.record("independent_observation",["name":tool,"remaining":recovery.remainingExploration])
         } else {
@@ -352,6 +388,10 @@ extension AgentController {
         if definitionIssue {
             model.activity = model.userText("正在调整方案…", "Adjusting the approach…")
             if let draft {
+                if let card = failedStep?.cardDraft {
+                    let result = card.applied ? "Candidate retained. Fix the failed check." : "Patch discarded. Correct the literal or replace the section."
+                    return "\(result) \(recovery.remainingDrafts) revisions left. Keep the target, inputs and required behavior."
+                }
                 let scope = if case .field(let field) = draft { "Change only \(field)." } else { "Revise the definition without weakening the required checks." }
                 return "The isolated check rejected this draft before publication. \(scope) Preserve the target, inputs and required behavior. Use the observed failure to correct the cause. Do not repeat a rejected proposal. You can submit up to \(recovery.remainingDrafts) more versions."
             }

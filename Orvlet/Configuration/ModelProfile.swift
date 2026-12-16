@@ -10,26 +10,38 @@ enum ModelProvider: String, CaseIterable {
     }
 }
 
-enum ModelWorkload {
-    case realtime, foreground, background
+enum CardModel: String, Codable, CaseIterable {
+    case luna, sol
+    var title: String { rawValue.capitalized }
+}
 
-    var model: String { self == .realtime ? "gpt-6-luna" : "gpt-6.2-sol" }
+enum ModelWorkload: Equatable {
+    case realtime, foreground, background
+    case card(CardModel)
+
+    var model: String {
+        switch self {
+        case .realtime, .card(.luna): "gpt-6-luna"
+        case .foreground, .background, .card(.sol): "gpt-6.2-sol"
+        }
+    }
 
     var tier: String {
         switch self {
         case .realtime: "fast"
         case .foreground: "ultrafast"
-        case .background: "default"
+        case .background, .card: "default"
         }
     }
 
     func endpoint(for saved: Endpoint) throws -> Endpoint {
         guard ModelProvider.provider(for: saved) == .gpt else { return saved }
         var endpoint = saved
-        endpoint.model = saved.gptMode == .economy ? Self.realtime.model : model
+        if case .card = self { endpoint.model = model }
+        else { endpoint.model = saved.gptMode == .economy ? Self.realtime.model : model }
         endpoint = endpoint.toolCompatible
         endpoint.options.api = .responses
-        endpoint.options.reasoning = self == .realtime ? .none : .low
+        endpoint.options.reasoning = self == .realtime || self == .card(.luna) ? .none : .low
         var fields = try endpoint.options.requestParameters
         fields["service_tier"] = saved.gptMode == .performance ? tier : "default"
         fields.removeValue(forKey: "reasoning_effort")

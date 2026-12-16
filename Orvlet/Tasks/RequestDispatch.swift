@@ -147,6 +147,8 @@ extension AppModel {
                             message = language.text("工具无法使用这些初始内容。按 → 恢复原话。", "The tool couldn’t use the initial content. Press → to restore your request.")
                         case "new_copy_target":
                             message = language.text("新建和继续已有项目的指令冲突。按 → 恢复原话。", "The action conflicts with the selected project. Press → to restore your request.")
+                        case "missing_file_use":
+                            message = language.text("模型未说明如何使用附件。文件已保留，按 → 恢复原话。", "The model left out how to use the attachments. Your files are saved. Press → to restore your request.")
                         default:
                             message = language.text("模型返回的操作参数不完整或无效，未执行。按 → 恢复原话后重试。", "The model returned invalid or missing action details. Nothing ran. Press → to restore your request.")
                         }
@@ -454,6 +456,13 @@ extension AppModel {
             }
             guard let source = snapshot.sources[input] else { throw PipelineFailure.targetUnavailable }
             submit(SourcedTask(request: request, source: source, output: .text(decision.intent!), location: decision.location))
+        case .upgradeCardModel:
+            guard let target, let key = decision.target, let selection = snapshot.targets[key]?.cardModel,
+                  selection.canUpgrade else { throw PipelineFailure.targetUnavailable }
+            try setCardModel(.sol, in: target, expecting: selection)
+            let reply = userText("这张卡从下次运行起使用 Sol。点卡片底部的 Sol 可以换回 Luna。",
+                                 "This card will use Sol on future runs. To switch back, open the model menu at the bottom of the card and choose Luna.")
+            recordExchange(text, reply: reply, owner: target, question: false)
         case .readingLayout, .followUp:
             guard let target, let index = sideTasks.firstIndex(where: { $0.id == target }),
                   var reading = sideTasks[index].reading else { throw PipelineFailure.targetUnavailable }
@@ -713,7 +722,8 @@ extension AppModel {
                 if status == .completed || status == .partial {
                     recordToolDelivery(success: status == .completed, repaired: run.agent.acceptanceRejected)
                 }
-                work.finish(goalID: run.goalID, runID: run.runID, status: status, taskID: owner)
+                work.finish(goalID: run.goalID, runID: run.runID, status: status, taskID: owner,
+                            waitingFor: run.completion.activity == .needsInput ? run.pendingQuestionID : nil)
                 if browserRun === run { browserRun = nil }
                 commandRuns.removeAll { $0 === run }
                 if commandRuns.isEmpty { idleRun = run; taskRanking.schedule() }

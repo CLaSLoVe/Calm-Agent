@@ -141,7 +141,7 @@ enum FloatingTaskWindowsCheck {
             visible: NSRect(x: -19000, y: -18200, width: 800, height: 1054))
         let displays = [left, right, top]
         let dragged = NSRect(x: right.visible.minX + 28, y: right.visible.minY + 40, width: 136, height: 44)
-        let projected = top.anchor(dragged, from: right.visible)
+        let projected = CapsuleParking(frame: dragged, on: right).anchor(on: top, size: dragged.size)
         try verify(top.visible.contains(projected) && projected.midX < top.visible.midX && projected.midY < top.visible.midY,
             "A manually parked lower-left capsule keeps its corner on a portrait display")
         try verify(PresentationDisplay.at(NSPoint(x: left.frame.minX + 1, y: left.frame.midY), in: displays)?.visible == left.visible &&
@@ -149,10 +149,10 @@ enum FloatingTaskWindowsCheck {
             "The pointer over a side Dock or upper display menu bar selects the whole display")
         let delegate = composer(model)
         let input = delegate.commandPanel!
-        let rail = right.anchor(NSRect(x: 0, y: 0, width: 136, height: 78), from: nil)
+        let rail = right.defaultAnchor(NSSize(width: 136, height: 78))
         model.shellLayout = ShellLayout.place(anchor: rail, content: nil, orientation: .vertical, screen: right.visible)
         delegate.panel = ShellPanel(contentRect: rail, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        model.onPresentTask = { [weak delegate] in delegate?.placeShell(on: $0) }
+        delegate.panel.orderBack(nil)
         model.onCommandResize = nil
         defer {
             input.orderOut(nil)
@@ -168,8 +168,8 @@ enum FloatingTaskWindowsCheck {
         delegate.shortcut.receive(pressed: true)
         delegate.shortcut.receive(pressed: false)
         try verify(model.commandPanelVisible && model.command == "跨屏草稿" && left.visible.contains(input.frame) &&
-            left.visible.contains(model.shellLayout.compact) && abs(input.frame.midX - left.visible.midX) < 1,
-            "A second shortcut on another display brings the live editor and capsule there without losing the draft")
+            model.shellLayout.compact == rail && delegate.panel.frame == rail && abs(input.frame.midX - left.visible.midX) < 1,
+            "A cross-display shortcut moves the editor with its draft and leaves the capsule exactly where it was")
         let original = input.frame
         delegate.placeCommandPanel(on: left)
         try verify(input.frame == original, "Reusing the editor on the same display preserves its position")
@@ -178,7 +178,9 @@ enum FloatingTaskWindowsCheck {
         try verify(!model.commandPanelVisible, "The same-screen shortcut still dismisses the command bar")
         model.testPointerDisplay = top
         delegate.placeCommandPanel(on: top)
-        try verify(top.visible.contains(input.frame), "A hidden, reused input window moves to the upper display")
+        delegate.showPet()
+        try verify(top.visible.contains(input.frame) && model.shellLayout.compact == rail && delegate.panel.frame == rail,
+            "Reusing the editor above and revealing the capsule preserve the original rail")
         func present(_ title: String, at display: PresentationDisplay) throws -> NSPanel {
             model.testPointerDisplay = display
             var note = SideTask(kind: .result, title: title)
@@ -191,6 +193,8 @@ enum FloatingTaskWindowsCheck {
         }
         let first = try present("First", at: left)
         let before = first.frame
+        try verify(model.shellLayout.compact == rail && delegate.panel.frame == rail,
+            "An independent result on the pointer display leaves the unpinned capsule in place")
         model.pinned = true
         model.collapsed = false
         let parked = model.shellLayout.compact
@@ -292,7 +296,7 @@ enum FloatingTaskWindowsCheck {
     }
 
     /// Drive the card's own tracking area without moving the desktop pointer.
-    private static func hover(_ panel: NSPanel, _ inside: Bool, flags: NSEvent.ModifierFlags = []) throws {
+    static func hover(_ panel: NSPanel, _ inside: Bool, flags: NSEvent.ModifierFlags = []) throws {
         func area(in view: NSView) -> CardModifierTracker.Area? {
             if let tracker = view as? CardModifierTracker.Area { return tracker }
             for child in view.subviews { if let tracker = area(in: child) { return tracker } }
@@ -325,8 +329,11 @@ enum FloatingTaskWindowsCheck {
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber, context: nil,
                 eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
         }
-        NSApp.postEvent(event(.leftMouseUp), atStart: true)
-        panel.sendEvent(event(.leftMouseDown))
+        // Date the down before the up even though AppKit needs the up queued for its tracking loop.
+        let down = event(.leftMouseDown)
+        let up = event(.leftMouseUp)
+        NSApp.postEvent(up, atStart: true)
+        panel.sendEvent(down)
         try await Task.sleep(for: .milliseconds(180))
     }
 

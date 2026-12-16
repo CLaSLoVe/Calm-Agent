@@ -18,6 +18,8 @@ extension AgentController {
             verifyOperation(
                 timer?.finished == true ? "Time is up." : "Time remaining: " + (timer?.state["remaining"] ?? ""))
             return ["verified": true, "id": id.uuidString]
+        case "calendar_events":
+            return try await scheduleEvents(input,revision:revision)
         case "calendar_create":
             guard nativeRequestActive else {
                 throw AppError.message(
@@ -25,6 +27,14 @@ extension AgentController {
             }
             let draft = try JSONDecoder().decode(
                 CalendarDraft.self, from: JSONSerialization.data(withJSONObject: input))
+            if ProgramAuthority.context != nil {
+                let data = try JSONEncoder().encode(draft)
+                let review = OperationReview("Calendar",impact:.sensitive,target:draft.calendar ?? "",operation:"create",payload:data)
+                try await review.authorize(model,alert:{
+                    OperationReview.preview(self.model,title:self.model.userText("添加这条日程？","Add this event?"),
+                        detail:draft.calendar ?? "",contents:JSONText.encode(input))
+                },current:{ revision == self.steeringRevision && self.model.calendarAccessEnabled })
+            }
             let allowed = await model.requestCalendarAccess()
             try Task.checkCancellation()
             guard revision == steeringRevision else { throw CancellationError() }
@@ -50,7 +60,7 @@ extension AgentController {
             }
             model.activity = "Adding to Calendar…"
             let result = try await model.calendarService.create(draft, scope: executionLedger.conflictScope,
-                shouldProceed: { revision == self.steeringRevision })
+                shouldProceed: { revision == self.steeringRevision && self.model.calendarAccessEnabled && ProgramAuthority.context?.current() != false })
             if result["verified"] as? Bool == true {
                 if revision == steeringRevision {
                     verifyOperation(CalendarService.confirmation(result))

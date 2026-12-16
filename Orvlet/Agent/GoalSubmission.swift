@@ -54,6 +54,7 @@ struct DeliveryGoal: Codable, Equatable {
     let result: String
     let evidence: Evidence
     var signals: [ProjectSignal]?
+    var interactions: [String]?
     var clipboard: ClipboardFormat?
     var outputClipboard: ClipboardFormat?
     var target: String?
@@ -64,12 +65,12 @@ struct DeliveryGoal: Codable, Equatable {
         let revision: Int
     }
     var binding: Binding?
-    enum CodingKeys: String, CodingKey { case result, evidence, target, operation, filename, clipboard, outputClipboard, signals }
+    enum CodingKeys: String, CodingKey { case result, evidence, target, operation, filename, clipboard, outputClipboard, signals, interactions }
 
     // A single new project can also be delivered by opening an installed copy.
     var isPlainProjectCreation: Bool {
         evidence == .project && target == "new" && operation == nil && filename == nil
-            && clipboard == nil && outputClipboard == nil && signals?.isEmpty != false
+            && clipboard == nil && outputClipboard == nil && signals?.isEmpty != false && interactions?.isEmpty != false
     }
 
     // Keep the original revision. Only a program edit can later merge intervening
@@ -114,7 +115,9 @@ struct DeliveryGoal: Codable, Equatable {
     }
 
     static let instruction = """
+    When asked both to change something and to explain it, deliver the change and answer the question. On a card edit, include both in editReply. If a separate answer needs evidence or further work, declare an answer goal last and deliver it with finish(answer) after the other confirmed results.
     Choose app behavior, defaults and evidence from the request and professional practice. Optional signals declare observable outputs to check. Omit for unchanged requirements or instant results. Use [] to clear.
+    For custom app creation or edits, list each independent requested interactive outcome in interactions using your own short IDs. Reuse each ID as app.checks[].goal on a test of the actual effect. Multiple controls for the same effect can share a test. Omit setup, static content and unchanged behavior.
     In resolve_command, only action=task without resumeGoal takes deliveries. Otherwise declare them once on the first direct tool call. One item per independent output, not per feature or preparation. Combine conversational replies into one final answer. Use project with target new or an explicit handle/ID, file with requested filename, effect for other operations. Set operation for a registered action ID. For required copy MIME use clipboard for a tested app button or outputClipboard for a workflow output. On delivery set goal (zero-based), plus additionalGoals only for separate results with independent readback. Leave preparation unnumbered. Set complete:true on the final delivery itself to avoid another round. Use complete:false for further steps. Single final goal 0 is implicit.
     """
 
@@ -123,6 +126,8 @@ struct DeliveryGoal: Codable, Equatable {
             "type":"object", "additionalProperties":false, "required":["result","evidence"],
             "properties":["result":["type":"string","minLength":1],
                           "signals":["type":"array","items":["type":"string","enum":ProjectSignal.allCases.map(\.rawValue)] as [String:Any]] as [String:Any],
+                          "interactions":["type":"array","items":["type":"string","minLength":1] as [String:Any],
+                                          "description":"Distinct requested app effects. Verify each ID in app.checks[].goal."] as [String:Any],
                           "target":["type":"string","minLength":1],
                           "operation":["type":"string","minLength":1,"description":"Existing action ID to invoke. Omit when changing a project's code or design."],
                           "filename":["type":"string","minLength":1,"description":"Exact filename if specified for this file output."],
@@ -158,6 +163,13 @@ struct DeliveryGoal: Codable, Equatable {
     }
 
     static func validate(_ list: [Self]) throws {
+        for item in list {
+            guard let ids = item.interactions, !ids.isEmpty else { continue }
+            guard item.evidence == .project, item.operation == nil, Set(ids).count == ids.count,
+                  ids.allSatisfy({ !$0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }) else {
+                throw ToolArgumentError(path:"$.deliveries.interactions",issue:"Use distinct effect IDs only for a custom app creation or edit.")
+            }
+        }
         guard list.allSatisfy({ $0.signals?.isEmpty != false || $0.evidence == .project }) else {
             throw ToolArgumentError(path:"$.deliveries.signals",issue:"Declare app signals only for project outputs.")
         }

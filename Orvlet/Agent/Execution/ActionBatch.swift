@@ -59,6 +59,7 @@ extension AgentController {
             if RequestRun.current?.submission != nil && !executionLedger.declared {
                 throw ToolArgumentError(path:"$.deliveries", issue:"Declare the requested outputs before execution, including a single deliverable.")
             }
+            var amendingCardPatch = false
             if name == "repair_step" {
                 guard offered.contains(where: { $0["name"] as? String == name }),
                       calls.count == 1, let previous = failedStep else {
@@ -66,10 +67,18 @@ extension AgentController {
                 }
                 name = previous.name
                 inspecting(name, previous.arguments)
-                input = try previous.repaired(input)
+                input = try previous.repaired(input) { amendingCardPatch = true }
+            } else if name == "present_ui", let edit = input["appEdit"] as? [String:Any], edit["base"] is String,
+                      let previous = failedStep, previous.cardDraft != nil {
+                // A version reference denotes the entire proposal, including
+                // its testing contract and bound handles, across either tool.
+                input = try previous.repaired(["changes":input])
             }
             inspecting(name, input)
-            if let draft = failedStep, let revision = draft.draftOnly, name != "finish" {
+            let readingDraft = calls.count == 1 && name == "control_task" && input["operation"] as? String == "inspect"
+                && input["draft"] is [String:Any] && failedStep?.cardDraft != nil
+                && input.allSatisfy { ["operation","draft"].contains($0.key) || $0.value is NSNull }
+            if let draft = failedStep, let revision = draft.draftOnly, name != "finish", !readingDraft {
                 // A revision may replace or patch the definition, never redirect the write.
                 guard calls.count == 1, name == draft.name, input["preview"] as? Bool != true,
                       executionLedger.deliveries.count == 1 || input["goal"] as? Int == draft.arguments["goal"] as? Int,
@@ -91,11 +100,18 @@ extension AgentController {
             }
             let signature = RequestExecutionLedger.signature(name, input, goal: input["goal"] as? Int)
             if let previous = rejected[signature] {
+                if name == "present_ui", let current = failedStep?.cardDraft,
+                   let version = (input["appEdit"] as? [String:Any])?["base"] as? String,
+                   previous.rejectedDraft != nil, !executionLedger.hasUnconfirmed {
+                    try current.verify(version,agent:self)
+                    throw previous
+                }
                 throw ToolArgumentError(path: previous.path, issue: "these unchanged arguments already failed: " + previous.issue)
             }
-            let action: PreparedAction
+            var action: PreparedAction
             do {
                 action = try prepareAction(name, input)
+                action.amendingCardPatch = amendingCardPatch
                 if let params = spec["parameters"] as? [String:Any],
                    let fields = params["properties"] as? [String:[String:Any]] {
                     for (key, field) in fields where field["enum"] != nil {
@@ -125,9 +141,11 @@ extension AgentController {
                 hasInterface = true
             }
             var wire = call
-            function["name"] = name
-            function["arguments"] = JSONText.encode(input)
-            wire["function"] = function
+            if function["name"] as? String != "repair_step" || failedStep?.cardDraft == nil {
+                function["name"] = name
+                function["arguments"] = JSONText.encode(input)
+                wire["function"] = function
+            }
             batch.steps.append(.init(id: id, action: action, input: input, signature: signature, wire: wire))
         }
         return batch
