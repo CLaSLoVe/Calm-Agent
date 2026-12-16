@@ -41,7 +41,7 @@ window.addEventListener('popstate', translate);
 translate();
 document.documentElement.classList.add('js');
 
-// Use the final frame as a readable still. Restart the GIF when its story enters view.
+// Use a representative frame as a readable still. Restart the GIF when its story enters view.
 const observer = 'IntersectionObserver' in window && new IntersectionObserver(entries => {
   for (const entry of entries) {
     const clip = entry.target;
@@ -110,30 +110,34 @@ function playFilm() {
     if (film.error || error.name === 'NotSupportedError') $('.trouble').hidden = false;
   });
 }
+function openFilm(link, start) {
+  title.textContent = t('Ferrila in 57 seconds', '菲莉拉的 57 秒');
+  enlarged.hidden = true;
+  movie.hidden = false;
+  viewer.showModal();
+  if (!film.hasAttribute('src') || film.error) {
+    $('.trouble').hidden = true;
+    film.poster = 'media/film-cover.jpg?v=33.3';
+    film.preload = 'metadata';
+    film.src = link.href;
+  }
+  // Offer translated cues for the English interface. Preserve manual choices on reopen.
+  if (film.dataset.locale !== document.documentElement.lang) {
+    const switching = !!film.dataset.locale;
+    film.dataset.locale = document.documentElement.lang;
+    if (switching || film.dataset.locale === 'zh-Hans') {
+      const preferred = t('en', 'zh');
+      for (const track of film.textTracks) track.mode = track.language === preferred ? 'showing' : 'disabled';
+    }
+  }
+  if (start !== undefined || film.ended) film.currentTime = start ?? 0;
+  playFilm();
+}
 for (const link of $$('.watch')) {
   link.addEventListener('click', event => {
     if (!ordinaryClick(event) || !viewer.showModal) return;
     event.preventDefault();
-    title.textContent = t('Making a presentation with Ferrila', '和菲莉拉一起做幻灯片');
-    enlarged.hidden = true;
-    movie.hidden = false;
-    viewer.showModal();
-    if (!film.hasAttribute('src') || film.error) {
-      $('.trouble').hidden = true;
-      film.poster = 'media/film-cover.jpg';
-      film.src = link.href;
-    }
-    // Offer translated cues for the English interface. Preserve manual choices on reopen.
-    if (film.dataset.locale !== document.documentElement.lang) {
-      const switching = !!film.dataset.locale;
-      film.dataset.locale = document.documentElement.lang;
-      if (switching || film.dataset.locale === 'zh-Hans') {
-        const preferred = t('en', 'zh');
-        for (const track of film.textTracks) track.mode = track.language === preferred ? 'showing' : 'disabled';
-      }
-    }
-    if (film.ended) film.currentTime = 0;
-    playFilm();
+    openFilm(link);
   });
 }
 for (const button of chapters) {
@@ -162,3 +166,14 @@ viewer.addEventListener('close', () => {
   film.pause();
   enlarged.replaceChildren();
 });
+
+// README links can open the full film or one of its chapters.
+function openLinkedFilm() {
+  const chapter = chapters.find(button => location.hash === '#watch-' + button.dataset.start);
+  if (!viewer.showModal || (location.hash !== '#watch' && !chapter)) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  $('#language').href = '?lang=' + t('zh', 'en');
+  openFilm($('.watch'), chapter ? Number(chapter.dataset.start) : 0);
+}
+window.addEventListener('hashchange', openLinkedFilm);
+openLinkedFilm();

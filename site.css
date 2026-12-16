@@ -85,7 +85,7 @@ kbd {
 .compat, .note { font-size: 13px; line-height: 1.6; margin-top: 15px; color: var(--soft) }
 .compat a:hover { text-decoration: underline; text-underline-offset: 3px }
 
-/* Pair the request with the original, uncropped screen recording. */
+/* Keep each demo at the full frame aspect ratio. */
 .clip {
   min-width: 0; background: #fffdfb; padding: 0 9px 9px; position: relative;
   border-radius: 20px; border: 1px solid #e9d8c8; box-shadow: 0 16px 36px -19px #703c243b, 0 3px 5px #59321b06;
@@ -99,7 +99,7 @@ figcaption { padding: 9px 2px 9px 11px; gap: 10px; min-height: 60px }
 .expand:hover, .toggle:hover, .close:hover { color: var(--amber); background: var(--peach) }
 [data-still] .result, .clip:not([data-still]) .replay, #enlarged:not([data-still]) .replay { display: none }
 .scene { display: block; cursor: zoom-in; border-radius: 12px; overflow: hidden; background: #f4eee8 }
-.scene img, #enlarged img { display: block; width: 100%; height: auto; aspect-ratio: 2 }
+.scene img, #enlarged img { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9 }
 .film { background: #fdf0e8 }
 #film-title [lang="zh"] { word-break: keep-all }
 .film .wrap {
@@ -161,7 +161,7 @@ dialog header h2, html[lang="zh-Hans"] dialog header h2 { font: 600 17px/1.3 -ap
 #enlarged { text-align: center }
 #enlarged button { margin: 6px; vertical-align: middle }
 .pan { overflow: auto; max-height: calc(94dvh - 114px); overscroll-behavior: contain }
-#enlarged .original img { width: 960px }
+#enlarged .original img { width: auto }
 .zoom { display: none; min-height: 36px; font-size: 13px; padding-inline: 10px; color: var(--soft); border-radius: 9px; background: #f5eee8 }
 @media (max-width: 1020px), (max-height: 666px) {
   .zoom { display: inline-block }
