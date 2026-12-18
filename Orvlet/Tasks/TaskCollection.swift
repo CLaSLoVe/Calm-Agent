@@ -196,7 +196,7 @@ extension AppModel {
     var selectedSideTask: SideTask? { visibleTasks.first { $0.id == selectedTaskID } ?? visibleTasks.first }
     func reconcileTasks() {
         if !visibleTasks.contains(where: { $0.id == selectedTaskID }) { selectedTaskID = visibleTasks.first?.id }
-        if visibleTasks.isEmpty && !taskShelfVisible && !commandPanelVisible && !hasUnreadReply && !busy
+        if !docked && visibleTasks.isEmpty && !taskShelfVisible && !commandPanelVisible && !hasUnreadReply && !busy
             && feedback == nil
         {
             onHide?()

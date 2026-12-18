@@ -80,6 +80,20 @@ final class ProgramWorkspace {
             !body.localizedCaseInsensitiveContains("data:") && !JevRequestTriage.containsSensitiveText(body)
         }
 
+        // Keep automatic context within a single small read. Check the original
+        // strings before JSON escaping can obscure a URL or local path.
+        @MainActor static func canInline(_ sections: [String:String]) -> Bool {
+            sections.values.reduce(0) { $0 + $1.utf8.count } <= 8192 &&
+                sections.values.allSatisfy { canRead($0) }
+        }
+
+        @MainActor func repairContext(agent: AgentController) -> Object {
+            var result = summary
+            guard (try? verifyTarget(agent: agent)) != nil, Self.canInline(sections) else { return result }
+            result["sections"] = sections
+            return result
+        }
+
         static let readSchema: Object = ["type":"object","required":["base","part"],"properties":[
             "base":["type":"string"],"part":["type":"string","enum":CardProgram.editableParts] as Object,
             "find":["type":"string","minLength":1,"maxLength":256] as Object,

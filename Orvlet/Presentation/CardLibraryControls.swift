@@ -30,7 +30,7 @@ struct CardFavoriteButton: View {
                 }
                 .contentShape(Rectangle())
         }
-        .buttonStyle(CalmButtonStyle()).focusable(false)
+        .focusable(false)
         .help(model.favoriteActionHint(removing: saved)).accessibilityLabel(action)
         .accessibilityValue(saved ? model.userText("已收藏，删除保护已开启", "Favorite, protected") : model.userText("未收藏", "Not a favorite"))
         .accessibilityIdentifier(identifier)
@@ -79,16 +79,17 @@ struct CardQuickActions: View {
                     .foregroundStyle(pinned ? CalmVisualStyle.tint(model.accent, scheme: scheme) : Color.secondary)
                     .frame(width: 24, height: 24).contentShape(Rectangle())
             }
-            .buttonStyle(CalmButtonStyle()).focusable(false)
+            .focusable(false)
             .help(pin.id).accessibilityLabel(pin.id).accessibilityIdentifier(prefix + "pin")
         }
+        .buttonStyle(WindowDragButtonStyle(allowsWindowDrag: false))
     }
 }
 
 struct CardMoreMenu<Extra: View>: View {
     @ObservedObject var model: AppModel
     let task: SideTask
-    let pin: CardCommands.Action
+    let controls: CardCommands
     let showingCard: Bool
     @ViewBuilder var extra: () -> Extra
     @State private var originalVisible = false
@@ -98,7 +99,7 @@ struct CardMoreMenu<Extra: View>: View {
         let owner = model.capsuleOwner(task.id)
         let output = showingCard && task.rendersWorkflowText ? model.workflowOutput(for: task.id) : nil
         let label = model.userText("更多操作", "More actions")
-        let commands = CardCommands(model: model, id: task.id, pinAction: pin, includeOriginal: false, showsDeletion: false)
+        let commands = controls.forMoreMenu
         Menu {
             if output != nil {
                 Button(model.userText("查看原文", "View original")) { originalVisible = true }

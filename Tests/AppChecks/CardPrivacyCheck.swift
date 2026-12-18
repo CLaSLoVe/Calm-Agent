@@ -80,7 +80,38 @@ enum CardPrivacyCheck {
                 "App defaults, later edits, undo and reopening preserve both sets of user data")
             var alternative = task
             alternative.taskSurface?.markup.program = nil
-            let packets = [AgentContext.task(task), AgentContext.task(task, definition: true),
+            var goal = DeliveryGoal(result:"Change the program", evidence:.project, target:"t0")
+            goal.binding = .init(artifact:key, revision:saved.revision)
+            @MainActor func pending(_ goal: DeliveryGoal) throws -> Bool {
+                let ledger = RequestExecutionLedger()
+                try ledger.declare([goal])
+                return ledger.needsProgramEdit(saved)
+            }
+            let editing = try pending(goal)
+            goal.operation = "invoke"
+            let invoking = try pending(goal)
+            goal.operation = nil
+            goal.binding = .init(artifact:key, revision:saved.revision - 1)
+            let stale = try pending(goal)
+            goal.binding = .init(artifact:UUID(), revision:saved.revision)
+            let other = try pending(goal)
+            try verify(editing && !invoking && !stale && !other, "Only a pending edit of this exact revision requests source")
+            let mounted = AgentContext.task(task, liveObjects:true, editing:editing)
+            let program = mounted["app"] as? [String:Any]
+            try verify(program?["html"] as? String == button && program?["testState"] == nil &&
+                       program?["resources"] == nil && AgentContext.task(task, liveObjects:true)["app"] == nil,
+                       "Only a bound mounted edit sees program text without test values or resources")
+            var large = task
+            large.taskSurface?.markup.program?.html = String(repeating:"x",count:9000)
+            try verify(AgentContext.task(large,liveObjects:true,editing:true)["app"] == nil,
+                       "Large mounted programs remain available via explicit inspection")
+            var restricted = task
+            restricted.taskSurface?.markup.program?.script = "const apiKey='fixture'"
+            try verify(AgentContext.task(restricted,liveObjects:true,editing:true)["app"] == nil &&
+                       !ProgramWorkspace.CardDraft.canInline(["html":"<img src='data:image/png;base64,AA=='>"]) &&
+                       !ProgramWorkspace.CardDraft.canInline(["script":"let source='https://example.invalid'"]),
+                       "Small programs containing sensitive or embedded content are not inlined")
+            let packets = [mounted, AgentContext.task(task), AgentContext.task(task, definition: true),
                            AgentContext.task(alternative, definition: true), agent.inspectResults([:])]
             try verify(saved.exposedValues.isEmpty && packets.allSatisfy {
                 let text = JSONText.encode($0)

@@ -1,5 +1,7 @@
 #if DEBUG
 import AppKit
+import CoreTransferable
+import UniformTypeIdentifiers
 import WebKit
 
 @MainActor enum CardObjectCheck {
@@ -314,6 +316,276 @@ import WebKit
             try CardAppProbe.press(web,key:"s",code:1,flags:.command)
             try await GoalProtocolCheck.waitFor { (try? Data(contentsOf:saved)) == Data("Keep".utf8) }
             try check(board.string(forType:.string)=="private draft","Keyboard save writes and reads back the focused draft without changing the clipboard")
+        }
+    }
+
+    static func directInput(_ model:AppModel,_ check:Check) async throws {
+        func dropped(_ provider:NSItemProvider) async throws -> AttachmentStore.Input {
+            try await CardExchange.read(provider)
+        }
+        let app=CardProgram(html:"""
+            <input type="file" accept="image/*" id="file" hidden>
+            <label for="file" tabindex="0">Choose image</label>
+            <output>0</output><canvas id="picture" style="display:block;width:180px"></canvas>
+            <img id="poster" alt="Print">
+            """,script:"""
+            const pick=document.querySelector('#file'), out=document.querySelector('output');
+            pick.onchange=async()=>{
+              const image=await createImageBitmap(pick.files[0]);
+              const result=document.querySelector('#picture');
+              result.width=image.width; result.height=image.height;
+              result.getContext('2d').drawImage(image,0,0);
+              document.querySelector('#poster').src=result.toDataURL();
+              out.value=Number(out.value)+1;
+            };
+            """,checks:[.init(selector:"output",visibleText:"0")])
+        let surface=TaskSurface(title:"Proof",markup:try app.markup(),fields:[],actions:[],state:[:])
+        try await withCard(model,surface) { id,_,web,launcher in
+            let board=NSPasteboard.withUniqueName()
+            let png=try CardAppCheck.sampleFrame().1
+            let source=try AttachmentDrag.stage(name:"sample.png") { try png.write(to:$0) }
+            defer { board.releaseGlobally(); try? FileManager.default.removeItem(at:source.deletingLastPathComponent()) }
+            guard let window=web.window,window.makeFirstResponder(web),board.setData(png,forType:.png),
+                  let event=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:.command,timestamp:1,windowNumber:window.windowNumber,
+                    context:nil,characters:"v",charactersIgnoringModifiers:"v",isARepeat:false,keyCode:9),
+                  launcher.handleAttachmentKey(event,from:board) else { throw PipelineFailure.presentation }
+            func count() async throws -> String? { try await web.evaluateJavaScript("document.querySelector('output').value") as? String }
+            try await GoalProtocolCheck.waitFor { try await count()=="1" || !model.attachments(for:id).isEmpty }
+            try check(model.attachments(for:id).isEmpty,"Pasting into a custom file picker must not store a conversation attachment")
+            let named=try await dropped(AttachmentDrag.provider(source))
+            guard case .file(let original)=named, original.lastPathComponent==source.lastPathComponent else {
+                throw AppError.message("Drop negotiation lost the file name or chose the image flavor first")
+            }
+            try check(model.handleInputDrop([named],to:id,inCard:true),"Drop a named file onto a custom file picker")
+            try await GoalProtocolCheck.waitFor { try await count()=="2" }
+            let provider=NSItemProvider()
+            provider.registerDataRepresentation(forTypeIdentifier:UTType.png.identifier,visibility:.all) { complete in
+                complete(png,nil)
+                return nil
+            }
+            let pixels=try await dropped(provider)
+            try check(model.handleInputDrop([pixels],to:id,inCard:true),"An app can drag image data without providing a file URL")
+            try await GoalProtocolCheck.waitFor { try await count()=="3" }
+            let (_,bytes,_)=try await receive(web,"#picture")
+            try check(NSBitmapImageRep(data:bytes)?.pixelsWide==48 && model.attachments(for:id).isEmpty,
+                      "An existing plain bitmap result drags as PNG at its actual resolution")
+            let (own,image,_)=try await receive(web,"#poster")
+            try check(NSBitmapImageRep(data:image)?.pixelsWide==48 && !model.handleAttachmentDrop([own],to:id,inCard:true),
+                      "A static image can be dragged out without being imported back into its own tool")
+            _ = try await web.evaluateJavaScript("""
+                document.body.insertAdjacentHTML('beforeend','<input hidden type="file" id="two" accept="image/*"><label for="two">Second image</label>');
+                document.querySelector('#two').onchange=()=>document.querySelector('output').value='second';
+                true
+                """)
+            try check(model.handleAttachmentDrop([source],to:id,inCard:true),"Two unaddressed inputs require a destination")
+            try await GoalProtocolCheck.waitFor { model.attachmentIssue?.target == id || !model.attachments(for:id).isEmpty }
+            let prior=try await count()
+            try check(prior=="3" && model.attachments(for:id).isEmpty,"An ambiguous drop does not select a control or add an attachment")
+            guard let hit=try await web.evaluateJavaScript("""
+                (()=>{
+                  const label=document.querySelector('[for=two]');
+                  label.scrollIntoView({block:'nearest',behavior:'instant'});
+                  const r=label.getBoundingClientRect();
+                  const x=r.left+r.width/2,y=r.top+r.height/2;
+                  return [x,y,document.elementFromPoint(x,y)===label ? 1 : 0];
+                })()
+                """) as? [Double], hit.count==3,hit[2]==1 else { throw AppError.message("The second input must be visible to drop onto it") }
+            let x=hit[0]*web.pageZoom,y=hit[1]*web.pageZoom
+            let location=web.convert(NSPoint(x:x,y:web.isFlipped ? y : web.bounds.height-y),to:nil)
+            try check(model.handleAttachmentDrop([source],to:id,inCard:true,at:location,in:window),"A drop preserves its window location")
+            do { try await GoalProtocolCheck.waitFor { try await count()=="second" } }
+            catch {
+                let value=try await count() ?? "-"
+                throw AppError.message("Drop at \(hit) in \(web.bounds) zoom \(web.pageZoom) went to \(value). \(model.attachmentIssue?.message ?? "-")")
+            }
+            try check(model.attachmentIssue?.target != id && model.attachments(for:id).isEmpty,
+                      "The second label received the drop exactly at its location without a leftover message")
+            let rechecked=try await web.callAsyncJavaScript("""
+                const second=document.querySelector('#two'), label=document.querySelector('[for=two]');
+                const b=label.getBoundingClientRect(), point=[b.x+b.width/2,b.y+b.height/2];
+                const files=[{name:'a.png',type:'image/png'}];
+                second.accept='text/plain';
+                const rejected=await cardObjects.reserve(files,true,point);
+                second.accept='image/*';
+                const pending=await cardObjects.reserve(files,true,point);
+                label.htmlFor='file';
+                return rejected.status==='invalid' && !!pending.token && !cardObjects.importFiles(pending.token,files);
+                """,arguments:[:],in:nil,contentWorld:CardObjects.world) as? Bool
+            try check(rechecked==true,"An incompatible or rebound destination cannot redirect a file to a sibling input")
+            var exports=0
+            guard let view=web as? CardObjectView else { throw PipelineFailure.presentation }
+            view.objects.receiveDrag={ _ in exports+=1 }
+            _ = try await web.evaluateJavaScript("""
+                document.querySelector('#picture').addEventListener('pointermove',()=>{
+                  document.querySelector('output').value='painting'
+                });true
+                """)
+            try await drag(web,"#picture",from:.init(x:0.25,y:0.1),to:.init(x:0.7,y:0.2))
+            try await GoalProtocolCheck.waitFor { try await count()=="painting" }
+            try check(exports==0,"Drawing on a custom canvas keeps the gesture in the program")
+            view.objects.receiveDrag=nil
+        }
+    }
+
+    static func projections(_ model:AppModel,_ check:Check) async throws {
+        let png=try CardAppCheck.sampleFrame().1
+        // A saved program using only standard canvas and a script-bound picker.
+        let app=CardProgram(html:"""
+            <button id="load">Open</button><input hidden type="file" id="data" accept="image/*">
+            <output>Ready</output>
+            <canvas id="map" width="240" height="120" style="width:240px;display:block;margin:8px 0"></canvas>
+            <canvas id="detail" width="96" height="96"></canvas>
+            <canvas id="composite" width="96" height="96"></canvas>
+            """,script:"""
+            const file=document.querySelector('#data');
+            document.querySelector('#load').onclick=()=>file.click();
+            file.onchange=async()=>{
+              const source=new Image();
+              source.src=URL.createObjectURL(file.files[0]); await source.decode();
+              const full=document.querySelector('#map').getContext('2d');
+              full.drawImage(source,0,0,240,120);
+              full.strokeStyle='black';full.strokeRect(6,6,72,72);
+              const tile=document.querySelector('#detail').getContext('2d');
+              const layers=document.querySelector('#composite').getContext('2d');
+              window.show=x=>tile.drawImage(source,x,0,24,24,0,0,96,96);
+              show(0);
+              layers.drawImage(source,24,0,24,24,0,0,96,96);
+              layers.fillStyle='#333';layers.fillRect(0,0,20,20);
+              document.querySelector('output').value=file.files[0].name;
+            };
+            """,checks:[.init(selector:"#load",value:"data:image/png;base64,"+png.base64EncodedString(),
+                               text:"map.png",sampleFile:"map.png",resultSelector:"output")])
+        let surface=TaskSurface(title:"Map detail",markup:try app.markup(),fields:[],actions:[],state:[:])
+        try await withCard(model,surface) { id,_,web,launcher in
+            let board=NSPasteboard.withUniqueName()
+            defer { board.releaseGlobally() }
+            guard let window=web.window,board.setData(png,forType:.png),
+                  let event=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:.command,timestamp:1,windowNumber:window.windowNumber,
+                    context:nil,characters:"v",charactersIgnoringModifiers:"v",isARepeat:false,keyCode:9) else { throw PipelineFailure.presentation }
+            window.makeFirstResponder(nil)
+            guard launcher.handleAttachmentKey(event,from:board) else { throw AppError.message("Window did not accept paste") }
+            try await GoalProtocolCheck.waitFor {
+                try await web.evaluateJavaScript("document.querySelector('output').value !== 'Ready'") as? Bool == true ||
+                    model.attachmentIssue?.target == id || !model.attachments(for:id).isEmpty
+            }
+            try check(model.attachmentIssue?.target != id && model.attachments(for:id).isEmpty,"A verified hidden file picker can receive the first paste in its own window")
+            try await CardAppProbe.click(web,"#composite")
+            let unchanged=try await web.evaluateJavaScript("!document.querySelector('[data-region]')") as? Bool
+            try check(unchanged==true,"A composited graphic does not become a rectangular edit")
+            let original=try await web.evaluateJavaScript("show(0.49);document.querySelector('#detail').toDataURL()") as? String
+            try await CardAppProbe.click(web,"#detail")
+            try await GoalProtocolCheck.waitFor { try await web.evaluateJavaScript("!!document.querySelector('[data-region]')") as? Bool == true }
+            let opened=try await web.evaluateJavaScript("document.querySelector('#detail').toDataURL()") as? String
+            try check(original != nil && original==opened,"Opening a fractional crop does not round or redraw its pixels")
+            _ = try await web.evaluateJavaScript("show(0);true")
+            try await CardAppProbe.click(web,"#detail")
+            try await GoalProtocolCheck.waitFor { try await web.evaluateJavaScript("!!document.querySelector('[data-region]')") as? Bool == true }
+            let selected=try await inspect(model,id)
+            try check(selected.first?["width"] as? Int == 24,"A single-source subimage opens in original pixel coordinates")
+            try await drag(web,"[data-region]",from:.init(x:0.25,y:0.5),to:.init(x:0.75,y:0.5))
+            try await render(web,"projection")
+            let (_,bytes,_)=try await receive(web,"#detail")
+            let pixels=NSBitmapImageRep(data:bytes)
+            try check(pixels?.pixelsWide==96 && (pixels?.colorAt(x:48,y:48)?.usingColorSpace(.deviceRGB)?.blueComponent ?? 0)>0.9,
+                      "An existing program hands off the adjusted raster without burned-in annotations")
+            _ = try await web.evaluateJavaScript("show(8);show(0);true")
+            let (_,again,_)=try await receive(web,"#detail")
+            try check(again==bytes,"Returning to the same source projection keeps the local edit")
+        }
+    }
+
+    static func regionProbe(_ check:Check) async throws {
+        let app=CardProgram(html:"""
+            <div id="slice" data-region="20 0 60 40" style="width:200px;height:40px;background:var(--soft)"></div>
+            <output>Ready</output>
+            """,script:"""
+            document.querySelector('#slice').addEventListener('regionchange',({detail:d})=>{
+              if(!d.transient) document.querySelector('output').value=d.x+' '+d.width
+            });
+            """,checks:[.init(selector:"#slice",x:0.25,y:0.5,text:"70 60",toX:0.50,toY:0.5,resultSelector:"output")])
+        let surface=TaskSurface(title:"Interval",markup:try app.markup(),fields:[],actions:[],state:[:])
+        try await CardAppProbe.verify(surface)
+        try check(true,"The app verification path can drag and verify a real editable interval")
+    }
+
+    static func editableResults(_ model:AppModel,_ check:Check) async throws {
+        let app=CardProgram(html:"""
+            <canvas id="sheet" width="240" height="120" data-region data-aspect="1" style="width:240px;display:block"></canvas>
+            <canvas id="a" data-region-for="sheet" data-rect="20 10 60 80" data-export="A.png" data-export-size="512x512"></canvas>
+            <canvas id="b" data-region-for="sheet" data-rect="140 20 80 80" data-export="B.png" data-export-size="512x512"></canvas>
+            """,script:"""
+            const ctx=document.getElementById('sheet').getContext('2d');
+            for (const [i,color] of ['#d23c32','#27ad61','#2463c3'].entries()) {
+              ctx.fillStyle=color;ctx.fillRect(i*80,0,80,120);
+            }
+            """,css:"canvas[data-region-for]{width:76px;height:76px;margin:10px 6px 0 0;border-radius:8px}",
+            checks:[.init(selector:"#sheet",x:0.2,y:0.4,toX:0.45,toY:0.4,visual:true,resultSelector:"#a")])
+        let surface=TaskSurface(title:"Contact sheet",markup:try app.markup(),fields:[],actions:[],state:[:])
+        try await CardAppProbe.verify(surface)
+        try await withCard(model,surface) { id,_,web,_ in
+            let regions=try await inspect(model,id)
+            try check(regions.count==2,"Two proposed regions must remain separately editable on the same surface")
+            try check(regions.first?["x"] as? Int == 10 && regions.first?["width"] as? Int == 80,
+                      "A narrow proposal expands to the requested aspect without clipping its original content")
+            try await CardAppProbe.click(web,"#sheet",x:0.75,y:0.5)
+            try await GoalProtocolCheck.waitFor {
+                // WebKit can process the next script between down and up;
+                // while a gesture is in progress its region is unavailable.
+                try await web.callAsyncJavaScript("return cardObjects.inspect().length===2 && document.querySelector('#b').hasAttribute('data-selected')",
+                    arguments:[:],in:nil,contentWorld:CardObjects.world) as? Bool == true
+            }
+            let clicked=try await inspect(model,id)
+            try check(clicked.last?["selected"] as? Bool == true && clicked.first?["selected"] as? Bool == false,
+                      "Clicking the second outline activates the corresponding preview on the source itself")
+            func color(_ data:Data) throws -> NSColor {
+                guard let image=NSBitmapImageRep(data:data),image.pixelsWide==512,image.pixelsHigh==512,
+                      let color=image.colorAt(x:256,y:256)?.usingColorSpace(.deviceRGB) else { throw PipelineFailure.presentation }
+                return color
+            }
+            let (a,red,_)=try await receive(web,"#a")
+            let (b,blue,_)=try await receive(web,"#b")
+            try check(try color(red).redComponent>0.7 && color(blue).blueComponent>0.7 &&
+                a.lastPathComponent=="A.png" && b.lastPathComponent=="B.png","Each preview exports the right named, full-size pixels")
+            try await drag(web,"#sheet",from:.init(x:0.2,y:0.4),to:.init(x:0.45,y:0.4))
+            try await CardAppProbe.click(web,"#b")
+            try await CardAppProbe.click(web,"#a")
+            try await GoalProtocolCheck.waitFor {
+                try await web.evaluateJavaScript("document.querySelector('#a').hasAttribute('data-selected')") as? Bool == true
+            }
+            try await render(web,"editable-results")
+            let (_,green,_)=try await receive(web,"#a")
+            let (_,other,_)=try await receive(web,"#b")
+            try check(try color(green).greenComponent>0.6 && other==blue,"Changing selection keeps the edited region and its sibling intact")
+            try await CardAppProbe.click(web,"#a")
+            try CardAppProbe.press(web,key:"z",code:6,flags:.command)
+            try await GoalProtocolCheck.waitFor {
+                try await web.evaluateJavaScript("document.querySelector('#a').getContext('2d').getImageData(256,256,1,1).data[0]>170") as? Bool == true
+            }
+            let (_,undone,_)=try await receive(web,"#a")
+            try check(undone==red,"Undo after changing previews reverses only the user's most recent edit on that preview")
+            try await drag(web,"#sheet",from:.init(x:0.375,y:0.75),to:.init(x:0.458,y:0.91))
+            let changed=try await inspect(model,id)
+            guard let width=changed.first?["width"] as? Int, width>95,changed.first?["height"] as? Int == width else {
+                throw AppError.message("A corner drag did not resize the bound square")
+            }
+            let (_,larger,_)=try await receive(web,"#a")
+            try check(larger != red && NSBitmapImageRep(data:larger)?.pixelsWide==512,"Resizing the source selection preserves the export dimensions")
+            let board=NSPasteboard.withUniqueName()
+            let url=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".png")
+            defer { board.releaseGlobally();try? FileManager.default.removeItem(at:url) }
+            guard let bridge=(web as? CardObjectView)?.objects else { throw PipelineFailure.presentation }
+            bridge.testBoard=board
+            bridge.chooseDestination={ [weak web] _ in
+                // Hand focus to the destination, as a native sheet can do.
+                web?.evaluateJavaScript("document.activeElement.blur()",completionHandler:nil)
+                return url
+            }
+            try CardAppProbe.press(web,key:"c",code:8,flags:.command)
+            try await GoalProtocolCheck.waitFor { board.data(forType:.png) != nil }
+            try CardAppProbe.press(web,key:"s",code:1,flags:.command)
+            try await GoalProtocolCheck.waitFor { FileManager.default.fileExists(atPath:url.path) }
+            try check(try Data(contentsOf:url)==larger && board.data(forType:.png)==larger,
+                      "Save, copy and drag all materialize the same corrected result")
         }
     }
 

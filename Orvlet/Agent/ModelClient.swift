@@ -122,9 +122,9 @@ enum ModelClient {
             [
                 "modelCallID": callID, "model": body["model"] ?? endpoint.model, "serviceTier":body["service_tier"] ?? "unspecified", "host": url.host ?? "",
                 "reasoningRequested": reasoning, "reasoningPolicy": ModelWire.reasoningPolicy(body),
-                "messageBytes": JSONText.encode(messages).utf8.count,
-                "toolBytes": JSONText.encode(tools).utf8.count, "toolCount": tools.count,
-                "inputBytes": JSONText.encode(body).utf8.count,
+                "messageBytes": JSONText.byteCount(messages),
+                "toolBytes": JSONText.byteCount(tools), "toolCount": tools.count,
+                "inputBytes": JSONText.byteCount(body),
                 "timeoutSeconds": requestTimeout, "stage": requiredTool ?? "execution",
             ])
         let json: [String: Any]

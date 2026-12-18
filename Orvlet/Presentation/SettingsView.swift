@@ -84,10 +84,12 @@ struct SettingsView: View {
             .environment(\.calmReducedMotion, model.motionReduced)
             .environment(\.colorScheme, scheme)
             .preferredColorScheme(draft.appearance.scheme)
+            .onChange(of: draft.capsuleMode) { _, _ in persistPreferences() }
             .onChange(of: draft.compactLayout) { _, _ in persistPreferences() }
             .onChange(of: draft.compactTaskLimit) { _, _ in persistPreferences() }
             .onChange(of: model.settings.appearance) { _, value in draft.appearance = value }
             .onChange(of: model.settings.theme) { _, value in draft.theme = value }
+            .onChange(of: model.settings.capsuleMode) { _, value in draft.capsuleMode = value }
             .onChange(of: model.settings.compactLayout) { _, value in draft.compactLayout = value }
             .onChange(of: model.settings.compactTaskLimit) { _, value in draft.compactTaskLimit = value }
             .onAppear {
@@ -267,7 +269,6 @@ struct SettingsView: View {
                 if model.shortcutStatus != "Ready" {
                     Text(model.shortcutStatus).font(.system(size: 11)).foregroundStyle(.secondary)
                 }
-                preferenceToggle("Expand on hover", value: $draft.expandOnHover)
             }
             compactAppearance
             #if canImport(Sparkle)
@@ -379,11 +380,28 @@ struct SettingsView: View {
             }
             Divider()
             HStack {
-                Text("Layout")
+                Text("Capsule mode")
                 Spacer()
-                Picker("Layout", selection: $draft.compactLayout) {
-                    ForEach(CompactLayout.allCases, id: \.self) { Text($0.title).tag($0) }
+                Picker("Capsule mode", selection: $draft.capsuleMode) {
+                    ForEach(CapsuleMode.allCases, id: \.self) { Text($0.title).tag($0) }
                 }.labelsHidden().pickerStyle(.segmented).frame(width: 226)
+                    .accessibilityIdentifier("capsule-mode")
+            }
+            HStack {
+                if draft.capsuleMode == .floating {
+                    Text("Layout")
+                    Spacer()
+                    Picker("Layout", selection: $draft.compactLayout) {
+                        ForEach(CompactLayout.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }.labelsHidden().pickerStyle(.segmented).frame(width: 226)
+                } else {
+                    Text("Edge")
+                    Spacer()
+                    Picker("Edge", selection: Binding(get: { model.edgeParking.edge }, set: model.setCapsuleEdge)) {
+                        ForEach(CapsuleEdge.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) }
+                    }.labelsHidden().pickerStyle(.segmented).frame(width: 226)
+                        .accessibilityIdentifier("capsule-edge")
+                }
             }
             HStack {
                 Text("Visible tasks").frame(width: 116, alignment: .leading)
@@ -408,6 +426,9 @@ struct SettingsView: View {
             }
             if !model.taskOrder.isEmpty {
                 Button("Use automatic order") { model.resetTaskOrder() }.font(.system(size: 11))
+            }
+            if draft.capsuleMode == .floating {
+                preferenceToggle("Expand on hover", value: $draft.expandOnHover)
             }
         }
     }

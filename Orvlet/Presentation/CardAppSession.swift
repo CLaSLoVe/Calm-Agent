@@ -4,8 +4,12 @@ import UniformTypeIdentifiers
 import Combine
 
 @MainActor
-final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+final class CardAppSession: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerWithReply, WKNavigationDelegate, WKUIDelegate {
     private static let world = CardObjects.world
+    private static let receivers = Bundle.main.url(forResource:"card-receivers",withExtension:"js")
+        .flatMap { try? String(contentsOf:$0,encoding:.utf8) } ?? ""
+    private static let projections = Bundle.main.url(forResource:"card-projections",withExtension:"js")
+        .flatMap { try? String(contentsOf:$0,encoding:.utf8) } ?? ""
     // Only position metadata crosses a program replacement. The regular state
     // and draft bindings continue to own the field contents.
     @MainActor final class EditPosition {
@@ -268,6 +272,8 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
     }
     private(set) var sampledPastes = Set<PasteBinding>()
     private var legacyPastes:Set<PasteBinding>?
+    private var legacyPickers:[String]?
+    private var fileOffer: UUID?
     private var pasteJob:Task<Void,Never>?
     #if DEBUG
     var testPasteMenu: ((NSMenu) -> Bool)?
@@ -328,7 +334,9 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             if declared.isEmpty && legacyPastes == nil {
                 legacyPastes = []
                 if program.checks.contains(where:{ $0.sampleFile != nil }) {
-                    legacyPastes = try? await CardAppProbe.verify(surface).pastes
+                    let verified = try? await CardAppProbe.verify(surface)
+                    legacyPastes = verified?.pastes
+                    legacyPickers = verified?.pickers
                 }
             }
             guard current() else { return denyPaste(job,web:web) }
@@ -376,67 +384,132 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
                                 arguments:["job":job],in:nil,in:.page) { _ in }
     }
 
+    // A file drag can arrive directly in WebKit or through the surrounding
+    // native view. Both can request the same proof in the isolated observer.
+    // Only fictional samples are used, never the user's file.
+    func userContentController(_ controller:WKUserContentController, didReceive message:WKScriptMessage,
+                               replyHandler:@escaping @MainActor (Any?,String?) -> Void) {
+        guard message.name == "filePickers", message.frameInfo.isMainFrame, acceptsPaste,
+              let web, message.webView === web, let project=activeBinding(in:web),
+              let surface=projectModel?.sideTasks.first(where:{ $0.id == project.id })?.taskSurface,
+              let program, surface.markup.program == program,
+              program.checks.contains(where:{ $0.sampleFile != nil }) else { return replyHandler([],nil) }
+        if let legacyPickers { return replyHandler(legacyPickers,nil) }
+        Task { [weak self] in
+            let proof = try? await CardAppProbe.verify(surface)
+            guard let self, project.current(), self.acceptsPaste else { return replyHandler(nil,nil) }
+            self.legacyPickers = proof?.pickers ?? []
+            self.legacyPastes = proof?.pastes
+            replyHandler(self.legacyPickers,nil)
+        }
+    }
+
     // Resolve the receiving control before reading file bytes. Don't guess
     // between compatible controls or route a command-bar attachment here.
-    func offerFiles(_ inputs:[AttachmentStore.Input],drop:Bool) -> Bool {
+    func offerFiles(_ inputs:[AttachmentStore.Input],drop:Bool,point:CGPoint? = nil,pick:Int?=nil) -> Bool {
         guard acceptsPaste, let web, let project = activeBinding(in:web), !inputs.isEmpty else { return false }
-        let metadata = inputs.enumerated().map { i,input -> [String:String] in
-            if case .file(let url) = input {
-                return ["name":url.lastPathComponent,"type":UTType(filenameExtension:url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"]
-            }
-            return ["name":"Image-\(i+1).png","type":"image/png"]
-        }
+        let offer=UUID()
+        fileOffer=offer
         Task { [weak self, weak web] in
-            guard let self, let web, let model = self.projectModel, project.current() else { return }
+            guard let self, let web, let model = self.projectModel, self.fileOffer == offer, project.current() else { return }
+            let current = { [weak self] in
+                self?.fileOffer == offer && self?.acceptsPaste == true && project.current()
+            }
             do {
-                let token = try await web.callAsyncJavaScript("return cardObjects.reserve(metadata,drop)",
-                    arguments:["metadata":metadata,"drop":drop],in:nil,contentWorld:Self.world) as? Int
-                guard project.current(), self.acceptsPaste else { return }
-                if let token, token>0 {
-                    let rows = try await Self.filePayload(inputs,metadata:metadata)
-                    guard project.current(), self.acceptsPaste else { return }
-                    let ok = try await web.callAsyncJavaScript("return cardObjects.importFiles(token,rows)",
+                let coordinates = point.map { [$0.x / web.pageZoom,$0.y / web.pageZoom] }
+                let choices = try inputs.enumerated().map { try $0.element.variants($0.offset) }
+                let metadata = try Self.metadata(inputs,choices:choices)
+                let result = try await web.callAsyncJavaScript("return await cardObjects.reserve(metadata,drop,point,pick)",
+                    arguments:["metadata":metadata,"drop":drop,"point":coordinates as Any? ?? NSNull(),"pick":pick as Any? ?? NSNull()],
+                    in:nil,contentWorld:Self.world) as? [String:Any] ?? [:]
+                guard current(), result["status"] as? String != "stale" else { return }
+                if let token = result["token"] as? Int, token>0 {
+                    let types=metadata.map { $0["type"] as? String ?? "application/octet-stream" }
+                    let rows = try await Self.filePayload(inputs,choices:choices,types:types,indices:result["indices"] as? [Int] ?? [])
+                    guard current() else { return }
+                    let ok = try await web.callAsyncJavaScript("return await cardObjects.importFiles(token,rows)",
                         arguments:["token":token,"rows":rows],in:nil,contentWorld:Self.world)
-                    if ok as? Bool != true && project.current() {
+                    guard current() else { return }
+                    if ok as? Bool != true {
                         self.onFileError?("输入位置已改变，请重新选择。","The input changed. Choose the file again.")
+                    } else if model.attachmentIssue?.target == project.id {
+                        model.attachmentIssue = nil
                     }
                     return
                 }
-                if !drop && inputs.allSatisfy(\.mayBeImage) {
-                    self.deliverPaste(inputs,job:nil,web:web,current:project.current)
+                let status = result["status"] as? String
+                let direct = model.sideTasks.first(where:{ $0.id == project.id })?.usesProjectFiles == true
+                // Some earlier tools implement an image paste event without a
+                // file control. Only offer the dropped pixels, never the clipboard.
+                if pick == nil && inputs.allSatisfy(\.mayBeImage) && ((status == "unbound" && (direct || !drop)) || (status == "hidden" && !drop)) {
+                    self.deliverPaste(inputs,job:nil,web:web,toDocument:drop,current:current)
+                } else if direct || pick != nil || status != "unbound" {
+                    self.fileIssue(status)
                 } else {
-                    try model.storeAttachments(inputs,to:project.id)
+                    try model.storeAttachments(inputs,to:project.id,reversible:true)
                 }
             } catch {
-                if project.current() { model.attachmentIssue = (project.id,error.localizedDescription) }
+                if current() { model.attachmentIssue = (project.id,error.localizedDescription) }
             }
         }
         return true
     }
 
-    @concurrent private static func filePayload(_ inputs:[AttachmentStore.Input],metadata:[[String:String]]) async throws -> [[String:String]] {
-        var rows = metadata, remaining = 32 * 1024 * 1024
+    static func metadata(_ inputs:[AttachmentStore.Input],choices:[[CardRepresentation]]) throws -> [[String:Any]] {
+        try inputs.enumerated().map { i,input in
+            if case .file(let url)=input {
+                let offered=AttachmentDrag.offers[url.resolvingSymlinksInPath()]
+                return CardRepresentation.offer(url.lastPathComponent,type:offered?.type)
+            }
+            guard let first=choices[i].first else { throw CocoaError(.fileReadCorruptFile) }
+            return CardRepresentation.offer(first.name,type:first.type,alternatives:Array(choices[i].dropFirst()))
+        }
+    }
+
+    @concurrent static func filePayload(_ inputs:[AttachmentStore.Input],choices:[[CardRepresentation]],types:[String],indices:[Int]) async throws -> [[String:String]] {
+        var rows=[[String:String]](), remaining=AttachmentStore.maximumBytes
         for (index,input) in inputs.enumerated() {
             try Task.checkCancellation()
-            let data:String
-            switch input {
-            case .file(let url):
-                data = try AttachmentStore.fileBytes(url,invalidFile:"Invalid file").base64EncodedString()
-            case .image:
-                data = try await WorkflowMedia.pasteImages([input])[0]
-            case .clipboardText: throw CocoaError(.fileReadCorruptFile)
+            let option=indices.indices.contains(index) ? indices[index] : 0
+            var value:CardRepresentation
+            let convert=types[index]=="image/svg+xml" && option==max(1,choices[index].count)
+            if case .file(let url)=input {
+                guard option==0 || convert else { throw CocoaError(.fileReadCorruptFile) }
+                value=CardRepresentation(name:url.lastPathComponent,type:types[index],
+                    bytes:try AttachmentStore.fileBytes(url,invalidFile:"Invalid file"))
+            } else {
+                let selected=convert ? 0 : option
+                guard choices[index].indices.contains(selected) else { throw CocoaError(.fileReadCorruptFile) }
+                value=choices[index][selected]
             }
-            remaining -= data.utf8.count / 4 * 3
-            guard remaining >= -2 else { throw CocoaError(.fileReadTooLarge) }
-            rows[index]["bytes"] = data
+            if convert {
+                guard let image=WorkflowOutput.vectorImage(value.bytes,fitting:CGSize(width:1600,height:1600)),
+                      let png=NSBitmapImageRep(cgImage:image).representation(using:.png,properties:[:]) else { throw CocoaError(.fileReadCorruptFile) }
+                value=CardRepresentation(name:(value.name as NSString).deletingPathExtension+".png",type:"image/png",bytes:png)
+            }
+            remaining -= value.bytes.count
+            guard remaining>=0 else { throw CocoaError(.fileReadTooLarge) }
+            if value.type.hasPrefix("image/"),AttachmentStore.imageType(value.bytes,extension:(value.name as NSString).pathExtension.lowercased())==nil {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            var row=value.metadata
+            row["bytes"]=value.bytes.base64EncodedString()
+            rows.append(row)
         }
         return rows
     }
 
-    // Cmd+V and the approved button share a single conversion. Keep the original
-    // inputs for the tray if the focused document declines the paste.
+    func fileIssue(_ status:String?) {
+        if status == "ambiguous" {
+            onFileError?("请将文件拖到对应的输入区。","Drop the file on the intended input.")
+        } else {
+            onFileError?("这里无法接收这个文件。请检查格式或选择输入区。","Check the file type or select an input first.")
+        }
+    }
+
+    // A declined paste belongs to the user. Only an explicit tray stores it.
     private func deliverPaste(_ inputs:[AttachmentStore.Input], job:String?, web:WKWebView,
-                              control:String? = nil, current:@escaping () -> Bool = { true }) {
+                              control:String? = nil, toDocument:Bool = false, current:@escaping () -> Bool = { true }) {
         Task { [weak self, weak web, weak window = web.window] in
             let images = try? await WorkflowMedia.pasteImages(inputs)
             guard let self, let web, let window, self.web === web, web.window === window,
@@ -462,9 +535,14 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
                         const data=new DataTransfer();
                         for (const file of files) data.items.add(file);
                         const event=new ClipboardEvent('paste',{bubbles:true,cancelable:true,composed:true,clipboardData:data});
-                        return !(document.activeElement||document.body).dispatchEvent(event);
-                        """,arguments:["images":images,"job":job ?? ""],in:nil,contentWorld:.page)
-                    if handled as? Bool == true { return }
+                        return !(toDocument ? document.body : document.activeElement||document.body).dispatchEvent(event);
+                        """,arguments:["images":images,"job":job ?? "","toDocument":toDocument],in:nil,contentWorld:.page)
+                    if handled as? Bool == true {
+                        if job == nil, let model = self.projectModel, let id = self.mount?.id, model.attachmentIssue?.target == id {
+                            model.attachmentIssue = nil
+                        }
+                        return
+                    }
                 } catch {
                     if let job { self.denyPaste(job,web:web) }
                     self.onFileError?("未能确认图片已粘贴，请检查卡片。","Couldn’t confirm the paste. Check the card.")
@@ -473,6 +551,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             }
             if let job { return self.denyPaste(job,web:web) }
             guard self.acceptsPaste, let model = self.projectModel, let id = self.mount?.id else { return }
+            if model.sideTasks.first(where:{ $0.id == id })?.usesProjectFiles == true { return self.fileIssue(nil) }
             do { try model.storeAttachments(inputs,to:id) }
             catch { model.attachmentIssue = (id,error.localizedDescription) }
         }
@@ -611,7 +690,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
     var action: ((String,[String:String]) -> Void)?
     var onError: ((String) -> Void)?
     var onReady: (() -> Void)?
-    var onLayout: ((Double, Double) -> Void)?
+    var onLayout: ((Double, Double, Bool) -> Void)?
     var interaction: ((Bool) -> Void)?
     var accent = "#867bb4"
     var reduceMotion = false {
@@ -659,7 +738,19 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
       const height=Math.ceil(Math.max(bottom ? bottom+(parseFloat(style.paddingBottom)||0) : 0,
           scroll>innerHeight+2 ? scroll : 0));
       const width=Math.max(overflow,Math.ceil(right+(parseFloat(style.paddingRight)||0)));
-      return height ? {height,requiredWidth:overflow>innerWidth+2 ? width : 0} : null;
+      if (!height) return null;
+      // A full-bleed graphic can sit outside the flow while a small caption
+      // is the only measurable child. Its caption is not its intrinsic size.
+      let viewport=false;
+      if (height<innerHeight) {
+        for (const el of body.querySelectorAll('canvas,svg,video,body > *')) {
+          const box=el.getBoundingClientRect();
+          if (box.width<innerWidth*.75 || box.height<innerHeight*.75) continue;
+          const pos=getComputedStyle(el).position;
+          if (el.matches('canvas,svg,video') || pos==='absolute' || pos==='fixed') {viewport=true;break}
+        }
+      }
+      return {height,requiredWidth:overflow>innerWidth+2 ? width : 0,viewport};
     }
     """
 
@@ -674,6 +765,9 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
         config.mediaTypesRequiringUserActionForPlayback = .all
         if isolated { config.preferences.inactiveSchedulingPolicy = .none }
         config.userContentController.add(self, contentWorld:Self.world, name:"app")
+        if !isolated {
+            config.userContentController.addScriptMessageHandler(self,contentWorld:Self.world,name:"filePickers")
+        }
         let observer = """
         (() => {
           const send = message => window.webkit.messageHandlers.app.postMessage(message);
@@ -928,7 +1022,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             if (!size) return;
             const last=previous;
             previous={...size,w:innerWidth,h:innerHeight};
-            if (last && last.w===innerWidth && last.requiredWidth===size.requiredWidth) {
+            if (last && last.w===innerWidth && last.requiredWidth===size.requiredWidth && last.viewport===size.viewport) {
               if (last.h===innerHeight && size.height===last.height) return;
               // A viewport-relative design can grow by precisely the amount
               // the host just added. Do not feed that delta back into it.
@@ -975,7 +1069,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let program, webView === web else { return }
-        let source = """
+        let prologue = """
         'use strict';
         let serial = 0;
         const readProject = (id,artifact=false) => {
@@ -1097,7 +1191,12 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
           Object.defineProperty(state,watchKey,{enumerable:true,configurable:false,
             get(){read=true;return original}});
         }
+        \(Self.projections)
+        \(Self.receivers)
         await (async () => {
+        """
+        let source = """
+        \(prologue)
         \(program.script)
         })();
         return handlers.size > 0;
@@ -1133,7 +1232,8 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
                 self.onReady?()
             } catch {
                 let line = (error as NSError).userInfo["WKJavaScriptExceptionLineNumber"] as? Int
-                self.fail("App script failed" + (line.map { " near script line " + String(max(1,$0 - 26)) } ?? "") + ". Check syntax, DOM references and declared state keys.")
+                let offset = prologue.utf8.filter { $0 == 10 }.count + 1
+                self.fail("App script failed" + (line.map { " near script line " + String(max(1,$0 - offset)) } ?? "") + ". Check syntax, DOM references and declared state keys.")
             }
         }
     }
@@ -1353,7 +1453,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
         else if let focus = body["focus"] as? Bool { interaction?(focus) }
         else if let height = body["height"] as? Double, height.isFinite, height > 0,
                 let width = body["requiredWidth"] as? Double, width.isFinite {
-            onLayout?(max(program?.height ?? 100, min(900, height)), width)
+            onLayout?(max(program?.height ?? 100, min(900, height)), width, body["viewport"] as? Bool == true)
         }
     }
 
@@ -1415,6 +1515,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
 
     func invalidate() {
         finishExportJob("AbortError")
+        fileOffer = nil
         pasteJob?.cancel()
         pasteMenu?.cancelTracking()
         pendingSample = nil
@@ -1446,6 +1547,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
         stop = nil
         pendingUpdates.removeAll()
         web?.configuration.userContentController.removeScriptMessageHandler(forName:"app",contentWorld:Self.world)
+        web?.configuration.userContentController.removeScriptMessageHandler(forName:"filePickers",contentWorld:Self.world)
         web?.stopLoading()
         if activity.phase != .idle || schedulingActive || didRun {
             web?.loadHTMLString("",baseURL:nil)
@@ -1513,6 +1615,12 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             }
         }
         session.onDispose = { [weak model, weak session] in
+            if let selected, let model, model.cardLinks.contains(where:{ $0.source.endpoint.result==selected }) {
+                Task { @MainActor [weak model] in
+                    guard let model else { return }
+                    for bridge in model.transferBridges { model.refreshLinks(in:bridge,from:selected) }
+                }
+            }
             guard let model, let session, model.projectActivities[id] === session.activity else { return }
             model.projectActivities[id] = nil
         }
@@ -1532,6 +1640,7 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
                   web.bounds.width > 50, web.bounds.height > 40 else { return }
             model.floatingWindows.takePosition(id)?.apply(to:web,selected:selected)
             model.captureLibraryDocument(web, id: id)
+            if let bridge=(web as? CardObjectView)?.objects { model.connectTransfers(bridge) }
         }
         session.readOnly = task.taskSurface?.hostOutputKeys ?? []
         session.accent = model.settings.theme.hex
@@ -1552,14 +1661,14 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKNavigationDelega
             model.cardAction(id,action:name,value:JSONText.encode(fields))
         }
         session.interaction = interaction
-        session.onLayout = { [weak model, weak web] height, width in
+        session.onLayout = { [weak model, weak web] height, width, viewport in
             guard let model, let window = web?.window, model.work.view(id)?.selected == selected,
                   model.sideTasks.first(where: { $0.id == id })?.presentation.program == app else { return }
             if model.detachedIDs.contains(id) {
                 guard window === model.floatingWindows.panel(for: id) else { return }
                 model.floatingWindows.fitDocument(id, height: height, requiredWidth: width)
             } else if model.selectedTaskID == id && !model.collapsed {
-                model.fitCardSurface(id, height: height)
+                model.measureAttachedProject(id, height: height, viewport: viewport)
             }
         }
         session.onFileError = { [weak model] zh,en in

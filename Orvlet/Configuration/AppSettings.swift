@@ -67,6 +67,10 @@ enum CompactLayout: String, Codable, CaseIterable {
     case vertical, horizontal
     var title: String { self == .vertical ? "Vertical" : "Horizontal" }
 }
+enum CapsuleMode: String, Codable, CaseIterable {
+    case floating, edge
+    var title: String { self == .floating ? "Floating" : "Screen edge" }
+}
 enum TaskStartPolicy: String, Codable, CaseIterable {
     case taskFirst, interfaceFirst
     var title: String { self == .taskFirst ? "Task first" : "Interface first" }
@@ -87,6 +91,7 @@ struct AppSettings: Codable {
         "Default to \(preferredInterfaceLanguage) for generated interface text. Honor the user's explicit language requests, preserve names and data, and keep existing labels when editing unrelated behavior. Respond in the user's language unless they request another language."
     }
     var taskStartPolicy = TaskStartPolicy.taskFirst
+    var capsuleMode = CapsuleMode.floating
     var compactLayout = CompactLayout.vertical
     var compactTaskLimit = 3
     static let compactTaskLimits = 1...6
@@ -122,7 +127,7 @@ struct AppSettings: Codable {
     init() {}
     enum CodingKeys: String, CodingKey {
         case fastKeyReference, decisionConfigurations, preferredModelProfiles, commandSuggestionRowCount, defaultCardModel
-        case profiles, activeProfileID, fastCredentialID, taskStartPolicy, compactLayout, compactTaskLimit,
+        case profiles, activeProfileID, fastCredentialID, taskStartPolicy, capsuleMode, compactLayout, compactTaskLimit,
             inactiveStackOpacity, blockAds, browserEngine, shortcut, main, fast, fastProtocol, useFast, autoAdapt, allowAgents, theme,
             appearance, alarmSound, messageSound, reduceMotion, expandOnHover, restoreLastSession, resumePlaybackOnLaunch
     }
@@ -133,6 +138,7 @@ struct AppSettings: Codable {
             commandSuggestionRowCount = min(range.upperBound, max(range.lowerBound, count))
         }
         taskStartPolicy = .taskFirst
+        capsuleMode = (try? c.decode(CapsuleMode.self, forKey: .capsuleMode)) ?? .floating
         compactLayout = try c.decodeIfPresent(CompactLayout.self, forKey: .compactLayout) ?? .vertical
         compactTaskLimit = min(6, max(1, try c.decodeIfPresent(Int.self, forKey: .compactTaskLimit) ?? 3))
         inactiveStackOpacity = min(
@@ -179,6 +185,7 @@ extension AppSettings {
     mutating func applyPreferences(from draft: AppSettings) {
         commandSuggestionRowCount = draft.commandSuggestionRowCount
         shortcut = draft.shortcut
+        capsuleMode = draft.capsuleMode
         compactLayout = draft.compactLayout
         compactTaskLimit = draft.compactTaskLimit
         theme = draft.theme

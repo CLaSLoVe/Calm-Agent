@@ -109,11 +109,16 @@ final class UserActivityStrip {
             guard details == nil else { return }
             dwell = Task { [weak self] in
                 do { try await Task.sleep(for: .milliseconds(210)) } catch { return }
+                guard !Task.isCancelled else { return }
                 self?.open()
             }
         } else {
+            // A quick pass cancelled the pending reveal above. A late close for a
+            // panel that never opened would cancel the next hover as well.
+            guard details != nil else { return }
             dismiss = Task { [weak self] in
                 do { try await Task.sleep(for: .milliseconds(240)) } catch { return }
+                guard !Task.isCancelled else { return }
                 self?.closeDetails()
             }
         }
@@ -189,6 +194,7 @@ private struct ProgressAnchor: NSViewRepresentable {
 
 struct RequestProgress: View {
     @ObservedObject var model: AppModel
+    var compact = false
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -196,11 +202,13 @@ struct RequestProgress: View {
             if model.showsRequestProgress, let strip = model.activityStrip {
                 Button { strip.open() } label: {
                     ProgressLights(tint: CalmVisualStyle.tint(model.accent, scheme: scheme), reduced: model.motionReduced)
-                        .frame(width: 28, height: 26)
+                        .rotationEffect(.degrees(compact && model.settings.compactLayout == .horizontal ? 90 : 0))
+                        .frame(width: compact && model.settings.compactLayout == .horizontal ? 16 : 28,
+                               height: compact && model.settings.compactLayout == .vertical ? 14 : 26)
                         .contentShape(Rectangle())
                         .background { ProgressAnchor(strip: strip).accessibilityHidden(true) }
                 }
-                .buttonStyle(WindowDragButtonStyle())
+                .buttonStyle(WindowDragButtonStyle(moveDock: model.docked && !model.compactRailTucked ? model.onEdgeMove : nil))
                 .accessibilityLabel(model.userText("查看正在处理的请求", "Show active requests"))
                 .accessibilityIdentifier("user-activity-dots")
                 .transition(.opacity)

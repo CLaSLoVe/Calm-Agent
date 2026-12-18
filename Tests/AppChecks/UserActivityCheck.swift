@@ -108,8 +108,8 @@ enum UserActivityCheck {
         let rail = model.shellLayout.compact
         try verify(model.commandParked && !model.commandPanelVisible && model.userActivities.count == 1 &&
                    !shell.isKeyWindow && rail.contains(original) && abs(original.midX - rail.midX) < 1 &&
-                   abs(original.midY - (rail.maxY - 20)) < 1 && request.title == model.command,
-                   "Parked requests use the original centre slot inside the toolbar, without a separate window or focus")
+                   abs(original.midY - (rail.maxY - model.floatingStrip.grip.midY)) < 1 && request.title == model.command,
+                   "Parked requests use the centre of the drag handle without a separate window or focus")
         try await SideScreenCheck.snapshot(shell, path: "/tmp/orvlet-activity-dots.png")
         model.taskShelfVisible = true
         arrange(model, in: shell)

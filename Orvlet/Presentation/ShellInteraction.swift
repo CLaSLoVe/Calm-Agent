@@ -230,11 +230,30 @@ extension AppModel {
     {
         let mode: BarMode = newTask ? .newTask : conversation.map(BarMode.reply) ?? .automatic
         if value { pendingNavigation = nil }
-        // Until submission, the decision still uses this editor's text and source.
-        // Afterwards the run owns its message and the shortcut can reuse the bar.
+        var released = false
         if value, automatic, dialogue?.deciding == true {
-            pendingNavigation = .shortcut
-            return
+            if let submission = decidingSubmission, pendingCommandUnedited,
+               let activity = commandActivity, let job = dialogueJob {
+                do { try submission.detach(in:self) }
+                catch {
+                    attachmentIssue = (commandAttachmentTarget,error.localizedDescription)
+                    resumeParkedCommand(focus:true)
+                    return
+                }
+                directActions[activity.id] = (activity,job)
+                decidingSubmission = nil
+                dialogueJob = nil
+                if conversationTaskID == nil { predictionEngine.submitted() }
+                dialogueTurns = []
+                dialogue = nil
+                command = ""
+                released = true
+            } else {
+                // Capture or an interactive review still owns the editor.
+                pendingNavigation = .shortcut
+                resumeParkedCommand(focus:true)
+                return
+            }
         }
         if value, commandThinking && !(dialogue?.deciding == false && (automatic || history || conversation != nil)) {
             resumeParkedCommand(focus: true)
@@ -264,7 +283,7 @@ extension AppModel {
             return
         }
         let wasParked = commandParked
-        let reopening = value && automatic && commandThinking
+        let reopening = released || (value && automatic && commandThinking)
         commandParked = false
         if case .delivering = dialogue {
             if pendingCommandUnedited { command = "" }
@@ -315,6 +334,7 @@ extension AppModel {
     }
     func hide() {
         taskShelfVisible = false
+        if docked { edgeHover.reset() }
         collapse()
         onHide?()
     }

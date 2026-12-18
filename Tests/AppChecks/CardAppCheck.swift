@@ -630,7 +630,7 @@ enum CardAppCheck {
         }
         let app = CardProgram(html:"""
             <button>Paste image</button><output>Ready</output>
-            <canvas width="192" height="48" style="display:block;margin-top:8px"></canvas>
+            <canvas width="288" height="48" style="display:block;margin-top:8px"></canvas>
             """,script:"""
             const out=document.querySelector('output'), ctx=document.querySelector('canvas').getContext('2d');
             let count=0;
@@ -725,16 +725,25 @@ enum CardAppCheck {
             throw PipelineFailure.presentation
         }
         try pixels.write(to:URL(fileURLWithPath:"/tmp/orvlet-card-paste.png"),options:.atomic)
+        guard model.handleInputDrop([.image(png)],to:id,inCard:true) else { throw PipelineFailure.presentation }
+        try await GoalProtocolCheck.waitFor { try await result()=="3 × 48×24" }
+        let afterDrop = try await result()
+        guard board.string(forType:.string)=="text stays in WebKit",model.attachments(for:id).isEmpty,
+              try await web.evaluateJavaScript("""
+                (()=>{const c=document.querySelector('canvas').getContext('2d');
+                  return c.getImageData(200,10,1,1).data[0]>220 && c.getImageData(248,10,1,1).data[2]>220})()
+                """) as? Bool == true else {
+            throw AppError.message("A drop into a paste-only tool must deliver its pixels without changing the clipboard or leaving an attachment")
+        }
         _ = try await web.evaluateJavaScript("window.disablePaste()")
         board.clearContents()
         guard board.setData(png,forType:.png), try paste() else { throw PipelineFailure.execution }
         board.clearContents()
         board.setString("newer content",forType:.string)
-        try await GoalProtocolCheck.waitFor { !model.attachments(for:id).isEmpty }
-        let stored = model.attachments(for:id)
-        guard stored.count == 1, try Data(contentsOf:model.attachmentURL(stored[0])) == png,
-              board.string(forType:.string) == "newer content", try await result() == key else {
-            throw AppError.message("Unhandled paste must preserve the exact original as an attachment")
+        try await GoalProtocolCheck.waitFor { model.attachmentIssue?.target == id || !model.attachments(for:id).isEmpty }
+        guard model.attachments(for:id).isEmpty,model.attachmentIssue?.target == id,
+              board.string(forType:.string) == "newer content", try await result() == afterDrop else {
+            throw AppError.message("A declined paste must preserve the document and clipboard without creating an attachment")
         }
     }
 

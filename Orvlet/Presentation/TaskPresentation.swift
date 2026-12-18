@@ -119,14 +119,15 @@ extension AppModel {
         let anchor = frame ?? capsuleFrame
         let grouped = pendingCardTrash[id] == nil && sideTasks.first(where: { $0.id == id })?.kind == .timer
         let key = grouped ? timerTool?.id : id
+        if docked, let key {
+            let layout = edgeStrip
+            if let row = layout.rows[key] { return layout.screenRect(row, in: frame ?? shellLayout.compact) }
+        }
         if let rect = compactSourceFrames[key] {
             return NSRect(x: anchor.minX + rect.minX, y: anchor.maxY - rect.maxY, width: rect.width, height: rect.height)
         }
         guard let idx = ambientTasks.firstIndex(where: { $0.id == key }) else { return anchor }
-        let vertical = settings.compactLayout == .vertical
-        let offset = CGFloat(ambientTasks.count - 1 - idx)
-        return NSRect(x: anchor.maxX - 128 - (vertical ? 0 : offset * 126),
-                      y: anchor.minY + 5 + (vertical ? offset * 38 : 0), width: 120, height: 34)
+        return anchor.stripRect(floatingStrip.row(idx))
     }
 
     func capsuleOwner(_ id: UUID) -> UUID {

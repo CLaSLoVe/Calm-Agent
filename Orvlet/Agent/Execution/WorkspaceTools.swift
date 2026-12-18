@@ -141,9 +141,8 @@ extension AgentController {
             guard nativeRequestActive, let filename = input["filename"] as? String, let code = input["code"] as? String else {
                 throw AppError.message("Supply a document filename and a script.")
             }
-            guard WorkFile.validName(filename) else {
-                throw ToolArgumentError(path:"$.filename", issue:"Choose one safe, supported text document filename.")
-            }
+            try ToolExecutionScope.current?.validateFileNames([filename])
+            let destination = try WorkFile.destination(for:filename)
             let validation = input["verify"] as? String
             let worker = try boundWorkerInput(input)
             var values = worker.values
@@ -166,7 +165,14 @@ extension AgentController {
                 guard let content = result["content"] as? String else {
                     throw ToolArgumentError(path: "$.code", issue: "return {content: string} with the complete document")
                 }
-                try WorkFile.validateDocument(Data(content.utf8),name:filename)
+                let bytes = Data(content.utf8)
+                if (filename as NSString).pathExtension.lowercased() == "svg" {
+                    guard WorkflowOutput.vectorImage(bytes,fitting:CGSize(width:32,height:32)) != nil else {
+                        throw ToolArgumentError(path:"$.code",issue:"Return a renderable SVG document.",reasonCode:"invalid_image")
+                    }
+                } else {
+                    try WorkFile.validateStructure(bytes,name:filename,path:"$.code")
+                }
                 if let validation {
                     let valid: Bool
                     do { valid = try await model.taskCode.verifyDocument(code:validation, content:content, original:values) }
@@ -182,10 +188,6 @@ extension AgentController {
             }
             try Task.checkCancellation()
             guard revision == steeringRevision else { throw CancellationError() }
-            let format = (filename as NSString).pathExtension.lowercased()
-            guard WorkFile.supportsText(format) else {
-                throw ToolArgumentError(path: "$.filename", issue: "choose a supported text document format")
-            }
             if let run = RequestRun.current, run.submittedDraft?.processTextFiles == true,
                run.localFiles.isEmpty || run.attachments.count != run.localFiles.count {
                 throw ToolArgumentError(path:"$.code",issue:"Read all submitted text files before writing the document.")
@@ -193,12 +195,23 @@ extension AgentController {
             try Task.checkCancellation()
             guard revision == steeringRevision else { throw CancellationError() }
             if let ticket = interfaceTicket, !model.accepts(ticket) { throw CancellationError() }
-            let separate = model.work.view(activeTaskID) != nil || model.sideTasks.contains { $0.id == activeTaskID && $0.kind != .result }
+            if destination == .attachment {
+                guard let request = model.activeRequest else { throw PipelineFailure.targetUnavailable }
+                let url = try AttachmentDrag.stage(name:filename) { try Data(content.utf8).write(to:$0) }
+                defer { try? FileManager.default.removeItem(at:url.deletingLastPathComponent()) }
+                _ = try installFileView(title:filename,design:nil,files:[url],request:request,
+                                        localOnly:RequestRun.current?.attachments.isEmpty == false)
+                return ["verified":true,"contentChecked":validation != nil,"filename":filename,
+                        "bytes":content.utf8.count,"task_id":activeTaskID.uuidString,"visible":true]
+            }
+            // Only the request's own placeholder may be turned into a document.
+            let separate = model.work.view(activeTaskID) != nil ||
+                (model.activeRequest?.placeholderID != activeTaskID && model.sideTasks.contains { $0.id == activeTaskID })
             let fileID = separate ? UUID() : activeTaskID
             let file = try model.publishWorkFile(name:filename, content:content, id:fileID, ticket:separate ? nil : interfaceTicket,
                                                  localOnly:RequestRun.current?.attachments.isEmpty == false)
-            ToolExecutionScope.current?.outcomes.append(.file(file.directoryID,name:file.name))
-            publishedFiles[fileID] = [file.name]
+            guard let version = file.version else { throw EffectUnconfirmed() }
+            recordFile(file.directoryID,name:file.name,version:version,in:fileID)
             activeTaskID = fileID
             taskSurfaceReady = true
             verifyEffect(model.userText("文件已生成：", "Created ") + file.name)
@@ -701,7 +714,8 @@ extension AgentController {
 
     private var needsSeparateView: Bool {
         presentationDestination() == nil && (activeTaskID == model.activeRequest?.browserResourceID
-            || resolvedResultView != nil || RequestRun.current?.publishedViewIDs.contains(activeTaskID) == true)
+            || resolvedResultView != nil || publishedFiles[activeTaskID] != nil
+            || RequestRun.current?.publishedViewIDs.contains(activeTaskID) == true)
     }
 
     private var creatingPresentation: Bool {
@@ -1056,6 +1070,9 @@ extension AgentController {
         }
         try Task.checkCancellation()
         guard revision == steeringRevision else { return ["superseded": true] }
+        if let document = surface.runtime?.refresh?.document {
+            try ToolExecutionScope.current?.validateFileNames([document.filename])
+        }
         try await model.authorizeRuntimeEvents(&surface, replacing:target)
         var position: CardAppSession.EditPosition?
         if let patch, let app = surface.markup.program,

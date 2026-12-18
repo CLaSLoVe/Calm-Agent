@@ -51,10 +51,50 @@ struct WorkFile: Codable {
     }
 
     static func validName(_ name: String) -> Bool {
-        let ext = (name as NSString).pathExtension.lowercased()
-        return supportsText(ext) && !name.hasPrefix(".") && !name.contains("/")
+        safeLeaf(name) && supportsText((name as NSString).pathExtension.lowercased())
+    }
+
+    static func safeLeaf(_ name:String) -> Bool {
+        !name.isEmpty && !name.hasPrefix(".") && !name.contains("/")
             && !name.contains(":") && !name.contains("\\") && !name.contains(where: { $0.isNewline })
-            && name.utf8.count <= 100 && name.rangeOfCharacter(from: .controlCharacters) == nil
+            && name.utf8.count <= 255 && name.rangeOfCharacter(from: .controlCharacters) == nil
+    }
+
+    enum Destination { case document, attachment }
+
+    // A text-only document editor must not open markup as an active document.
+    // Other declared text formats can be delivered as inert file attachments.
+    static func destination(for name:String) throws -> Destination {
+        guard safeLeaf(name) else {
+            throw ToolArgumentError(path:"$.filename",issue:"Choose one visible filename without directories, up to 255 UTF-8 bytes.",reasonCode:"invalid_filename")
+        }
+        let ext = (name as NSString).pathExtension.lowercased()
+        if supportsText(ext) { return .document }
+        if ext == "svg" || ext == "xml" { return .attachment }
+        if let type = UTType(filenameExtension:ext), type.isDeclared,
+           type.conforms(to:.text),
+           !type.conforms(to:.script), !type.conforms(to:.executable), !type.conforms(to:.sourceCode),
+           !type.conforms(to:.html), !type.conforms(to:.rtf) { return .attachment }
+        throw ToolArgumentError(path:"$.filename", issue:"Keep the requested filename. For binary, custom or active formats generate and verify the file with run_python and publish_files.",reasonCode:"unsupported_document_format")
+    }
+
+    static func validateStructure(_ data:Data, name:String, path:String) throws {
+        let ext = (name as NSString).pathExtension.lowercased()
+        guard let type = UTType(filenameExtension:ext) else { return }
+        if type == .json {
+            guard (try? JSONSerialization.jsonObject(with:data,options:[.fragmentsAllowed])) != nil else {
+                throw ToolArgumentError(path:path,issue:"Return a valid JSON document.",reasonCode:"invalid_json")
+            }
+        } else if type == .xml {
+            guard let doc = try? XMLDocument(data:data,options:.nodeLoadExternalEntitiesNever), doc.rootElement() != nil else {
+                throw ToolArgumentError(path:path,issue:"Return a well-formed XML document.",reasonCode:"invalid_xml")
+            }
+        } else if type == .pdf {
+            guard let source = CGDataProvider(data:data as CFData), let doc = CGPDFDocument(source),
+                  doc.isEncrypted && !doc.isUnlocked || doc.numberOfPages > 0 else {
+                throw ToolArgumentError(path:path,issue:"Return an openable PDF document.",reasonCode:"invalid_pdf")
+            }
+        }
     }
 
     private var directory: URL {
@@ -86,11 +126,7 @@ struct WorkFile: Codable {
         guard validName(name) else {
             throw ToolArgumentError(path: "$.filename", issue: "supply one safe plain text, delimited text or JSON filename")
         }
-        if (name as NSString).pathExtension.lowercased() == "json" {
-            guard (try? JSONSerialization.jsonObject(with: content, options: [.fragmentsAllowed])) != nil else {
-                throw ToolArgumentError(path: "$.code", issue: "return a valid JSON document")
-            }
-        }
+        try validateStructure(content,name:name,path:"$.code")
     }
 
     func write(_ content: Data) throws {
@@ -125,7 +161,7 @@ extension AppModel {
             buttons: [], compactSubject: name, compactKey: "size")
         var markup = try form.markup()
         markup.css += ".calm-form>.calm-result .form-value{display:block;font-size:14px;line-height:1.5;font-weight:400;max-height:180px}"
-        let surface = try TaskSurface(title: name, markup: markup, fields: [], actions: [],
+        let surface = try TaskSurface(title: String(name.prefix(120)), markup: markup, fields: [], actions: [],
             state: ["preview": "", "size": size]).validated()
         if let ticket, !accepts(ticket) { throw CancellationError() }
         try file.write(data)

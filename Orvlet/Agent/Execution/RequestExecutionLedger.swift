@@ -108,6 +108,18 @@ final class ToolExecutionContext {
     var fileGoals = [DeliveryGoal]()
     var outcomes: [RequestExecutionLedger.Outcome] = []
 
+    // Check the declared destinations before issuing any writes. Reserve explicit
+    // names first, just as record(_:for:outcomes:existing:) does for receipts.
+    func validateFileNames(_ names:[String]) throws {
+        var remaining = names
+        for goal in fileGoals.sorted(by:{ $0.filename != nil && $1.filename == nil }) {
+            guard let index = remaining.firstIndex(where:{ goal.filename == nil || goal.filename == $0 }) else {
+                throw ToolArgumentError(path:"$.goal",issue:"No file was written. Bind each file goal to a distinct output with its declared filename.",reasonCode:"file_destination_mismatch")
+            }
+            remaining.remove(at:index)
+        }
+    }
+
     func confirmProject(_ artifact: WorkArtifact) {
         outcomes.append(.project(artifact.id, revision:artifact.revision))
     }
@@ -258,8 +270,16 @@ final class RequestExecutionLedger {
     var awaitingReceipt: Bool { !effects.pending.isEmpty || !effects.unconfirmed.isEmpty }
     var hasEffects: Bool { !entries.isEmpty || !effects.pending.isEmpty || !effects.unconfirmed.isEmpty }
     var uncertainGoals = Set<Int>()
+    var folderFiles = [UUID:FolderWorkspace.SavedFile]()
     var hasGoals: Bool { declared }
     var complete: Bool { declared && fulfilled.count == deliveries.count }
+
+    func needsProgramEdit(_ item: WorkArtifact) -> Bool {
+        deliveries.enumerated().contains { index, goal in
+            fulfilled[index] == nil && goal.evidence == .project && goal.operation == nil &&
+                goal.binding == DeliveryGoal.Binding(artifact: item.id, revision: item.revision)
+        }
+    }
 
     func declare(_ outputs: [DeliveryGoal]) throws {
         try DeliveryGoal.validate(outputs)
@@ -275,6 +295,7 @@ final class RequestExecutionLedger {
                 "status":uncertainGoals.contains(index) ? "unconfirmed" : fulfilled[index] == nil ? "pending" : "verified"]
             row["target"] = item.binding?.artifact.uuidString ?? item.target
             row["operation"] = item.operation
+            row["filename"] = item.filename
             row["signals"] = item.signals?.map(\.rawValue)
             row["interactions"] = item.interactions
             row["clipboard"] = item.clipboard?.rawValue

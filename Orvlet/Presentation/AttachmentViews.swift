@@ -29,6 +29,7 @@ enum AttachmentDrag {
         owners[key] = owner
         DispatchQueue.main.asyncAfter(deadline: .now() + 600) {
             owners.removeValue(forKey: key)
+            offers.removeValue(forKey:key)
             try? manager.removeItem(at: folder)
         }
         return copy
@@ -61,17 +62,46 @@ extension AppModel {
         return (preview ? 220 : items.isEmpty ? 0 : 60) + (error ? 38 : 0)
     }
 
+    func fileReceiver(_ id:UUID, in window:NSWindow?) -> CardObjectView? {
+        let views = projectMounts.allObjects.compactMap { mount -> CardObjectView? in
+            guard mount.id == id, mount.ready(), let web = mount.view as? CardObjectView,
+                  web.window != nil, window == nil || web.window === window,
+                  web.uiDelegate is CardAppSession, !web.isHiddenOrHasHiddenAncestor else { return nil }
+            return web
+        }
+        return views.count == 1 ? views.first : nil
+    }
+
     func handleAttachmentPaste(from board: NSPasteboard, to target: UUID?, in window: NSWindow? = nil) -> Bool {
-        let focusedCard = projectMounts.allObjects.first { mount in
-            guard let target, let window, let focus = window.firstResponder as? NSView,
-                  mount.id == target, let view = mount.view, view.window === window else { return false }
-            return focus === view || focus.isDescendant(of:view)
-        }?.view as? CardObjectView
-        if focusedCard?.objects.editingText == true && board.types?.contains(.string) == true { return false }
+        // A paste in a card window belongs to that project, even before the
+        // first click inside WebKit. The composer deliberately passes no window.
+        let task = window == nil ? nil : sideTasks.first { $0.id == target }
+        let web = task.flatMap { fileReceiver($0.id,in:window) }
+        let focus = window?.firstResponder as? NSView
+        let focused = web.map { focus === $0 || focus?.isDescendant(of:$0) == true } ?? false
+        if !focused && focus is NSTextView { return false }
+        if focused && web?.objects.editingText == true && board.types?.contains(.string) == true { return false }
+        let direct = task?.usesProjectFiles == true
+        let session = (direct || focused) ? web?.uiDelegate as? CardAppSession : nil
+        if direct && session == nil { return false }
         do {
-            return try pasteAttachments(from:board,to:target) { inputs in
-                (focusedCard?.uiDelegate as? CardAppSession)?.offerFiles(inputs,drop:false) == true
+            if let cut=cutBatch, cut.name==board.name, cut.version==board.changeCount, let target, window != nil,
+               canMoveFiles(target), session==nil {
+                try moveBatch(cut.batch,to:target)
+                cutBatch=nil
+                return true
             }
+            let acceptsText = task?.attachmentCollection==true || (session != nil && web?.objects.portFocus==true)
+            let pasted=try pasteInputs(from:board,to:target,text:acceptsText)
+            guard !pasted.isEmpty else { return false }
+            let (inputs,_,local)=try resolveTransfer(pasted,drop:false)
+            if let session {
+                guard !local else { throw PipelineFailure.targetUnavailable }
+                if session.offerFiles(inputs,drop:false) { return true }
+            }
+            if direct { return false }
+            try storeAttachments(inputs,to:target,localOnly:local,reversible:true)
+            return true
         }
         catch {
             attachmentIssue = (target, error.localizedDescription)
@@ -79,27 +109,77 @@ extension AppModel {
         }
     }
 
-    func handleAttachmentDrop(_ urls: [URL], to target: UUID?, inCard:Bool = false) -> Bool {
-        guard !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+    func handleAttachmentDrop(_ urls: [URL], to target: UUID?, inCard:Bool = false,
+                              at point:NSPoint? = nil, in window:NSWindow? = nil) -> Bool {
+        handleInputDrop(urls.map(AttachmentStore.Input.file),to:target,inCard:inCard,at:point,in:window)
+    }
+
+    func handleInputDrop(_ offered:[AttachmentStore.Input], to target:UUID?, inCard:Bool,
+                         at point:NSPoint? = nil, in window:NSWindow? = nil, before anchor:UUID?=nil,
+                         reorder:Bool=false, composer:Bool=false, pick:Int?=nil) -> Bool {
+        guard !offered.isEmpty else { return false }
         let owner = target ?? Self.globalAttachmentDraft
-        guard !urls.contains(where: { AttachmentDrag.owners[$0.resolvingSymlinksInPath()] == owner }) else { return false }
-        if inCard, let target {
-            let mounts = projectMounts.allObjects.filter { $0.id == target && $0.ready() && $0.view?.window != nil }
-            if mounts.count == 1, let web = mounts.first?.view as? CardObjectView,
-               let session = web.uiDelegate as? CardAppSession,
-               session.offerFiles(urls.map(AttachmentStore.Input.file),drop:true) { return true }
-        }
-        do { try importAttachments(urls, to: target); return true }
-        catch { attachmentIssue = (target, error.localizedDescription); return false }
+        do {
+            let (inputs,batch,local) = try resolveTransfer(offered,drop:true)
+            if !inCard, reorder, let batch, batch.owner==owner {
+                try moveBatch(batch,to:owner,before:anchor)
+                return true
+            }
+            for input in offered {
+                if case .file(let url)=input {
+                    guard url.isFileURL, AttachmentDrag.owners[url.resolvingSymlinksInPath()] != owner || (inCard && point != nil) else { return false }
+                }
+            }
+            if composer {
+                guard commandPanelVisible, commandAttachmentTarget==target, !commandThinking else { return false }
+                let text=inputs.compactMap { input -> String? in
+                    switch input {
+                    case .clipboardText(let string): return string
+                    case .representations(let items):
+                        guard let item=items.first, ["text/plain","text/uri-list"].contains(item.type) else { return nil }
+                        return String(data:item.bytes,encoding:.utf8)
+                    default: return nil
+                    }
+                }
+                if text.count==inputs.count, !local {
+                    let value=text.joined(separator:"\n")
+                    if let field=window?.firstResponder as? NSTextView, field.string==command && !field.hasMarkedText() {
+                        field.insertText(value,replacementRange:field.selectedRange())
+                    } else if !composerMarked { command += value; commandFocusRequest += 1 }
+                    else { return false }
+                    return true
+                }
+            }
+            if inCard, let target {
+                let direct = sideTasks.first(where:{ $0.id == target })?.usesProjectFiles == true
+                if let web = fileReceiver(target,in:window), let session = web.uiDelegate as? CardAppSession {
+                    let hit = point.map { web.convert($0,from:nil) }
+                    let inside = hit.map(web.visibleRect.contains) ?? true
+                    if inside || direct {
+                        guard !local, inside else { return false }
+                        let location = hit.map { CGPoint(x:$0.x,y:web.isFlipped ? $0.y : web.bounds.height-$0.y) }
+                        return session.offerFiles(inputs,drop:true,point:location,pick:pick)
+                    }
+                }
+                if direct || pick != nil { return false }
+            }
+            try storeAttachments(inputs,to:target,localOnly:local,reversible:true,before:anchor)
+            return true
+        } catch { attachmentIssue = (target, error.localizedDescription); return false }
     }
 
     func dragAttachment(_ item: LocalAttachment, from target: UUID?) -> NSItemProvider {
         do {
             guard attachments(for: target, includingHistory: true).contains(item) else { throw CocoaError(.fileNoSuchFile) }
-            let provider = try AttachmentDrag.provider(for: attachmentURL(item), name: item.name,
-                                                       owner: target ?? Self.globalAttachmentDraft)
+            let owner=target ?? Self.globalAttachmentDraft
+            let batch=attachmentBatch(item,from:owner)
+            let copy=try AttachmentDrag.export(name:item.name,owner:owner) {
+                try FileManager.default.copyItem(at:attachmentURL(item),to:$0)
+                try item.version?.check($0)
+            }
+            AttachmentDrag.offers[copy.resolvingSymlinksInPath()] = .init(batch:batch,type:item.contentType,version:item.version)
             if attachmentIssue?.target == target { attachmentIssue = nil }
-            return provider
+            return AttachmentDrag.provider(copy)
         } catch {
             attachmentIssue = (target, error.localizedDescription)
             return NSItemProvider()
@@ -123,15 +203,7 @@ extension AppModel {
 
     @discardableResult
     func copyAttachment(_ item: LocalAttachment, to board: NSPasteboard, target: UUID?) -> Bool {
-        do {
-            guard attachments(for:target, includingHistory:true).contains(item) else { throw CocoaError(.fileNoSuchFile) }
-            guard try writeAttachment(item, to: board) else { throw CocoaError(.fileWriteUnknown) }
-            if attachmentIssue?.target == target { attachmentIssue = nil }
-            return true
-        } catch {
-            attachmentIssue = (target, error.localizedDescription)
-            return false
-        }
+        writeBatch(AttachmentBatch(owner:target ?? Self.globalAttachmentDraft,items:[item]),to:board)
     }
 
     func attachmentCountLabel(_ id: UUID) -> String {
@@ -143,6 +215,11 @@ extension AppModel {
 }
 
 extension SideTask {
+    var usesProjectFiles: Bool {
+        (markup?.program ?? taskSurface?.markup.program) != nil &&
+            !offersAttachmentTray && taskSurface?.fileView == nil && attachmentCollection != true
+    }
+
     var acceptsAttachments: Bool {
         terminalLabel == nil && (kind == .workspace || kind == .result)
     }
@@ -150,18 +227,20 @@ extension SideTask {
 
 extension AppDelegate {
     func handleAttachmentKey(_ event: NSEvent, from board: NSPasteboard) -> Bool {
-        guard event.type == .keyDown, let window = event.window,
-              event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command,
-              event.charactersIgnoringModifiers?.lowercased() == "v",
+        guard event.type == .keyDown, let window = event.window, !event.isARepeat,
               (window.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
+        if event.keyCode==53, model.pendingTransfer != nil { model.endHandoff(); return true }
+        let flags=event.modifierFlags.intersection([.command,.option,.control,.shift])
+        let key=event.charactersIgnoringModifiers?.lowercased()
+        let paste=flags == .command && key=="v"
         let target: UUID?
         if window === commandPanel {
-            guard model.commandPanelVisible, !model.commandThinking,
+            guard paste, model.commandPanelVisible, !model.commandThinking,
                   !model.conversationHistoryVisible || model.conversationTaskID != nil else { return false }
             target = model.commandAttachmentTarget
         } else {
             let task: SideTask?
-            if window === panel, let feedback = model.feedback, feedback.kind == .information,
+            if paste, window === panel, let feedback = model.feedback, feedback.kind == .information,
                feedback.id == model.focusedFeedbackID, let id = feedback.taskID {
                 guard !event.isARepeat, model.handleAttachmentPaste(from: board, to: id) else { return false }
                 model.openTaskConversation(id)
@@ -175,8 +254,36 @@ extension AppDelegate {
             }
             guard let task, task.acceptsAttachments else { return false }
             target = task.id
+            if !paste {
+                guard !(window.firstResponder is NSTextView),model.canMoveFiles(task.id),
+                      task.attachmentCollection==true || model.attachmentSelection?.owner==task.id else { return false }
+                let id=task.id
+                if key=="z", flags == .command || flags == [.command,.shift] {
+                    return model.undoTransfer(id,redo:flags.contains(.shift))
+                }
+                if flags == .command && key=="a" {
+                    model.attachmentSelection=AttachmentBatch(owner:id,items:model.attachments(for:id))
+                    return true
+                }
+                guard let selection=model.attachmentSelection, selection.owner==id, selection.valid(in:model) else { return false }
+                if event.keyCode==53 { model.attachmentSelection=nil; model.cutBatch=nil; return true }
+                if event.keyCode==51 && flags.isEmpty { model.removeSelection(selection); return true }
+                if flags == .command && (key=="c" || key=="x") { return model.writeBatch(selection,to:board,cut:key=="x") }
+                if flags == .option && [123,124,125,126].contains(event.keyCode) {
+                    let all=model.attachments(for:id)
+                    let others=all.filter { !selection.items.contains($0) }
+                    let first=all.firstIndex(of:selection.items[0]) ?? 0
+                    let position=max(0,first+([123,126].contains(event.keyCode) ? -1 : 1))
+                    do {
+                        try model.moveBatch(selection,to:id,before:position<others.count ? others[position].id : nil)
+                        model.attachmentSelection=selection
+                    } catch { model.attachmentIssue=(id,error.localizedDescription) }
+                    return true
+                }
+                return false
+            }
         }
-        return !event.isARepeat && model.handleAttachmentPaste(from:board, to:target, in:window === commandPanel ? nil : window)
+        return model.handleAttachmentPaste(from:board, to:target, in:window === commandPanel ? nil : window)
     }
 }
 
@@ -236,20 +343,138 @@ final class AttachmentPicker: NSObject {
     }
 }
 
-private struct FileDrop: ViewModifier {
+private struct DropCoordinates: NSViewRepresentable {
+    final class Anchor {
+        weak var view:NSView?
+        var binding:CardObjects.Binding?
+        var original:[LocalAttachment]?
+        var metadata=[[String:Any]]()
+        var revision:Int?
+        var selected:UUID?
+        var token:UUID?
+    }
+    final class Plane:NSView {
+        override var isFlipped:Bool { true }
+        override func hitTest(_ point:NSPoint) -> NSView? { nil }
+    }
+    let anchor:Anchor
+    func makeNSView(context:Context) -> Plane { Plane() }
+    func updateNSView(_ nsView:Plane,context:Context) { anchor.view = nsView }
+}
+
+private struct TileFrames:PreferenceKey {
+    static let defaultValue=[UUID:CGRect]()
+    static func reduce(value:inout [UUID:CGRect],nextValue:()->[UUID:CGRect]) { value.merge(nextValue()){ _,new in new } }
+}
+
+private struct FileDrop: ViewModifier, DropDelegate {
     @ObservedObject var model: AppModel
     let target: UUID?
     var inCard = false
+    var composer = false
     @State private var hovering = false
+    @State private var frames = [UUID:CGRect]()
+    @State private var insertion:UUID?
+    @State private var anchor = DropCoordinates.Anchor()
+    private var owner:UUID { target ?? AppModel.globalAttachmentDraft }
+    private var web: CardObjectView? { inCard ? target.flatMap { model.fileReceiver($0,in:anchor.view?.window) } : nil }
+
+    private func hit(_ point:CGPoint) -> UUID? {
+        guard !inCard else { return nil }
+        return frames.first { $0.value.contains(point) }?.key
+    }
+
+    private func position(_ point:CGPoint,in web:CardObjectView) -> [CGFloat]? {
+        guard let view=anchor.view else { return nil }
+        let p=web.convert(point,from:view)
+        guard web.visibleRect.contains(p) else { return nil }
+        return [p.x/web.pageZoom,(web.isFlipped ? p.y : web.bounds.height-p.y)/web.pageZoom]
+    }
+
+    func validateDrop(info:DropInfo) -> Bool {
+        info.hasItemsConforming(to:CardExchange.accepted) && model.draggingTaskID==nil && (!composer || !model.commandThinking)
+    }
+
+    func dropEntered(info:DropInfo) {
+        hovering=true
+        anchor.original=model.attachments(for:target,includingHistory:true)
+        anchor.selected=model.work.view(owner)?.selected
+        anchor.revision=anchor.selected.flatMap { model.work.artifact($0)?.revision }
+        anchor.binding=web?.objects.binding()
+        anchor.metadata=CardExchange.dragMetadata(NSPasteboard(name:.drag))
+        anchor.token=UUID()
+        model.finishSpring(owner,accept:false,inside:true)
+    }
+
+    func dropUpdated(info:DropInfo) -> DropProposal? {
+        let next=hit(info.location)
+        if next != insertion { insertion=next }
+        if let web, let point=position(info.location,in:web) {
+            web.objects.previewDrop(point,metadata:anchor.metadata)
+        }
+        return DropProposal(operation:.copy)
+    }
+
+    func dropExited(info:DropInfo) {
+        hovering=false
+        insertion=nil
+        web?.objects.previewDrop(nil)
+        model.finishSpring(owner,accept:false)
+    }
+
+    func performDrop(info:DropInfo) -> Bool {
+        hovering=false
+        insertion=nil
+        let providers=info.itemProviders(for:CardExchange.accepted)
+        guard !providers.isEmpty, let view=anchor.view, let window=view.window else { return false }
+        let location=view.convert(info.location,to:nil), before=hit(info.location)
+        let selected=anchor.selected, revision=anchor.revision, original=anchor.original
+        let binding=anchor.binding, token=anchor.token
+        let expected=web
+        let point=expected.flatMap { position(info.location,in:$0) }
+        let lease=expected?.objects.freezeDrop(point)
+        model.finishSpring(owner,accept:true)
+        Task { @MainActor [weak view,weak window] in
+            do {
+                let pick=await lease?.value
+                var inputs=[AttachmentStore.Input]()
+                for provider in providers { inputs.append(try await CardExchange.read(provider)) }
+                guard let view,let window,view.window === window, anchor.view===view, window.isVisible,
+                      !view.isHiddenOrHasHiddenAncestor,anchor.token==token,
+                      original==model.attachments(for:target,includingHistory:true),
+                      selected==model.work.view(owner)?.selected, revision==selected.flatMap({model.work.artifact($0)?.revision}),
+                      binding?.current() != false, web===expected, pick != -1 else { throw PipelineFailure.targetUnavailable }
+                _=model.handleInputDrop(inputs,to:target,inCard:inCard,at:location,in:window,before:before,
+                                        reorder:!inCard && !composer,composer:composer,pick:pick)
+            } catch {
+                if anchor.token==token { model.attachmentIssue=(target,error.localizedDescription) }
+            }
+        }
+        return true
+    }
+
     func body(content: Content) -> some View {
+        let canPick = !inCard && model.pendingTransfer.map { transfer in
+            transfer.link==nil && (!transfer.moving || model.canMoveFiles(owner)) && (transfer.source != owner || transfer.moving)
+        } == true
         content.contentShape(Rectangle())
-            .dropDestination(for: URL.self) { urls, _ in
-                model.handleAttachmentDrop(urls, to: target, inCard:inCard)
-            } isTargeted: { hovering = $0 }
+            .background { DropCoordinates(anchor:anchor) }
+            .coordinateSpace(name:owner)
+            .onPreferenceChange(TileFrames.self) { frames=$0 }
+            .onDrop(of:CardExchange.accepted,delegate:self)
             .overlay {
-                if hovering {
-                    RoundedRectangle(cornerRadius: 12).strokeBorder(model.accent, lineWidth: 1.5)
+                if (hovering && web==nil) || canPick {
+                    RoundedRectangle(cornerRadius:12).strokeBorder(model.accent,lineWidth:1.5)
                         .padding(4).allowsHitTesting(false)
+                    if let insertion,let rect=frames[insertion] {
+                        Capsule().fill(model.accent).frame(width:3,height:rect.height).position(x:rect.minX-3,y:rect.midY)
+                            .allowsHitTesting(false)
+                    }
+                }
+                if canPick {
+                    Color.clear.contentShape(Rectangle()).onTapGesture { point in
+                        model.placeHandoff(to:target,before:hit(point),composer:composer,in:anchor.view?.window)
+                    }.accessibilityLabel(model.userText("放到这里","Place here"))
                 }
             }
     }
@@ -285,9 +510,22 @@ struct DraftAttachments: View {
     }
 }
 
+private struct SpringDestination:DropDelegate {
+    let model:AppModel
+    let id:UUID
+    func validateDrop(info:DropInfo) -> Bool { model.draggingTaskID==nil && info.hasItemsConforming(to:CardExchange.accepted) }
+    func dropEntered(info:DropInfo) { model.startSpring(id) }
+    func dropExited(info:DropInfo) { model.finishSpring(id,accept:false) }
+    func performDrop(info:DropInfo) -> Bool { model.finishSpring(id,accept:false); return false }
+}
+
 extension View {
-    @ViewBuilder func acceptsFileDrop(_ model: AppModel, target: UUID?, enabled: Bool = true) -> some View {
-        if enabled { modifier(FileDrop(model: model, target: target)) }
+    @ViewBuilder func springDestination(_ model:AppModel,task:SideTask) -> some View {
+        if task.acceptsAttachments { onDrop(of:CardExchange.accepted,delegate:SpringDestination(model:model,id:task.id)) }
+        else { self }
+    }
+    @ViewBuilder func acceptsFileDrop(_ model: AppModel, target: UUID?, enabled: Bool = true, composer:Bool=false) -> some View {
+        if enabled { modifier(FileDrop(model: model, target: target, composer:composer)) }
         else { self }
     }
 
@@ -378,7 +616,7 @@ private struct CardAttachments: ViewModifier {
                                 .frame(maxWidth: .infinity).frame(height: 44)
                                 .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9))
                         }.buttonStyle(.plain).padding(.horizontal, 12).frame(height: 60)
-                    } else if !inlineImages {
+                    } else if !inlineImages && task?.usesProjectFiles != true {
                         AttachmentStrip(model: model, target: id) { selected = $0 }
                     }
                 }
@@ -550,7 +788,18 @@ private struct AttachmentTile: View {
     private var language: CommandBarLanguage { model.settings.commandBarLanguage }
 
     var body: some View {
-        Button(action: select) {
+        let owner=target ?? AppModel.globalAttachmentDraft
+        let batch=model.attachmentBatch(item,from:owner)
+        let chosen = model.attachmentSelection?.owner==owner && model.attachmentSelection?.items.contains(item)==true
+        Button {
+            let modifiers=NSEvent.modifierFlags
+            if modifiers.contains(.command) || modifiers.contains(.shift) {
+                model.selectAttachment(item,owner:owner,extend:modifiers.contains(.shift))
+            } else {
+                model.attachmentSelection=nil
+                select()
+            }
+        } label: {
             ZStack {
                 RoundedRectangle(cornerRadius: radius).fill(.primary.opacity(hovering ? 0.085 : 0.045))
                 if let thumb {
@@ -566,6 +815,13 @@ private struct AttachmentTile: View {
             }.clipShape(RoundedRectangle(cornerRadius: radius)).contentShape(Rectangle())
         }
         .buttonStyle(.plain).help(item.name).accessibilityLabel(item.name).accessibilityIdentifier("attachment-preview")
+        .background { GeometryReader { proxy in
+            Color.clear.preference(key:TileFrames.self,value:[item.id:proxy.frame(in:.named(owner))])
+        } }
+        .overlay {
+            if chosen { RoundedRectangle(cornerRadius:radius).strokeBorder(model.accent,lineWidth:2).allowsHitTesting(false) }
+        }
+        .accessibilityAddTraits(chosen ? .isSelected : [])
         .onDrag { model.dragAttachment(item, from: target) }
         .overlay(alignment: .topTrailing) {
             if hovering && compact {
@@ -577,8 +833,15 @@ private struct AttachmentTile: View {
         }
         .onHover { hovering = $0 }
         .contextMenu {
-            Button(language.text("复制", "Copy")) { model.copyAttachment(item, to: .general, target: target) }
-            Button(language.text("移除", "Remove"), role: .destructive) { model.removeAttachment(item, from: target) }
+            Button(language.text("复制", "Copy")) { model.writeBatch(batch,to:.general) }
+            Button(language.text("发送到…","Send to…")) { model.startBatch(batch,move:false) }
+            if model.canMoveFiles(owner) {
+                Button(language.text("移动到…","Move to…")) { model.startBatch(batch,move:true) }
+            }
+            Button(language.text("移除", "Remove"), role: .destructive) {
+                if model.canMoveFiles(owner) { model.removeSelection(batch) }
+                else { model.removeAttachment(item,from:target) }
+            }
         }
         .task(id: item.id) {
             guard item.isImage, let url = try? model.attachmentURL(item) else { return }
@@ -591,7 +854,14 @@ private struct AttachmentTile: View {
 }
 
 nonisolated func attachmentImage(_ url: URL, pixels: Int) -> CGImage? {
-    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+    if url.pathExtension.lowercased() == "svg" {
+        guard let data = try? Data(contentsOf:url,options:.mappedIfSafe) else { return nil }
+        return WorkflowOutput.vectorImage(data,fitting:CGSize(width:pixels,height:pixels))
+    }
+    guard let source = CGImageSourceCreateWithURL(url as CFURL,nil) else {
+        guard let data=try? Data(contentsOf:url,options:.mappedIfSafe) else { return nil }
+        return WorkflowOutput.vectorImage(data,fitting:CGSize(width:pixels,height:pixels))
+    }
     return CGImageSourceCreateThumbnailAtIndex(source, 0, [
         kCGImageSourceCreateThumbnailFromImageAlways: true,
         kCGImageSourceCreateThumbnailWithTransform: true,

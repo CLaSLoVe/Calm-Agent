@@ -46,7 +46,7 @@ final class LocalProgram {
         Deliver verified files from the current Python workspace together on a new local file card. Supply a recognizable title and 1–16 root filenames, up to 32 MiB total. Only for a requested file deliverable, never as a substitute for interactive tools or edits to an existing object. Supply setup (Python imports and parsing) and checks for every required property. A fresh read-only interpreter opens the actual output files as a dict files mapping each filename to bytes. Parse those bytes in setup (e.g. io.BytesIO(files['name'])). Each expression must test the parsed data and return True. Describe the exact tested condition in requirement, including requested quantities and values, without private data. The reviewer receives those descriptions only. Set complete:false to deliver these files as part of a longer task.
         """, ["title":["type":"string","minLength":1,"maxLength":60],
               "complete":["type":"boolean","description":"True only when the verified files fulfill the entire request."],
-              "files":["type":"array","minItems":1,"maxItems":16,"items":["type":"string","maxLength":200]] as [String:Any],
+              "files":["type":"array","minItems":1,"maxItems":16,"items":["type":"string","maxLength":255]] as [String:Any],
               "setup":["type":"string","maxLength":8192],
               "checks":checkSchema],
         required:["title","files","setup","checks"])
@@ -298,10 +298,12 @@ final class LocalProgram {
         }
         var directory = stat()
         guard lstat(work.path,&directory) == 0, directory.st_mode & S_IFMT == S_IFDIR else { throw CocoaError(.fileReadNoPermission) }
+        // On case-insensitive volumes two distinct strings can name one output.
+        struct FileID: Hashable { let device:dev_t; let inode:ino_t }
+        var seen = Set<FileID>()
         var total = 0
         return try names.map { name in
-            guard !name.isEmpty, !name.hasPrefix("."), !name.contains("/"), !name.contains("\\"),
-                  !name.contains(":"), name.rangeOfCharacter(from:.controlCharacters) == nil else {
+            guard WorkFile.safeLeaf(name) else {
                 throw ToolArgumentError(path:"$.files",issue:"Choose plain filenames in the workspace root.")
             }
             let file = work.appendingPathComponent(name,isDirectory:false)
@@ -309,6 +311,9 @@ final class LocalProgram {
             guard lstat(file.path,&info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
                   info.st_size > 0, info.st_size <= 33554432 - total else {
                 throw ToolArgumentError(path:"$.files",issue:"Check each nonempty regular file and the 32 MiB total limit.")
+            }
+            guard seen.insert(FileID(device:info.st_dev,inode:info.st_ino)).inserted else {
+                throw ToolArgumentError(path:"$.files",issue:"Two names refer to the same file. Supply a distinct workspace file for each output.")
             }
             total += Int(info.st_size)
             return file
@@ -436,14 +441,13 @@ extension AgentController {
               !executionLedger.hasUnconfirmed,
               !requestIntent.requiresFreshData || freshSourceLoaded,
               run.localFiles.isEmpty || workspace.usedAttachments else { throw PipelineFailure.targetUnavailable }
+        try ToolExecutionScope.current?.validateFileNames(names)
         _ = try await workspace.readback(names,setup:setup,checks:checks,values:workspace.usedAttachments ? ["names":run.localFiles.map(\.name)] : [:])
         guard revision == steeringRevision, workspace === localProgram else { throw CancellationError() }
         let files = try workspace.outputs(names)
         try Task.checkCancellation()
         guard revision == steeringRevision, workspace === localProgram, workspace.passed,
               let request = model.activeRequest, interfaceTicket.map(model.accepts) ?? true else { throw CancellationError() }
-        let result = try installFileView(title:title,design:nil,files:files,request:request,localOnly:workspace.localOnly)
-        publishedFiles[activeTaskID,default:[]].append(contentsOf:names)
-        return result
+        return try installFileView(title:title,design:nil,files:files,request:request,localOnly:workspace.localOnly)
     }
 }

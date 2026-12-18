@@ -10,7 +10,7 @@ import Foundation
     static func resolve(_ rules:[String:String], python:Bool, fetch:Fetch = download) async throws -> [ProgramDependency] {
         guard let file = Bundle.main.url(forResource:"PackageResolver",withExtension:"txt"),
               !rules.isEmpty, rules.allSatisfy({ valid($0.key) && $0.value.utf8.count <= 120 }) else {
-            throw ToolArgumentError(path:"$.dependencies",issue:"Supply public registry package names and compatible versions.")
+            throw ToolArgumentError(path:"$.dependencies",issue:"Supply public registry package names and compatible versions.",reasonCode:"invalid_registry_requirement")
         }
         let code = try String(contentsOf:file,encoding:.utf8)
         var records = [String:Any]()
@@ -26,7 +26,7 @@ import Foundation
             let worker = try LocalProgram()
             _ = try await worker.run(code:code,attachments:[input])
             guard worker.passed, let result = try JSONSerialization.jsonObject(with:Data(contentsOf:worker.outputs(["resolution.json"])[0])) as? [String:Any] else {
-                throw ToolArgumentError(path:"$.dependencies",issue:"The bundled resolver could not parse the package requirements or registry metadata.")
+                throw ToolArgumentError(path:"$.dependencies",issue:"The bundled resolver could not parse the package requirements or registry metadata.",reasonCode:"dependency_resolution_failed")
             }
             if let need = result["need"] as? [String], need.count == 2, valid(need[0]), need[1].wholeMatch(of:/[a-zA-Z0-9.+!_-]*/) != nil {
                 let name = need[0], version = need[1], key = name + "@" + version
@@ -40,7 +40,7 @@ import Foundation
                 continue
             }
             guard let rows = result["locks"] as? [[String:String]], !rows.isEmpty else {
-                throw ToolArgumentError(path:"$.dependencies",issue:"No compatible binary or common set of versions. Use pure or macOS wheels, or single-file CommonJS packages.")
+                throw ToolArgumentError(path:"$.dependencies",issue:"No compatible binary or common set of versions. Use pure or macOS wheels, or single-file CommonJS packages.",reasonCode:"no_compatible_dependency")
             }
             var locks = [ProgramDependency]()
             for row in rows {
@@ -71,14 +71,19 @@ extension RequestObservations {
         guard let entries = raw as? [[String:Any]], entries.contains(where: { $0["name"] != nil }) else {
             return try dependencies(raw)
         }
+        return try await PackageResolution.resolve(Self.packageRequirements(entries),python:python)
+    }
+
+    static func packageRequirements(_ entries:[[String:Any]]) throws -> [String:String] {
         var rules = [String:String]()
         for entry in entries {
-            guard let name = entry["name"] as? String, let constraint = entry["constraint"] as? String,
-                  rules[name] == nil, entry.count == 2 else {
-                throw ToolArgumentError(path:"$.dependencies",issue:"Provide distinct name/constraint pairs or use an exact lock list.")
+            guard let name = entry["name"] as? String, rules[name] == nil,
+                  entry.keys.allSatisfy({ $0 == "name" || $0 == "constraint" }),
+                  entry["constraint"] == nil || entry["constraint"] is String || entry["constraint"] is NSNull else {
+                throw ToolArgumentError(path:"$.dependencies",issue:"Use distinct names with optional constraints or an exact lock list.",reasonCode:"invalid_dependency_list")
             }
-            rules[name] = constraint
+            rules[name] = entry["constraint"] as? String ?? ""
         }
-        return try await PackageResolution.resolve(rules,python:python)
+        return rules
     }
 }

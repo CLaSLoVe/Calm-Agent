@@ -428,6 +428,11 @@ extension AppModel {
     }
 
     func forgetLibraryCard(_ id: UUID) {
+        measuredProjects[id] = nil
+        if attachedCardSizes.removeValue(forKey: id) != nil { AttachedCardSize.save(attachedCardSizes, in: preferences) }
+        if edgeCardChoices.removeValue(forKey: id.uuidString) != nil {
+            preferences.set(edgeCardChoices, forKey: "capsule.edgeCards")
+        }
         if let url = libraryPreviewURL(id) { try? FileManager.default.removeItem(at: url) }
         libraryMetadata[id] = nil
         saveLibraryMetadata()

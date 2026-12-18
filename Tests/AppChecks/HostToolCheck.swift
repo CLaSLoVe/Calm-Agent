@@ -9,6 +9,10 @@ import SwiftUI
         guard CommandLine.arguments.contains("--background-checks"), !CommandLine.arguments.contains("--allow-live-services"),
               NSApp.activationPolicy() == .prohibited else { exit(2) }
         var checks = [String](), failures = [String]()
+        for selected in [false,true] {
+            do { try await LocalProgramCheck.fileDelivery(&checks,chosenFolder:selected) }
+            catch { failures.append(error.localizedDescription) }
+        }
         func verify(_ ok:Bool,_ label:String) throws {
             guard ok else { throw AppError.message(label) }
             checks.append(label)
@@ -25,6 +29,14 @@ import SwiftUI
         }
         await exercise("object conversation") { try await CardObjectCheck.conversation($0,verify) }
         await exercise("image object") { try await CardObjectCheck.image($0,verify) }
+        await exercise("collection exchange") { try await CardExchangeCheck.collections($0,verify) }
+        await exercise("vector ports") { try await CardExchangeCheck.vectorPorts($0,verify) }
+        await exercise("related lists") { try await CardExchangeCheck.lists($0,verify) }
+        await exercise("program exchange") { try await CardExchangeCheck.programs($0,verify) }
+        await exercise("direct file input") { try await CardObjectCheck.directInput($0,verify) }
+        await exercise("local projections") { try await CardObjectCheck.projections($0,verify) }
+        await exercise("region check") { _ in try await CardObjectCheck.regionProbe(verify) }
+        await exercise("editable results") { try await CardObjectCheck.editableResults($0,verify) }
         await exercise("file object") { try await CardObjectCheck.files($0,verify) }
         await exercise("list object") { try await CardObjectCheck.list($0,verify) }
         await exercise("shared result") { try await CardObjectCheck.results($0,verify) }

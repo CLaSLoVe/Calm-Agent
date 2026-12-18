@@ -451,7 +451,7 @@ enum GenerativeLatencyCheck {
         image.lockFocus()
         for (_, layer, rect) in layers {
             // Respect the native panel's alpha mask when a webpage paints to its edges.
-            let clipped = window.delegate is FloatingTaskWindows
+            let clipped = window.delegate is FloatingTaskWindows || (window.delegate as? AppDelegate)?.model.docked == true
             layer.draw(in: rect, from: .zero, operation: clipped ? .sourceAtop : .sourceOver, fraction: 1)
         }
         image.unlockFocus()

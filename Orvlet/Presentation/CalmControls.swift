@@ -17,9 +17,7 @@ struct CalmMediaControl: View {
                 .accessibilityLabel(
                     "Open " + task.title)
             Button {
-                model.presentationMemory.used(task, in: .capsule)
-                model.taskRanking.record(task.id, .control)
-                model.controlMedia(task.id, operation: "toggle")
+                model.toggleCapsuleMedia(task)
             } label: {
                 Image(systemName: task.playing ? "pause.fill" : "play.fill")
                     .font(.system(size: 9, weight: .semibold)).frame(width: 24, height: 28)
@@ -84,7 +82,7 @@ struct TimerEntryQuickControl: View {
     }
 }
 
-private struct CapsuleActionButton: View {
+struct CapsuleActionButton: View {
     @ObservedObject var model: AppModel
     let task: SideTask
     let action: CapsuleAction
@@ -242,10 +240,13 @@ struct CalmTaskControl: View {
                     Button {
                         model.openTaskConversation(task.id)
                     } label: {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(task.title).font(.system(size: 10, weight: .medium)).lineLimit(1)
-                            Text(task.status).font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
-                        }.frame(width: 78, height: 28, alignment: .leading)
+                        HStack(spacing: 6) {
+                            TaskActivityGlyph(model: model, task: task)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(task.title).font(.system(size: 10, weight: .medium)).lineLimit(1)
+                                Text(task.status).font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
+                            }.frame(width: 52, alignment: .leading)
+                        }.frame(width: 78, height: 28)
                     }.buttonStyle(TaskCardButtonStyle(model: model, id: task.id)).help(label)
                     Button {
                         model.closeTaskTool(task.id)
@@ -282,11 +283,15 @@ struct CalmTaskControl: View {
                     task.title + ", " + label)
             } else if task.reading != nil || task.scratchpad != nil || task.attachmentCollection == true {
                 Button { model.toggleTaskPresentation(task.id) } label: {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(task.title).font(.system(size: 11, weight: .medium)).truncationMode(.middle)
-                        Text(task.attachmentCollection == true ? model.attachmentCountLabel(task.id) : task.status)
-                            .font(.system(size: 9)).foregroundStyle(.secondary)
-                    }.lineLimit(1).frame(width: 108, height: 28, alignment: .leading)
+                    HStack(spacing: 6) {
+                        TaskActivityGlyph(model: model, task: task)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(model.libraryMetadata[task.id]?.name ?? task.title)
+                                .font(.system(size: 11, weight: .medium)).truncationMode(.middle)
+                            let status = task.attachmentCollection == true ? model.attachmentCountLabel(task.id) : task.status
+                            if !status.isEmpty { Text(status).font(.system(size: 9)).foregroundStyle(.secondary) }
+                        }.lineLimit(1).frame(width: 82, height: 28, alignment: .leading)
+                    }.frame(width: 108, height: 28)
                 }.buttonStyle(TaskCardButtonStyle(model: model, id: task.id, opensTask: true))
             } else if let activity = model.projectActivities[task.id] {
                 ProjectActivityControl(model:model, task:task, signal:activity)
@@ -296,16 +301,17 @@ struct CalmTaskControl: View {
                         markup: task.presentation, compact: true, state: task.state,
                         allowedActions: task.allowedActions,
                         appearance: model.settings.appearance, accent: model.settings.theme.hex,
-                        reduceMotion: model.motionReduced, compactHasGlyph: shortcut == nil || task.isMediaTask, action: { _, _ in }
+                        reduceMotion: model.motionReduced, action: { _, _ in }
                     )
                     .frame(width: task.isMediaTask ? 78 : shortcut?.textWidth ?? 108, height: 28)
                     .overlay(alignment: .leading) {
-                        if shortcut == nil || task.isMediaTask { TaskActivityGlyph(model: model, task: task).allowsHitTesting(false) }
+                        TaskActivityGlyph(model: model, task: task, symbol: task.isMediaTask ? "waveform" : nil)
+                            .allowsHitTesting(false)
                     }
                     .overlay {
                         WindowDragArea(
                             onClick: { model.toggleTaskPresentation(task.id) },
-                            onDoubleClick: { model.openTaskFromDoubleClick(task.id) },
+                            onDoubleClick: model.capsuleDoubleClick(task.id),
                             delaySingleClick: model.taskClickWillCollapse(task.id),
                             onOutsideDrop: model.outsideDropHandler(for: task.id), taskID: task.id,
                             taskPreview: model.dragAppearance(task.id),
@@ -314,9 +320,7 @@ struct CalmTaskControl: View {
                     .accessibilityLabel(task.title)
                     if task.isMediaTask {
                         Button {
-                            model.presentationMemory.used(task, in: .capsule)
-                            model.taskRanking.record(task.id, .control)
-                            model.controlMedia(task.id, operation: "toggle")
+                            model.toggleCapsuleMedia(task)
                         } label: {
                             Image(systemName: task.playing ? "pause.fill" : "play.fill")
                             .font(.system(size: 9, weight: .semibold)).frame(width: 24, height: 28)
@@ -327,7 +331,7 @@ struct CalmTaskControl: View {
                             .buttonStyle(TaskCardButtonStyle(model: model, id: task.id))
                     }
                 }.frame(width: 108, height: 28)
-            } else if model.quickMediaTasks.contains(where: { $0.id == task.id }) {
+            } else if task.isMediaTask && !model.externalBrowser {
                 CalmMediaControl(model: model, task: task)
             } else if let markup = task.markup ?? task.plan?.markup, !markup.compactHTML.isEmpty {
                 HTMLCardView(
@@ -340,7 +344,7 @@ struct CalmTaskControl: View {
                 .overlay {
                     WindowDragArea(
                         onClick: { model.toggleTaskPresentation(task.id) },
-                        onDoubleClick: { model.openTaskFromDoubleClick(task.id) },
+                        onDoubleClick: model.capsuleDoubleClick(task.id),
                         delaySingleClick: model.taskClickWillCollapse(task.id),
                         onOutsideDrop: model.outsideDropHandler(for: task.id),
                         taskID: task.id, taskPreview: model.dragAppearance(task.id),
@@ -364,13 +368,13 @@ struct CalmTaskControl: View {
             .background {
                 RoundedRectangle(cornerRadius: 10).fill(
                     scheme == .dark
-                        ? Color.white.opacity(hovering ? 0.10 : 0.055) : Color.white.opacity(hovering ? 0.98 : 0.76)
+                        ? Color.white.opacity(hovering ? 0.13 : 0.065) : Color.white.opacity(hovering ? 1 : 0.91)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 10).strokeBorder(
                         scheme == .dark ? Color.white.opacity(0.06) : Color.white.opacity(0.95), lineWidth: 0.5)
                 )
-                .shadow(color: Color.black.opacity(scheme == .dark ? 0.08 : 0.035), radius: 2, y: 1)
+                .shadow(color: Color.black.opacity(scheme == .dark ? 0.11 : 0.075), radius: 4, y: 2)
                 .animation(CalmMotion.response(reduced: model.motionReduced), value: hovering)
             }
             .overlay {
@@ -389,6 +393,7 @@ struct CalmTaskControl: View {
                 }
             }
             .background { ProjectSurface(model:model,id:task.id,capsule:true) }
+            .springDestination(model,task:task)
             .background { TaskDragSourceMarker(id: task.id) { model.reorderCapsule(task.id, dropPoint: $0) } }
             .opacity(model.draggingTaskID == task.id ? 0 : 1)
             .onHover { hovering = $0 }
@@ -402,85 +407,60 @@ struct CalmTaskControl: View {
 
 struct CalmStrip: View {
     @ObservedObject var model: AppModel
-    @Environment(\.colorScheme) private var scheme
+    @State private var gripHovered = false
+
     var body: some View {
-        let layout = model.settings.compactLayout == .vertical
-            ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 6))
-        layout {
-            compactToolbar
-            tasks
+        let layout = model.floatingStrip
+        let tasks = model.ambientTasks
+        ZStack(alignment: .topLeading) {
+            grip(vertical: layout.vertical)
+                .frame(width: layout.grip.width, height: layout.grip.height)
+                .calmOpacity(model.stackDimmed ? 0 : 1, reduced: model.motionReduced)
+                .allowsHitTesting(!model.stackDimmed)
+            ForEach(Array(tasks.enumerated()), id: \.element.id) { index, task in
+                let slot = layout.row(index)
+                CalmTaskControl(model: model, task: task)
+                    .modifier(StripSourceBounds(task: task.id))
+                    .offset(x: slot.minX, y: slot.minY)
+                    .transition(.opacity)
+            }
+            toolbar
+                .frame(width: layout.toolbar.width, height: layout.toolbar.height)
+                .modifier(StripSourceBounds(task: nil, visible: !model.stackDimmed))
+                .calmOpacity(model.stackDimmed ? 0 : 1, reduced: model.motionReduced)
+                .allowsHitTesting(!model.stackDimmed)
+                .accessibilityHidden(model.stackDimmed)
+                .offset(x: layout.toolbar.minX, y: layout.toolbar.minY)
         }
-        .animation(CalmMotion.layout(reduced: model.motionReduced), value: model.ambientTasks.map(\.id))
-        .frame(width: model.fullCompactSize.width, height: model.fullCompactSize.height)
+        .animation(CalmMotion.layout(reduced: model.motionReduced), value: tasks.map(\.id))
+        .frame(width: layout.size.width, height: layout.size.height, alignment: .topLeading)
         .coordinateSpace(name: "compactStrip")
         .id(model.settings.compactLayout)
         .onPreferenceChange(StripSourceBounds.Frames.self) { model.compactSourceFrames = $0 }
         .background { WindowDragArea() }
         .contextMenu {
-            Button("Settings…") { model.onSettings?() }
-            Button("Hide strip") { model.hide() }
+            Button(model.userText("任务", "Tasks")) { model.taskShelfVisible.toggle() }
+            Button(model.userText("隐藏胶囊", "Hide strip")) { model.hide() }
         }
-    }
-    private var tasks: some View {
-        ForEach(model.ambientTasks) { task in
-            CalmTaskControl(model: model, task: task).modifier(StripSourceBounds(task: task.id))
-                .transition(.opacity)
-        }
-    }
-
-    private var compactToolbar: some View {
-        toolbar.frame(width: model.settings.compactLayout == .vertical ? 120 : 84, height: 28)
-            .modifier(StripSourceBounds(task: nil, visible: !model.stackDimmed))
-            .calmOpacity(model.stackDimmed ? 0 : 1, reduced: model.motionReduced)
-            .allowsHitTesting(!model.stackDimmed)
-            .accessibilityHidden(model.stackDimmed)
     }
 
     var toolbar: some View {
+        HStack(spacing: 0) {
+            ForEach(CapsuleTool.allCases, id: \.self) { tool in
+                if tool != .library { Spacer(minLength: 0) }
+                CapsuleToolbarButton(model: model, tool: tool)
+            }
+        }
+    }
+
+    private func grip(vertical: Bool) -> some View {
         ZStack {
-            Text(model.settings.compactLayout == .vertical ? "Ferrila" : "")
-                .font(.system(size: 9, weight: .semibold, design: .rounded)).tracking(0.5)
-                .foregroundStyle(CalmVisualStyle.tint(model.accent, scheme: scheme).opacity(0.8))
-                .overlay { WindowDragArea() }
-                .calmOpacity(model.showsRequestProgress ? 0 : 1, reduced: model.motionReduced)
-                .accessibilityHidden(model.showsRequestProgress)
-            HStack {
-                Button {
-                    model.taskShelfVisible.toggle()
-                } label: {
-                    Image(systemName: "square.stack.3d.up").font(.system(size: 11, weight: .medium)).frame(
-                        width: 28, height: 26
-                    )
-                    .overlay(alignment: .topLeading) {
-                        if model.hasUnreadReply {
-                            Circle().fill(CalmVisualStyle.tint(model.accent, scheme: scheme))
-                                .frame(width: 4, height: 4).padding(2)
-                        }
-                    }
-                    .overlay(alignment: .topTrailing) {
-                        if model.overflowTaskCount > 0 {
-                            Text(model.overflowTaskCount > 9 ? "9+" : "\(model.overflowTaskCount)")
-                                .font(.system(size: 7, weight: .semibold, design: .rounded)).monospacedDigit()
-                                .padding(.horizontal, 2).frame(minWidth: 10).frame(height: 10)
-                                .background(
-                                    scheme == .dark
-                                        ? Color(red: 0.23, green: 0.22, blue: 0.29)
-                                        : Color(red: 0.88, green: 0.87, blue: 0.94), in: Capsule())
-                        }
-                    }
-                }.buttonStyle(WindowDragButtonStyle()).help(model.userText("任务", "Tasks"))
-                    .accessibilityLabel(model.userText("任务", "Tasks")).accessibilityIdentifier("capsule-tasks")
-                Spacer(minLength: 4)
-                Button {
-                    model.openNewTask()
-                } label: {
-                    Image(systemName: "plus").font(.system(size: 11, weight: .medium)).frame(width: 28, height: 26)
-                        .background(model.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
-                }.buttonStyle(WindowDragButtonStyle()).help(model.userText("新建任务","New task"))
-                    .accessibilityLabel(model.userText("新建任务","New task")).accessibilityIdentifier("capsule-new-task")
-                    .disabled(model.commandThinking)
-            }.foregroundStyle(CalmVisualStyle.tint(model.accent, scheme: scheme))
-            if !model.compactRailTucked { RequestProgress(model: model) }
+            Capsule().fill(.secondary.opacity(gripHovered ? 0.85 : 0.45))
+                .frame(width: vertical ? 26 : 3, height: vertical ? 3 : 22)
+                .animation(CalmMotion.response(reduced: model.motionReduced), value: gripHovered)
+                .opacity(model.showsRequestProgress ? 0 : 1)
+            WindowDragArea().onHover { gripHovered = $0 }
+            if !model.compactRailTucked { RequestProgress(model: model, compact: true) }
         }
     }
 }
@@ -500,11 +480,23 @@ struct PinnedTasksButton: View {
             .buttonStyle(WindowDragButtonStyle()).foregroundStyle(.secondary)
             .help(model.userText("任务", "Tasks"))
             .accessibilityLabel(model.userText("任务", "Tasks"))
+            .accessibilityIdentifier("capsule-tasks")
         }
     }
 }
 
 extension AppModel {
+    func capsuleDoubleClick(_ id: UUID) -> (() -> Void)? {
+        guard libraryHasOriginal(id) else { return nil }
+        return { [weak self] in self?.openTaskFromDoubleClick(id) }
+    }
+
+    func toggleCapsuleMedia(_ task: SideTask) {
+        presentationMemory.used(task, in: .capsule)
+        taskRanking.record(task.id, .control)
+        controlMedia(task.id, operation: "toggle")
+    }
+
     func compactSourceFrame(for task: SideTask?) -> CGRect? {
         let anchor = task?.kind == .timer ? timerTool?.id : task?.id
         return compactSourceFrames[anchor] ?? compactSourceFrames[nil]
@@ -688,7 +680,6 @@ extension AppModel {
         ambientTasks.filter { task in quickMediaTasks.contains(where: { $0.id == task.id }) }
     }
     var microTimerTasks: [SideTask] { ambientTasks.filter { $0.kind == .timer } }
-    var microWidth: Double { Double(100 + ambientTasks.count * 126) }
     func setCompactLayout(_ layout: CompactLayout) {
         guard settings.compactLayout != layout else { return }
         settings.compactLayout = layout

@@ -177,7 +177,7 @@ enum GoalRoundCheck {
         recordIndependent = { reading in var list=row["independentReadings"] as? [[String:Any]] ?? []; list.append(reading); row["independentReadings"]=list }
         recordReviewGap = { gap in var gaps=row["reviewGaps"] as? [String] ?? []; gaps.append(gap); row["reviewGaps"]=gaps }
         defer { recordDocument = nil; recordLocalProof=nil; recordReviewGap=nil;recordIndependent=nil }
-        var first = 0.0, observed = [String:Double](), views = [UUID:Double](), noise = [String]()
+        var first = 0.0, latestSubmission = 0.0, observed = [String:Double](), views = [UUID:Double](), noise = [String]()
         var turnRows = [[String:Any]](), checks = [String:Bool](), recall = 0, delivered:Double?
         var openingComposer = false, answerRecalls = 0
         func openComposer(conversation id: UUID? = nil) {
@@ -281,6 +281,7 @@ enum GoalRoundCheck {
             editor.insertText(text,replacementRange:NSRange(location:0,length:(editor.string as NSString).length))
             guard m.command == text else { throw PipelineFailure.presentation }
             let start = now(); if first == 0 { first = start }
+            latestSubmission = start
             guard field.control(field,textView:editor,doCommandBy:#selector(NSResponder.insertNewline(_:))) else { throw PipelineFailure.presentation }
             var waited = Set<Task<Void,Never>>(), runs = [RequestRun]()
             while true {
@@ -642,6 +643,15 @@ enum GoalRoundCheck {
                             row["observedState"] = artifact.values
                             row["actionIssue"] = artifact.issue ?? artifact.runtimeIssue ?? ""
                         }
+                        // A card may render a whole number with locale grouping. Check
+                        // both complete representations, never a suffix of a larger value.
+                        if let n = Int(expected), n >= 1000, String(n) == expected {
+                            let formats = [expected, n.formatted(.number.locale(Locale(identifier:"en_US")))]
+                            return formats.contains { value in
+                                let pattern = #"(?<![0-9.,+-])"# + NSRegularExpression.escapedPattern(for: value) + #"(?![0-9]|[.,][0-9])"#
+                                return last.range(of:pattern, options:.regularExpression) != nil
+                            }
+                        }
                         return matches(last,expected)
                     }
                     return last
@@ -751,7 +761,9 @@ enum GoalRoundCheck {
                     do {
                         let text = try await screen(view,expected)
                         if c.observeInteractions == true {
-                            interactions.append(["value":value,"screen":text,"seconds":now()-entered,"id":card.id.uuidString])
+                            let shown = now()
+                            interactions.append(["value":value,"screen":text,"seconds":shown-entered,"id":card.id.uuidString,
+                                                 "turn":submittingTurn,"sinceSubmission":shown-latestSubmission])
                             row["interactions"] = interactions
                             await capture(view,"action-\(index+1)")
                         }
@@ -832,7 +844,8 @@ enum GoalRoundCheck {
             }
         }
         row["deliverySeconds"] = delivered; row["observedSeconds"] = first > 0 ? end-first : 0
-        row["firstCardSeconds"] = views.values.min().map { $0-first }
+        // Existing cards can be observed before Return. Insertion is distinct from a verified interaction.
+        if first > 0 { row["firstCardSeconds"] = views.values.filter { $0 >= first }.min().map { $0-first } }
         if c.payload != nil {
             row["attachmentBinding"] = m.messages.filter { $0.isUser }.map { ["files":$0.localFileIDs?.count ?? 0,"processText":$0.processTextFiles as Any? ?? NSNull()] as [String:Any] }
         }

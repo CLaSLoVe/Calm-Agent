@@ -15,8 +15,14 @@ struct ProgramDependency: Codable, Hashable, Sendable {
         #else
         let arch = "x86_64"
         #endif
-        return ["type":"array","description":"Declare name and constraint for each direct PyPI requirement (PEP 440) or npm package (stable single-file CommonJS, use require(name)). Dependencies resolve transitively and pin on save. Use an empty constraint for latest compatible. Alternatively supply exact observed HTTPS url and sha256 pairs for macOS \(arch) CPython 3.13 wheels or ordered global JS scripts.",
-         "items":["type":"object","properties":["name":["type":"string"],"constraint":["type":"string"],"url":["type":"string"],"sha256":["type":"string","minLength":64,"maxLength":64],"package":["type":"string"],"version":["type":"string"]]] as [String:Any]]
+        let named: [String:Any] = ["type":"object","required":["name"],
+            "properties":["name":["type":"string","minLength":1,"maxLength":128] as [String:Any],
+                          "constraint":["type":"string","maxLength":120] as [String:Any]]]
+        let locked: [String:Any] = ["type":"object","required":["url","sha256"],
+            "properties":["url":["type":"string"],"sha256":["type":"string","minLength":64,"maxLength":64] as [String:Any],
+                          "package":["type":"string"],"version":["type":"string"]]]
+        return ["type":"array","description":"Omit for standard libraries. Use objects with name and optional constraint for PyPI (PEP 440) or npm (single-file CommonJS). Omitted or empty constraint selects the latest compatible version. Dependencies resolve transitively and pin on save. Alternatively supply only observed HTTPS url and sha256 pairs for macOS \(arch) CPython 3.13 wheels or ordered global JS scripts.",
+                "items":["anyOf":[named,locked]]]
     }
 
     private var file:URL {
@@ -37,7 +43,7 @@ struct ProgramDependency: Codable, Hashable, Sendable {
     private func verified(_ data:Data) throws -> Data {
         guard !data.isEmpty, data.count <= PublicDataClient.resourceLimit,
               SHA256.hash(data:data).map({String(format:"%02x",$0)}).joined() == sha256 else {
-            throw ToolArgumentError(path:"$.dependencies",issue:"Dependency integrity check failed.")
+            throw ToolArgumentError(path:"$.dependencies",issue:"Dependency integrity check failed.",reasonCode:"dependency_digest_mismatch")
         }
         return data
     }
@@ -45,7 +51,7 @@ struct ProgramDependency: Codable, Hashable, Sendable {
     func bytes() throws -> Data {
         try validate()
         guard let data = try? Data(contentsOf:file,options:.mappedIfSafe) else {
-            throw ToolArgumentError(path:"$.dependencies",issue:"Read the missing dependency as a public file and verify the locked version again.")
+            throw ToolArgumentError(path:"$.dependencies",issue:"Read the missing dependency as a public file and verify the locked version again.",reasonCode:"dependency_not_cached")
         }
         return try verified(data)
     }

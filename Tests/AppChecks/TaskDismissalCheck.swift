@@ -147,15 +147,29 @@ enum TaskDismissalCheck {
         model.openLibraryCard(project, inCapsule: true)
         panel.setContentSize(model.fullCompactSize)
         try await settle()
-        func dragToTrash() throws {
+        func commandShiftDrop() throws -> Bool {
             let row = try target(project)
             let start = row.convert(NSPoint(x: row.bounds.midX, y: row.bounds.midY), to: nil)
             let end = NSPoint(x: panel.frame.width + 90, y: start.y)
             send(.leftMouseDown, start, trashKeys)
             send(.leftMouseDragged, end, trashKeys)
+            let closing = row.closeArmed
             send(.leftMouseUp, end, trashKeys)
+            return closing
         }
-        try dragToTrash()
+        model.favoriteLibraryCards([project], true)
+        try await settle()
+        let closing = try commandShiftDrop()
+        try await settle()
+        try check(closing && model.pendingCardTrash.isEmpty && model.isFavoriteCard(project)
+            && model.work.view(project)?.closed == true && model.work.artifact(artifact)?.values["pattern"] == "twill"
+            && model.messages.contains { $0.id == message && $0.taskID == project },
+            "Command-Shift drag previews close and preserves the locked card, data and chat")
+        model.openLibraryCard(project, inCapsule: true)
+        model.favoriteLibraryCards([project], false)
+        try await settle()
+        let closingUnlocked = try commandShiftDrop()
+        try check(!closingUnlocked, "Unprotected drag still previews trash")
         guard let pending = model.pendingCardTrash[project] else { throw AppError.message("Missing drag undo countdown") }
         try check(pending.owner == project && (2.8...3.0).contains(pending.deadline?.timeIntervalSinceNow ?? 0)
             && model.work.view(project)?.closed != true, "Command-Shift drop gives the original card three seconds to undo")
@@ -168,7 +182,7 @@ enum TaskDismissalCheck {
         try check(model.pendingCardTrash.isEmpty && model.visibleTasks.contains { $0.id == project }
             && model.work.artifact(artifact)?.values["pattern"] == "twill" && model.messages.contains { $0.id == message },
             "Undo on the rendered row keeps the same open card, data and conversation")
-        try dragToTrash()
+        _ = try commandShiftDrop()
         try await Task.sleep(for: .milliseconds(2700))
         try check(model.pendingCardTrash[project] != nil && model.work.view(project) != nil,
                   "The cancelled countdown cannot delete the card on a second drag")

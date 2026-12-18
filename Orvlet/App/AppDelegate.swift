@@ -28,6 +28,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var parking: CapsuleParking?
     private var compactDisplay: PresentationDisplay?
     private var compactHome: NSRect?
+    private var lastDockEdge: CapsuleEdge?
+    private var dockMove: (parking: EdgeParking, display: PresentationDisplay, displays: [PresentationDisplay], offset: CGFloat, point: NSPoint)?
     private var lastShowingWeb = false
     private var outsideMonitor: Any?
     private var localMonitor: Any?
@@ -120,6 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.commandPanel?.screen.map { PresentationDisplay(frame: $0.frame, visible: $0.visibleFrame) }
         }
         model.onResize = { [weak self] size in self?.resize(to: size) }
+        model.onEdgeMove = { [weak self] in self?.moveEdgeStrip($0) }
         model.onStackOpacity = { [weak self] value in
             guard let self, !self.panel.ignoresMouseEvents else { return }
             self.fade(self.panel, to: value, using: self.stackFade, duration: value == 1 ? 0.12 : 0.25)
@@ -195,7 +198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         #if canImport(Sparkle)
         model.updates.start(model)
         #endif
-        if !model.visibleTasks.isEmpty { showShell(true) }
+        if model.docked || !model.visibleTasks.isEmpty { showShell(true) }
         if !model.isLiveTest && model.needsPermissionSetup {
             openSettings(tab: 2, configureAccess: true)
         }
@@ -203,6 +206,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func restoredCompactFrame() -> NSRect {
         let displays = capsuleDisplays()
+        if model.docked, let first = displays.first {
+            let id = model.edgeParking.displayID ?? compactDisplay?.identifier ??
+                CapsuleParking.restore(from: model.preferences, displays: displays, size: model.floatingCompactSize)?
+                    .display(in: displays)?.identifier
+            let display = displays.first { $0.identifier == id } ?? first
+            compactDisplay = display
+            let layout = model.edgeStrip.place(at: model.edgeParking, content: nil, in: display.visible)
+            compactHome = layout.compact
+            return layout.frame
+        }
         let size = model.fullCompactSize
         guard let first = displays.first,
               let saved = CapsuleParking.restore(from: model.preferences, displays: displays, size: size) else {
@@ -220,11 +233,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func refreshCapsuleDisplay() {
         guard let panel else { return }
-        displayRefreshPending = userMoveActive || userResizeActive
+        displayRefreshPending = userMoveActive || userResizeActive || dockMove != nil
         guard !displayRefreshPending else { return }
         let previous = compactDisplay
         _ = restoredCompactFrame()
         guard compactDisplay != previous || panel.frame != model.shellLayout.frame else { return }
+        // A vanished screen sends no mouse exit for an expanded strip.
+        if model.docked && compactDisplay != previous { model.edgeHover.reset() }
         shellMotion.cancel()
         targetShellLayout = nil
         lastRevealSource = nil
@@ -235,33 +250,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let panel, !userResizeActive, !userMoveActive else { return }
         programmaticResizeCount += 1
         defer { programmaticResizeCount -= 1 }
-        let compact = model.compactSize
+        let dock = model.docked ? model.edgeStrip : nil
+        let modeChanged = (lastDockEdge != nil) != model.docked
+        let edgeChanged = lastDockEdge != dock?.edge
+        if modeChanged && visibleFrame == nil { _ = restoredCompactFrame() }
+        lastDockEdge = dock?.edge
         let home = compactHome ?? panel.frame
         let screen = visibleFrame ?? compactDisplay?.visible ?? panel.screen?.visibleFrame ?? home
-        let full: NSRect
-        if let parking, let compactDisplay {
-            full = parking.anchor(on: compactDisplay, size: model.fullCompactSize)
-        } else {
-            full = DockCorner(anchor: home, screen: screen).align(model.fullCompactSize, to: home)
-        }
-        let parked = ShellLayout.place(anchor: full, content: nil, orientation: model.settings.compactLayout, screen: screen).compact
-        compactHome = parked
         let requested = model.shellContentSize
-        var layout = ShellLayout.place(anchor: parked, content: requested,
+        var layout: ShellLayout
+        if let dock {
+            layout = dock.place(at: model.edgeParking, content: requested, in: screen)
+            compactHome = layout.compact
+        } else {
+            let full: NSRect
+            if let parking, let compactDisplay {
+                full = parking.anchor(on: compactDisplay, size: model.fullCompactSize)
+            } else {
+                full = DockCorner(anchor: home, screen: screen).align(model.fullCompactSize, to: home)
+            }
+            let parked = ShellLayout.place(anchor: full, content: nil, orientation: model.settings.compactLayout, screen: screen).compact
+            compactHome = parked
+            layout = ShellLayout.place(anchor: parked, content: requested,
                                        orientation: model.settings.compactLayout, screen: screen)
-        if requested == nil && model.stackDimmed {
-            layout.frame = NSRect(x: parked.maxX - compact.width, y: parked.minY,
-                                  width: compact.width, height: compact.height)
-            if model.ambientTasks.count == 1 {
-                layout.frame = layout.frame.offsetBy(dx: -8, dy: model.settings.compactLayout == .vertical ? 6 : 5)
+            if requested == nil && model.stackDimmed {
+                layout.frame = parked.stripRect(model.floatingStrip.idle)
             }
         }
+        let parked = compactHome ?? layout.compact
         if model.compactRailTucked, let requested {
             let previous = targetShellLayout ?? model.shellLayout
             let card = previous.edge == nil ? layout.content : previous.content
             layout = ShellLayout.pinned(anchor: parked, detail: card, size: requested, screen: screen,
                 alignToCapsule: !wasPinned)
-        } else if let target = targetShellLayout, model.shellExpanded, requested == lastContentSize,
+        } else if dock == nil, !modeChanged, let target = targetShellLayout, model.shellExpanded, requested == lastContentSize,
            lastShowingWeb == model.showingWeb, lastOrientation == model.settings.compactLayout,
            target.edge == layout.edge, target.corner == layout.corner,
            target.frame.width <= screen.width - 16, target.frame.height <= screen.height - 16,
@@ -276,6 +298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lastShowingWeb = model.showingWeb
         lastOrientation = model.settings.compactLayout
         lastContentSize = requested
+        let baseMinimum = NSSize(width: dock == nil ? 44 : EdgeStripLayout.tab, height: 30)
         let minimum: NSSize
         if model.showingWeb && !model.taskShelfVisible {
             panel.styleMask.insert(.resizable)
@@ -287,20 +310,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         + (model.feedback == nil ? 0 : model.feedbackSize.height), layout.presentedCompact.height))
         } else {
             panel.styleMask.remove(.resizable)
-            minimum = NSSize(width: 44, height: 30)
+            minimum = baseMinimum
         }
         if targetShellLayout != layout || (!shellMotion.isRunning && panel.frame != layout.frame) {
             let start = model.shellLayout
             targetShellLayout = layout
             var duration =
-                immediately || model.motionReduced || !panel.isVisible || (stayingPinned && !shellMotion.isRunning)
+                immediately || edgeChanged || dockMove != nil || model.resizingCard != nil || model.motionReduced ||
+                !panel.isVisible || (stayingPinned && !shellMotion.isRunning)
                 ? 0 : (layout.edge == nil ? CalmMotion.collapse : CalmMotion.expand)
+            if dock != nil, start.edge == nil, layout.edge == nil { duration = min(duration, 0.16) }
             if layout.edge != nil, model.selectedSideTask?.reading != nil { duration = min(duration, 0.22) }
             if let reveal = start.reveal, (layout.edge == nil || layout.edge == start.edge) && layout.compactViewport == nil {
                 let remaining = layout.edge == nil ? reveal.fraction : 1 - reveal.fraction
                 duration *= sqrt(max(0, min(1, remaining)))
             }
-            panel.minSize = NSSize(width: 44, height: 30)
+            panel.minSize = baseMinimum
             let source = lastRevealSource
             var row: NSRect?
             if layout.edge == nil, start.edge != nil, let id = model.selectedSideTask?.id,
@@ -316,8 +341,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else if !shellMotion.isRunning {
             panel.minSize = minimum
         }
-        panel.hasShadow = true
-        panel.contentView?.layer?.cornerRadius = 16
+        let framed = dock == nil || model.compactRailTucked
+        panel.acceptsMouseMovedEvents = !framed
+        panel.hasShadow = framed
+        panel.contentView?.layer?.cornerRadius = framed ? 16 : 0
     }
 
     private func applyShellLayout(_ layout: ShellLayout) {
@@ -361,6 +388,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if notification.object as? NSWindow === panel { model.stackHasKeyboardFocus = false }
     }
 
+    func moveEdgeStrip(_ move: EdgeMove) {
+        switch move {
+        case let .drag(start, point):
+            guard model.docked, let display = compactDisplay else { return }
+            if dockMove == nil {
+                let anchor = model.shellLayout.compact
+                let offset = model.edgeParking.edge.vertical ? start.y - anchor.midY : start.x - anchor.midX
+                dockMove = (model.edgeParking, display, capsuleDisplays(), offset, point)
+                model.edgeHover.moving = true
+                model.controlInteraction(true)
+            }
+            guard let drag = dockMove else { return }
+            dockMove?.point = point
+            let target = PresentationDisplay.at(point, in: drag.displays) ?? display
+            let next = model.edgeParking.moving(to: point, offset: drag.offset, on: target)
+            if next.edge != model.edgeParking.edge { dockMove?.offset = 0 }
+            guard next != model.edgeParking || target != compactDisplay else { return }
+            compactDisplay = target
+            model.edgeParking = next
+            resize(to: model.windowSize, immediately: true)
+        case .drop, .cancel:
+            guard let drag = dockMove else { return }
+            let release: NSPoint
+            if case let .drop(point) = move {
+                release = point
+                model.edgeParking.save(model.preferences)
+            } else {
+                release = drag.point
+                compactDisplay = drag.display
+                model.edgeParking = drag.parking
+            }
+            dockMove = nil
+            if displayRefreshPending { refreshCapsuleDisplay() }
+            resize(to: model.windowSize, immediately: true)
+            model.edgeHover.moving = false
+            finishCapsuleDrag(at: release)
+            model.controlInteraction(false)
+        }
+    }
+
+    func finishCapsuleDrag(at point: NSPoint) {
+        // Moving the panel can invalidate the old hover without generating a new entry.
+        if model.docked {
+            model.edgeHover.pointer(point, in: model.edgeStrip, afterDrag: true)
+        } else {
+            model.pointerChanged(panel.frame.contains(point))
+        }
+    }
+
     func windowMoveChanged(_ active: Bool) {
         guard active != userMoveActive else { return }
         if active {
@@ -388,6 +464,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let display = displays.first { $0.owns(target) } ?? displays.first { $0.owns(home) }
             ?? displays.first { $0.frame.intersects(target) } ?? compactDisplay
         guard let display else { return }
+        if model.docked {
+            guard !model.compactRailTucked else { return }
+            compactDisplay = display
+            let point = NSPoint(x: target.midX, y: target.midY)
+            model.edgeParking = model.edgeParking.moving(to: point, offset: 0, on: display)
+            model.edgeParking.save(model.preferences)
+            return
+        }
         let frame = ShellLayout.place(anchor: home, content: nil, orientation: model.settings.compactLayout,
                                       screen: display.visible).compact
         compactHome = frame
@@ -427,7 +511,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             model.hideCommandPanel(restoreFocus: false)
         }
-        guard !panel.frame.contains(point) else { return }
+        if model.docked && !model.compactRailTucked {
+            let shell = model.shellLayout
+            guard !shell.content.contains(point), !model.edgeStrip.hit(point, in: shell.compact).inside else { return }
+        } else if panel.frame.contains(point) { return }
         model.taskShelfVisible = false
         if !model.pinned { model.collapse() }
     }
@@ -517,6 +604,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return nil
                 }
                 if event.keyCode == 53, event.window === self.panel,
+                    let resize = self.panel.firstResponder as? AttachedCardResizeArea.Area, resize.dragging
+                {
+                    resize.keyDown(with: event)
+                    return nil
+                }
+                if event.keyCode == 53, event.window === self.panel,
                     let drag = self.panel.firstResponder as? WindowDragArea.DragView, drag.didDrag
                 {
                     drag.keyDown(with: event)
@@ -532,7 +625,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             } else {
                 if self.activityStrip?.owns(event.window) == true { return event }
-                if self.model.commandPanelVisible && event.window !== self.commandPanel && !self.model.commandThinking {
+                // A toolbar click decides whether to switch or dismiss on mouse-up.
+                // Dismissing first here would make a second click reopen the same panel.
+                let toolbarClick = event.type == .leftMouseDown && event.window === self.panel &&
+                    self.model.capsuleToolbarContains(self.panel.convertPoint(toScreen: event.locationInWindow))
+                if self.model.commandPanelVisible && event.window !== self.commandPanel && !self.model.commandThinking && !toolbarClick {
                     self.model.hideCommandPanel(restoreFocus: false)
                 }
                 if event.window !== self.panel && event.window !== self.commandPanel {
@@ -741,6 +838,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func openSettings(tab: Int, for previewModel: AppModel? = nil, configureAccess: Bool = false) {
         let owner = previewModel ?? model
         let ownerChanged = settingsOwner !== owner
+        if ownerChanged { settingsOwner?.settingsWindow = nil }
         settingsOwner = owner
         owner.settingsTabRequested = tab
         if settingsWindow == nil {
@@ -753,6 +851,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window.center()
             settingsWindow = window
         }
+        owner.settingsWindow = settingsWindow
         if let window = settingsWindow, !window.isVisible || ownerChanged {
             if configureAccess {
                 window.contentView = NSHostingView(rootView: DailyPermissionSetup(model: owner) { [weak window] in

@@ -8,6 +8,7 @@ struct LocalAttachment: Codable, Identifiable, Equatable {
     let isImage: Bool
     let textHandle: String?
     var version: FileVersion?
+    var contentType: String?
     var produced: Bool?
     var captured: Bool?
     var localOnly: Bool?
@@ -18,7 +19,7 @@ struct AttachmentStore {
     typealias Index = [UUID: [LocalAttachment]]
     let directory: URL
     private var manifest: URL { directory.appendingPathComponent("index.json") }
-    private nonisolated static let maximumBytes = 32 * 1_024 * 1_024
+    nonisolated static let maximumBytes = 32 * 1_024 * 1_024
 
     init(defaults: UserDefaults, desktop: Bool) {
         if desktop {
@@ -55,7 +56,7 @@ struct AttachmentStore {
         try JSONEncoder().encode(index).write(to: manifest, options: .atomic)
     }
 
-    private func location(_ item: LocalAttachment) -> URL {
+    func location(_ item: LocalAttachment) -> URL {
         let ext = (item.name as NSString).pathExtension
         let file = directory.appendingPathComponent(item.id.uuidString)
         guard !ext.isEmpty, ext.count <= 16, ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return file }
@@ -82,10 +83,12 @@ struct AttachmentStore {
         case file(URL)
         case image(Data)
         case clipboardText(String)
+        case representations([CardRepresentation])
 
         var mayBeImage: Bool {
             switch self {
             case .image: return true
+            case .representations(let choices): return choices.first?.type.hasPrefix("image/") == true
             case .file(let url): return UTType(filenameExtension:url.pathExtension)?.conforms(to:.image) == true
             case .clipboardText: return false
             }
@@ -107,7 +110,19 @@ struct AttachmentStore {
         return bytes
     }
 
-    func store(_ input: Input, invalidImage: String, invalidFile: String) throws -> LocalAttachment {
+    nonisolated static func imageType(_ bytes:Data, extension ext:String? = nil) -> UTType? {
+        guard !bytes.isEmpty, bytes.count <= maximumBytes else { return nil }
+        if ext != "svg",let source=CGImageSourceCreateWithData(bytes as CFData,nil),
+           let identifier=CGImageSourceGetType(source),let type=UTType(identifier as String),
+           type.conforms(to:.image),CGImageSourceGetCount(source)>0,
+           CGImageSourceCreateThumbnailAtIndex(source,0,[
+             kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:32
+           ] as CFDictionary) != nil { return type }
+        guard ext==nil || ext=="svg" else { return nil }
+        return WorkflowOutput.vectorImage(bytes,fitting:CGSize(width:32,height:32)) == nil ? nil : .svg
+    }
+
+    func store(_ input: Input, invalidImage: String, invalidFile: String, produced: Bool = false) throws -> LocalAttachment {
         let name: String?
         let bytes: Data
         switch input {
@@ -118,21 +133,34 @@ struct AttachmentStore {
             guard text.utf8.count <= CardProgram.storageBudget else { throw AppError.message(invalidFile) }
             bytes = Data(text.utf8)
             name = "Text.txt"
+        case .representations(let options):
+            guard let first=options.first, first.bytes.count <= Self.maximumBytes,
+                  WorkFile.safeLeaf(first.name) else { throw AppError.message(invalidFile) }
+            bytes=first.bytes
+            name=first.name
         case .image(let data):
             guard data.count <= Self.maximumBytes else { throw AppError.message(invalidFile) }
             bytes = data
             name = nil
         }
-        let imageType = CGImageSourceCreateWithData(bytes as CFData, nil).flatMap { source -> UTType? in
-            guard let identifier = CGImageSourceGetType(source), let type = UTType(identifier as String),
-                type.conforms(to: .image), CGImageSourceGetCount(source) > 0,
-                CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 32
-                ] as CFDictionary) != nil else { return nil }
-            return type
-        }
         let ext = name.map { ($0 as NSString).pathExtension.lowercased() }
-        if imageType == nil, name == nil || ext.flatMap({ UTType(filenameExtension: $0) })?.conforms(to: .image) == true {
+        if produced, let name { try WorkFile.validateStructure(bytes,name:name,path:"$.files") }
+        var mime:String?
+        if case .representations(let rows)=input { mime=rows.first?.type }
+        let imageType = Self.imageType(bytes,extension:mime=="image/svg+xml" ? "svg" : ext)
+        if case .representations(let options)=input, let type=options.first?.type, type.hasPrefix("image/"),
+           imageType == nil || (UTType(mimeType:type).map { imageType?.conforms(to:$0) != true } == true) {
+            throw AppError.message(invalidImage)
+        }
+        let declared = ext.flatMap { UTType(filenameExtension:$0) }
+        if produced, let declared, declared.conforms(to:.image), let imageType,
+           !imageType.conforms(to:declared) {
+            throw ToolArgumentError(path:"$.files",issue:"The encoded image format must match its filename. No files were published.",reasonCode:"image_format_mismatch")
+        }
+        if imageType == nil, name == nil || declared?.conforms(to:.image) == true {
+            if produced {
+                throw ToolArgumentError(path:"$.files",issue:"No files were published. Regenerate the unreadable image and verify its format before publishing.",reasonCode:"invalid_image")
+            }
             throw AppError.message(invalidImage)
         }
         let id = UUID()
@@ -142,7 +170,8 @@ struct AttachmentStore {
         else if imageType == nil, bytes.count <= 65_536, !bytes.contains(0), String(data:bytes,encoding:.utf8) != nil {
             handle = "[file-" + id.uuidString + ".txt]"
         } else { handle = nil }
-        let item = LocalAttachment(id: id, name: filename, isImage: imageType != nil, textHandle: handle,version:FileVersion(bytes))
+        let item = LocalAttachment(id: id, name: filename, isImage: imageType != nil, textHandle: handle,
+                                   version:FileVersion(bytes), contentType:mime, produced:produced ? true : nil)
         try prepare()
         do {
             try bytes.write(to: location(item), options: .atomic)
@@ -179,7 +208,7 @@ extension AppModel {
         return texts
     }
 
-    private func commitAttachments(_ next: AttachmentStore.Index) throws {
+    func commitAttachments(_ next: AttachmentStore.Index) throws {
         guard try attachmentStore.load() == attachmentDrafts else {
             throw AppError.message(userText("附件已在别处更改，请重新打开后重试。", "Attachments changed elsewhere. Reopen and retry."))
         }
@@ -187,23 +216,29 @@ extension AppModel {
         attachmentDrafts = next
     }
 
-    func storeAttachments(_ inputs: [AttachmentStore.Input], to target: UUID?, captured: Bool = false, produced: Bool = false, localOnly: Bool = false) throws {
+    func storeAttachments(_ inputs: [AttachmentStore.Input], to target: UUID?, captured: Bool = false, produced: Bool = false, localOnly: Bool = false, reversible: Bool = false, before anchor:UUID? = nil) throws {
         guard !inputs.isEmpty else { return }
         var staged = [LocalAttachment]()
         do {
-            for input in inputs {
+            for (index,input) in inputs.enumerated() {
+                let label = inputs.count>1 ? "\(index+1) · \(input.displayName ?? "Item") — " : ""
                 staged.append(try attachmentStore.store(input,
-                    invalidImage: userText("无法读取图片。请重新复制或拖入原图。", "Cannot read this image. Copy it again or drop the original."),
-                    invalidFile: userText("请使用不超过 32 MB 的普通本地文件。", "Choose regular local files up to 32 MB each.")))
+                    invalidImage: label + userText("无法读取图片。请重新复制或拖入原图。", "Cannot read this image. Copy it again or drop the original."),
+                    invalidFile: label + userText("请使用不超过 32 MB 的普通本地文件。", "Choose regular local files up to 32 MB each."), produced:produced))
             }
-            if produced { for index in staged.indices { staged[index].produced = true } }
             if localOnly { for index in staged.indices { staged[index].localOnly = true } }
             if captured {
                 for index in staged.indices { staged[index].captured = true }
             }
             var next = attachmentDrafts
-            next[target ?? Self.globalAttachmentDraft, default: []].append(contentsOf: staged)
-            try commitAttachments(next)
+            let owner = target ?? Self.globalAttachmentDraft
+            var list = next[owner] ?? []
+            let insertion = list.firstIndex { $0.id == anchor }
+            guard anchor == nil || insertion != nil else { throw PipelineFailure.targetUnavailable }
+            list.insert(contentsOf:staged,at:insertion ?? list.count)
+            next[owner] = list
+            if reversible { try commitTransfer(next,owners:[owner]) }
+            else { try commitAttachments(next) }
             if !captured, let target { recordToolInteraction(target, success: true) }
             if attachmentIssue?.target == target { attachmentIssue = nil }
         } catch {
@@ -217,17 +252,12 @@ extension AppModel {
         try storeAttachments(urls.map(AttachmentStore.Input.file), to: target)
     }
 
-    func pasteInputs(from board: NSPasteboard, to target: UUID?) throws -> [AttachmentStore.Input] {
-        try (board.pasteboardItems ?? []).compactMap { item in
-            if let raw = item.string(forType: .fileURL), let url = URL(string: raw), url.isFileURL { return .file(url) }
-            let imageTypes = item.types.filter { UTType($0.rawValue)?.conforms(to: .image) == true }
-            guard !imageTypes.isEmpty else { return nil }
-            for type in [.png] + imageTypes where item.types.contains(type) {
-                if let data = item.data(forType: type), !data.isEmpty { return .image(data) }
-            }
-            if let target { recordToolInteraction(target, success: false) }
-            throw AppError.message(userText("无法读取剪贴板中的图片，请重新复制。", "Could not read the image. Copy it again."))
-        }
+    func pasteInputs(from board: NSPasteboard, to target: UUID?, text:Bool = false) throws -> [AttachmentStore.Input] {
+        let version = board.changeCount
+        let items = board.pasteboardItems ?? []
+        let results = try items.compactMap { try CardExchange.pasteItem($0,text:text) }
+        guard board.changeCount == version, results.isEmpty || results.count == items.count else { throw CocoaError(.fileReadCorruptFile) }
+        return results
     }
 
     @discardableResult func pasteAttachments(from board: NSPasteboard, to target: UUID?,
@@ -246,7 +276,7 @@ extension AppModel {
             for original in items {
                 let url = try attachmentURL(original)
                 let copy = try attachmentStore.store(.file(url),invalidImage:"Invalid image.",invalidFile:"Invalid file.")
-                staged.append(LocalAttachment(id:copy.id,name:original.name,isImage:copy.isImage,textHandle:copy.textHandle,localOnly:original.localOnly))
+                staged.append(LocalAttachment(id:copy.id,name:original.name,isImage:copy.isImage,textHandle:copy.textHandle,version:copy.version,contentType:original.contentType,localOnly:original.localOnly))
             }
             var next = attachmentDrafts
             next[target,default:[]].append(contentsOf:staged)

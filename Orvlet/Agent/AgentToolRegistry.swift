@@ -2,6 +2,8 @@ import Foundation
 
 @MainActor
 enum AgentToolRegistry {
+    private static let documentGuide = "Deliver one UTF-8 text or data document (plain text, Markdown, CSV, TSV, JSON, XML, SVG). Use the declared filename. For binary, custom or multi-file output use run_python then publish_files."
+
     private struct Family {
         let purpose: String
         let names: Set<String>
@@ -120,7 +122,7 @@ enum AgentToolRegistry {
             if name == "present_ui" {
                 f["description"] = (f["description"] as? String ?? "") + "\n" + CalmVisualStyle.toolDesign
                 props["usage"] = ["type":"string","maxLength":240,
-                    "description":"For an interactive tool supply 1–2 short plain-text sentences in its UI language for the native ! button. Explain the primary gesture and any non-obvious shortcut, rule or correction. Only describe implemented behavior. No user data, HTML or marketing. Omit on edits to preserve, empty string to clear."]
+                    "description":"For an interactive tool supply 1–2 short plain-text sentences in its UI language for the native How to use menu item. Explain the primary gesture and any non-obvious shortcut, rule or correction. Only describe implemented behavior. No user data, HTML or marketing. Omit on edits to preserve, empty string to clear."]
                 props["removeResources"] = ["type":"array","items":["type":"string"],"description":"Remove only these saved resource names from the edited app."]
                 props["app"] = CardProgram.schema
                 props["appEdit"] = CardProgram.editSchema
@@ -157,7 +159,7 @@ enum AgentToolRegistry {
             function["description"] = "Read public HTTPS URLs in the background. raw:true returns complete file resources for resourceBindings in programs and apps. Binary responses also return resources automatically. Files up to 16 MiB each, 64 MiB retained per request. Apps must fit 8 MiB including encoded files. HTML includes unverifiedLinks. Reuse the observation with linkOffset, offset, find or section (HTML IDs). Cite the exact returned final URL and only observed anchors."
             keys = Set(fields.keys)
         case "write_document":
-            function["description"] = "Deliver a UTF-8 file. JS body returns {content:string}. input.files holds selected texts. Include verify for checkable totals or constraints. For observation bindings load write_document."
+            function["description"] = documentGuide + " JS body returns {content:string}. input.files holds selected texts. Include verify for checkable totals or constraints. For observation bindings load write_document."
             keys = ["filename", "code", "verify"]
         case "control_task":
             keys = Set(fields.keys)
@@ -185,12 +187,16 @@ enum AgentToolRegistry {
                         "Target a visible CSS selector. Use visibleResource (binding) or visibleText (exact) for initial content. For autonomous changes use waitForChange in seconds alone on the region that changes. For interaction click, drag (normalized x,y to toX,toY), set value or press key. Assert changed state in expect, new text in text or changed pixels via visual. For a picker or paste button target its trigger with sampleFile (fictional name) and value (text or base64 data URL). Check download filename or copiedType (default text/plain) with copied literal or copiedFrom separate visible selector. copiedAs source for image URLs."
                     if var props = step["properties"] as? [String:Any] {
                         for key in ["action","submitted","sampleProgress"] { props[key] = nil }
-                        step["properties"] = props.mapValues { field in
+                        var compact = props.mapValues { field in
                             guard let spec = field as? [String:Any] else { return field }
                             return ToolSchema.structure(spec)
                         }
+                        // Keep the link to the interaction declaration on the actual field.
+                        // The separate top-level goal is a numeric delivery index.
+                        compact["goal"] = props["goal"]
+                        step["properties"] = compact
                         step["description"] = (step["description"] as? String ?? "") +
-                            " Verify each requested interaction with a separate changed outcome and its declared goal ID. Use resultSelector on an interaction to check one output with exact text or visual:true for a changing region."
+                            " Setup steps take no goal. On the action that causes each requested effect, set goal to its interaction ID and assert a result different from the prior step. Use expect for saved string values, resultSelector with text for exact displayed output or visual:true for a changing region."
                     }
                     checks["items"] = step
                     parts["checks"] = checks
@@ -348,7 +354,7 @@ enum AgentToolRegistry {
             ], required: ["title", "source"]),
         ToolSchema.function(
             "write_document",
-            "Deliver an actual UTF-8 text, delimited text (CSV, TSV), Markdown or JSON file. The request itself can supply all data; no input file or reusable interface is required. Execute a local JavaScript function body with input.files (selected text files keyed by attachment handle) and optional observed bindings. For a single attachment read Object.values(input.files)[0]. Return {content: string} containing the finished document. The host writes and reads back this one file. Continue other requested steps. Set complete:true only on the last operation fulfilling the whole goal.",
+            documentGuide + " The request itself can supply all data. Execute a local JavaScript function body with input.files (selected text files keyed by attachment handle) and optional observed bindings. For a single attachment read Object.values(input.files)[0]. Return {content: string} containing the finished document. The host writes and reads back this one file. Continue other requested steps. Set complete:true only on the last operation fulfilling the whole goal.",
             ["filename": ["type": "string"], "code": ["type": "string"], "bindings": RequestObservations.bindingSchema,
              "verify":["type":"string","description":"Independent local JS body. Read input.content, compare with requested invariants and input.original (original bindings, files and sources), and return {valid:boolean}. Use for checkable quantities and constraints. No host calls."],
              "complete":["type":"boolean","description":"Defaults to false. True only when all requested results have been delivered."]],

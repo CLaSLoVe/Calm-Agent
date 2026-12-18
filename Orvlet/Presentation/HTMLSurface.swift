@@ -560,6 +560,7 @@ struct HTMLCardView: NSViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard view === webView else { return }
             loaded = true
+            if let bridge=(webView as? CardObjectView)?.objects { bridge.model?.connectTransfers(bridge) }
             pushState()
             updateImages()
         }
@@ -969,7 +970,7 @@ struct HTMLCardView: NSViewRepresentable {
               submitAction(b.dataset.action,false,e.isTrusted,b);
             });
             let drag=null;
-            document.addEventListener('mousedown',e=>{if(e.button!==0||e.altKey||e.target.closest('button,input,textarea,select,summary,[data-action],[data-field],[data-bind],[data-output],output,img,[data-export]'))return;const surface=document.querySelector('#surface');if(surface.scrollHeight>surface.clientHeight&&e.clientX>=surface.getBoundingClientRect().right-12)return;drag={x:e.screenX,y:e.screenY,moved:false};window.webkit.messageHandlers.card.postMessage({drag:'start',x:e.screenX,y:e.screenY})});
+            document.addEventListener('mousedown',e=>{if(e.button!==0||e.altKey||e.target.closest('button,input,textarea,select,summary,[data-action],[data-field],[data-bind],[data-output],output,img,canvas,a,[contenteditable],[data-export],[data-accept],[data-reorder],[data-region]'))return;const surface=document.querySelector('#surface');if(surface.scrollHeight>surface.clientHeight&&e.clientX>=surface.getBoundingClientRect().right-12)return;drag={x:e.screenX,y:e.screenY,moved:false};window.webkit.messageHandlers.card.postMessage({drag:'start',x:e.screenX,y:e.screenY})});
             document.addEventListener('mousemove',e=>{if(!drag)return;if(!drag.moved&&Math.hypot(e.screenX-drag.x,e.screenY-drag.y)<5)return;drag.moved=true;window.getSelection()?.removeAllRanges();window.webkit.messageHandlers.card.postMessage({drag:'move',x:e.screenX,y:e.screenY})});
             document.addEventListener('mouseup',e=>{
               if(!drag)return;

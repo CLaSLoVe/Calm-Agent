@@ -61,11 +61,14 @@ struct ProjectActivityControl: View {
         HStack(spacing: 4) {
             Button { model.toggleTaskPresentation(task.id) } label: {
                 HStack(spacing: 5) {
-                    Circle().fill(running ? tint.opacity(0.65 + 0.35 * pulse) : .secondary.opacity(0.4))
-                        .frame(width: 6, height: 6)
-                        .background(Circle().fill(tint.opacity(0.18 * pulse)).frame(width: 14,height: 14))
-                        .animation(model.motionReduced ? nil : .easeOut(duration: 0.07), value: pulse)
-                        .frame(width: 10)
+                    TaskActivityGlyph(model: model, task: task)
+                        .overlay(alignment: .bottomTrailing) {
+                            if running {
+                                Circle().fill(tint.opacity(0.7 + 0.3 * pulse)).frame(width: 5, height: 5)
+                                    .background(Circle().fill(tint.opacity(0.2 * pulse)).frame(width: 10, height: 10))
+                                    .animation(model.motionReduced ? nil : .easeOut(duration: 0.07), value: pulse)
+                            }
+                        }
                     VStack(alignment: .leading, spacing: 1) {
                         Text(task.title).font(.system(size: 10, weight: .medium)).truncationMode(.middle)
                         Text(signal.reading.isEmpty ? state : signal.reading)

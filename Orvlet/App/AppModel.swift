@@ -16,17 +16,27 @@ final class AppModel: ObservableObject {
         frame: NSRect(x: 0, y: 0, width: 110, height: 32), compact: NSRect(x: 0, y: 0, width: 110, height: 32),
         content: .zero, edge: nil)
     var compactSourceFrames: [UUID?: CGRect] = [:]
+    @Published var edgeParking: EdgeParking
+    @Published var edgeRevealed = false { didSet { refreshStackAttention() } }
+    @Published var edgeHoveredID: UUID?
+    @Published var edgeCardChoices: [String: Bool]
+    lazy var attachedCardSizes = AttachedCardSize.load(preferences)
+    var resizingCard: (id: UUID, size: NSSize)?
+    var measuredProjects: [UUID: CGFloat] = [:]
+    lazy var edgeHover = EdgeStripHover(model: self)
+    var onEdgeMove: ((EdgeMove) -> Void)?
     weak var activityStrip: UserActivityStrip?
     @Published var showsRequestProgress = false { didSet { refreshStackAttention() } }
     @Published var pendingCardTrash: [UUID: CardTrashCountdown] = [:] { didSet { refreshStackAttention() } }
     var libraryUndoPanel: NSPanel?
     var cardLibraryWindow: NSWindow?
+    weak var settingsWindow: NSWindow?
     @Published var libraryDeletion: [UUID] = []
     lazy var libraryMetadata = LibraryRecord.load(preferences)
     lazy var libraryPreviewRoot = (isLiveTest || preferences !== UserDefaults.standard
         ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         : AgentMemoryReset.desktop.root).appendingPathComponent("Card Previews", isDirectory: true)
-    @Published var draggingTaskID: UUID?
+    @Published var draggingTaskID: UUID? { didSet { refreshStackAttention() } }
     @Published var requestProgress: [UUID: [String]] = [:]
     var applicationCache: (date: Date, apps: [LaunchableApp])?
     #if DEBUG
@@ -109,7 +119,9 @@ final class AppModel: ObservableObject {
     @Published var detachedIDs: Set<UUID> = []
     @Published var timerWindowOwners: [UUID: UUID] = [:]
     var timerDrafts: [UUID: TimerCard.Draft] = [:]
-    var capsuleFrame: NSRect { shellLayout.presentedCompact }
+    var capsuleFrame: NSRect {
+        docked && shellLayout.edge == nil ? shellLayout.frame : shellLayout.presentedCompact
+    }
     var reservedWindowFrames: () -> [NSRect] = { [] }
     var cardReminderValues: [UUID: CardReminderObservation] = [:]
     @Published var clipboardSession: ClipboardSession?
@@ -222,6 +234,8 @@ final class AppModel: ObservableObject {
             ? UserDefaults(suiteName:FreshExperiment.newSuite())! : defaults
         #endif
         preferences = defaults
+        edgeParking = EdgeParking.restore(defaults)
+        edgeCardChoices = defaults.dictionary(forKey: "capsule.edgeCards") as? [String: Bool] ?? [:]
         let desktopProfile = defaults === UserDefaults.standard && !MemoryDatabase.runsChecks
         attachmentStore = AttachmentStore(defaults: defaults, desktop: desktopProfile)
         self.memoryURL = memoryURL ?? (desktopProfile ? MemoryDatabase.localURL : nil)
@@ -278,6 +292,16 @@ final class AppModel: ObservableObject {
         guard showingWeb, handoffSource?.taskID == selectedTaskID else { return nil }
         return handoffSource
     }
+    @Published var attachmentSelection:AttachmentBatch?
+    @Published var pendingTransfer:CardHandoff?
+    lazy var cardLinks:[CardLink]=CardLink.read(preferences) {
+        didSet { preferences.set(try? JSONEncoder().encode(cardLinks),forKey:CardLink.defaultsKey) }
+    }
+    var springJob:Task<Void,Never>?
+    var springTarget:(id:UUID,prior:UUID?)?
+    var attachmentUndo=[AttachmentEdit]()
+    var attachmentRedo=[AttachmentEdit]()
+    var cutBatch:(batch:AttachmentBatch,name:NSPasteboard.Name,version:Int)?
     let attachmentStore: AttachmentStore
     @Published var attachmentDrafts: AttachmentStore.Index = [:]
     var commandApplication: String?
@@ -303,6 +327,7 @@ final class AppModel: ObservableObject {
     var taskEvents: [TaskEvent] = []
     var requestedLocations: [UUID: TaskLocation] = [:]
     var dialogueJob: Task<Void, Never>?
+    var decidingSubmission: BarSubmission?
     @Published var commandActivity: UserActivity?
     var commandDismissal: Task<Void, Never>?
     struct SuspendedBar {
@@ -537,6 +562,12 @@ final class AppModel: ObservableObject {
     @Published var history: [HistoryEntry] = []
     @Published var settings = AppSettings.load() {
         didSet {
+            if oldValue.capsuleMode != settings.capsuleMode {
+                edgeHover.reset()
+                compactSourceFrames = [:]
+                onResize?(windowSize)
+                if docked { onShow?() }
+            }
             if oldValue.activeProfileID != settings.activeProfileID || oldValue.modelProvider != settings.modelProvider {
                 predictionEngine.revokeMaterials()
             }
@@ -566,7 +597,8 @@ final class AppModel: ObservableObject {
     var stackOpacity: Double { stackDimmed ? min(1, max(0.1, settings.inactiveStackOpacity)) : 1 }
     var stackNeedsAttention: Bool {
         taskActivityReceipts.values.contains { Date().timeIntervalSince($0.created) < 8 } || feedbackWakesStack
-            || pointerInside || shellExpanded || commandPanelVisible || showsRequestProgress || menuTracking || activeInteractions > 0
+            || pointerInside || edgeRevealed || draggingTaskID != nil || shellExpanded || commandPanelVisible
+            || showsRequestProgress || menuTracking || activeInteractions > 0
             || stackHasKeyboardFocus || !capsuleAttention.isEmpty || !pendingCardTrash.isEmpty
     }
     func refreshStackAttention() {
@@ -613,22 +645,22 @@ final class AppModel: ObservableObject {
     var lastObservation: [String: Any] = [:]
     var trackTitle: String { webTitle.isEmpty ? "Ferrila" : webTitle }
     var fullCompactSize: NSSize {
-        settings.compactLayout == .vertical
-            ? NSSize(width: 136, height: 40 + 38 * ambientTasks.count) : NSSize(width: microWidth, height: 44)
+        docked ? edgeStrip.size : floatingCompactSize
+    }
+    var floatingStrip: FloatingStripLayout {
+        FloatingStripLayout(vertical: settings.compactLayout == .vertical, count: ambientTasks.count)
+    }
+    var floatingCompactSize: NSSize {
+        floatingStrip.size
     }
     var compactSize: NSSize {
-        let full = fullCompactSize
-        guard stackDimmed else { return full }
-        guard !ambientTasks.isEmpty else { return NSSize(width: 48, height: 30) }
-        if ambientTasks.count == 1 { return NSSize(width: 120, height: 34) }
-        return settings.compactLayout == .vertical
-            ? NSSize(width: full.width, height: full.height - 32)
-            : NSSize(width: full.width - 90, height: full.height)
+        if docked { return edgeStrip.visible.size }
+        return stackDimmed ? floatingStrip.idle.size : floatingCompactSize
     }
     var windowSize: NSSize {
         if collapsed { return compactSize }
         if showingWeb { return preferredWebSize }
-        return cardWindowSize(selectedSideTask)
+        return attachedCardSize(selectedSideTask)
     }
     func cardWindowSize(_ card: SideTask?, surfaceHeight: CGFloat? = nil) -> NSSize {
         if card?.scratchpad != nil || card?.attachmentCollection == true { return NSSize(width: 350, height: 286) }
@@ -643,7 +675,7 @@ final class AppModel: ObservableObject {
         if let card, usesMusicCard(card) {
             return NSSize(width: 328, height: musicCardHeight(card) + 30)
         }
-        let tray = card.map { $0.offersAttachmentTray || !attachments(for: $0.id).isEmpty } ?? false
+        let tray = card.map { !$0.usesProjectFiles && ($0.offersAttachmentTray || !attachments(for: $0.id).isEmpty) } ?? false
         let output = card.flatMap { work.artifact(work.view($0.id)?.selected ?? $0.id)?.workflowOutput }
         let inlineImages = output != nil && card?.presentation.hasOutput == true && card?.presentation.showsImages == true
             && card.map { !attachments(for: $0.id).isEmpty } == true

@@ -271,7 +271,7 @@ struct TaskUserRequest {
 
 extension AppModel {
     func fitCardSurface(_ id: UUID, height: Double) {
-        guard height.isFinite, let i = sideTasks.firstIndex(where: { $0.id == id }) else { return }
+        guard height.isFinite, !hasManualCardSize(id), let i = sideTasks.firstIndex(where: { $0.id == id }) else { return }
         let height = max(100, height)
         let old = sideTasks[i].markup?.height ?? sideTasks[i].plan?.markup?.height ?? sideTasks[i].presentation.height
         guard abs(old - height) > 1 else { return }
@@ -325,6 +325,7 @@ extension AppModel {
             workJobTokens[id] = nil
         }
         _ = try projectPublishedWorkViews(views)
+        measuredProjects[id] = nil
         resolveTaskIssue(id, source: .interface)
         if surface.runtime != nil {
             let encoder = JSONEncoder()

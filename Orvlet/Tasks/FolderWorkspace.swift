@@ -107,6 +107,20 @@ nonisolated final class FolderWorkspace: @unchecked Sendable {
         }
     }
 
+    // Only the confirmed destination can be rechecked. No directory listing or
+    // additional access to the selected folder is offered by this receipt.
+    struct SavedFile: Sendable {
+        let id = UUID()
+        fileprivate let folder: FolderWorkspace
+        fileprivate let path: String
+        fileprivate let stamp: Stamp
+        var name: String { (path as NSString).lastPathComponent }
+        func verify() throws {
+            try folder.checkRoot()
+            guard try folder.at(path,folder.info) == stamp else { throw Problem.changed }
+        }
+    }
+
     let url: URL
     private let root: Int32
     private static let directoryFlags = O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC
@@ -294,7 +308,7 @@ nonisolated final class FolderWorkspace: @unchecked Sendable {
         return Plan(steps:steps,inputs:snapshot.files)
     }
 
-    private func store(_ data: Data, in fd: Int32, name: String, prior: Stamp?, backup: String?) throws {
+    private func store(_ data: Data, in fd: Int32, name: String, prior: Stamp?, backup: String?, issued:inout Bool) throws -> Stamp {
         let staging = backup ?? ".orvlet-" + UUID().uuidString
         let file = openat(fd,staging,O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,0o600)
         guard file >= 0 else { throw Problem.denied }
@@ -303,19 +317,24 @@ nonisolated final class FolderWorkspace: @unchecked Sendable {
         let handle = FileHandle(fileDescriptor:file,closeOnDealloc:true)
         try handle.write(contentsOf:data)
         try handle.synchronize()
+        var written = stat()
+        guard fstat(file,&written) == 0 else { throw Problem.denied }
+        let stamp = Stamp(written)
         try handle.close()
         try Task.checkCancellation()
         guard try info(fd,name) == prior else { throw Problem.changed }
         let flags = prior == nil ? RENAME_EXCL : RENAME_SWAP
         guard renameatx_np(fd,staging,fd,name,UInt32(flags)) == 0 else { throw Problem.conflict }
+        issued = true
         staged = false
         if let prior {
             guard let moved = try info(fd,staging), moved.inode == prior.inode, moved.device == prior.device else { throw Problem.partial }
         }
-        guard try bytes(fd,name,limit:data.count) == data else { throw Problem.partial }
+        guard try bytes(fd,name,limit:data.count) == data, try info(fd,name) == stamp else { throw Problem.partial }
+        return stamp
     }
 
-    func apply(_ plan: Plan) throws {
+    @discardableResult func apply(_ plan: Plan) throws -> [SavedFile] {
         try checkRoot()
         for (path,value) in plan.inputs {
             guard try at(path,{ try bytes($0,$1,limit:131072) }) == Data(value.utf8) else { throw Problem.changed }
@@ -325,7 +344,7 @@ nonisolated final class FolderWorkspace: @unchecked Sendable {
             guard target == (step.backup == nil ? nil : step.prior) else { throw Problem.changed }
             if let from = step.change.from, try at(from,info) != step.prior { throw Problem.changed }
         }
-        var done = 0
+        var issued = false, files = [SavedFile]()
         do {
             for step in plan.steps {
                 try Task.checkCancellation()
@@ -335,34 +354,39 @@ nonisolated final class FolderWorkspace: @unchecked Sendable {
                     switch change.op {
                     case .mkdir:
                         guard mkdirat(fd,name,0o700) == 0 else { throw Problem.conflict }
+                        issued = true
                         var item = stat()
                         guard fstatat(fd,name,&item,AT_SYMLINK_NOFOLLOW) == 0,
                               item.st_mode & S_IFMT == S_IFDIR else { throw Problem.partial }
                     case .write:
-                        try store(step.material?.data ?? Data(change.content!.utf8),in:fd,name:name,prior:step.prior,backup:step.backup)
+                        let stamp = try store(step.material?.data ?? Data(change.content!.utf8),in:fd,name:name,prior:step.prior,backup:step.backup,issued:&issued)
+                        files.append(SavedFile(folder:self,path:change.path,stamp:stamp))
                     case .move, .copy:
                         try at(change.from!) { source,original in
                             guard let prior = step.prior, try info(source,original) == prior else { throw Problem.changed }
                             if change.op == .move {
                                 guard renameatx_np(source,original,fd,name,UInt32(RENAME_EXCL)) == 0 else { throw Problem.conflict }
-                                guard try info(source,original) == nil, let current = try info(fd,name), current.inode == prior.inode, current.device == prior.device else { throw Problem.partial }
+                                issued = true
+                                guard try info(source,original) == nil, try info(fd,name) == prior else { throw Problem.partial }
+                                files.append(SavedFile(folder:self,path:change.path,stamp:prior))
                             } else {
                                 let data = try bytes(source,original,limit:TemporaryResources.capacity)
-                                try store(data,in:fd,name:name,prior:nil,backup:nil)
+                                let stamp = try store(data,in:fd,name:name,prior:nil,backup:nil,issued:&issued)
+                                files.append(SavedFile(folder:self,path:change.path,stamp:stamp))
                             }
                         }
                     }
                 }
-                done += 1
             }
-        } catch { throw done == 0 ? error : Problem.partial }
+            return files
+        } catch { throw issued ? Problem.partial : error }
     }
 }
 
 extension FolderWorkspace {
-    func commit(_ plan: Plan) async throws {
+    @discardableResult func commit(_ plan: Plan) async throws -> [SavedFile] {
         try Task.checkCancellation()
         let task = Task.detached { try self.apply(plan) }
-        try await withTaskCancellationHandler(operation:{ try await task.value },onCancel:{ task.cancel() })
+        return try await withTaskCancellationHandler(operation:{ try await task.value },onCancel:{ task.cancel() })
     }
 }

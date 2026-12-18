@@ -8,7 +8,7 @@
 
 **卡片何时调用模型？** 创建或修改带模型步骤的卡片时，宿主会用合成输入验证接口。点击卡片上标明发送给 AI 的按钮，才会把该步骤的文字、重新编码的图片或前一步结果发送给当前主模型。验证和运行都可能产生费用。发送前请移除敏感内容。详见[卡片模型接口](docs/card-model.zh-CN.md)。
 
-**WebKit 卡片如何粘贴图片？** 在卡片编辑区按 ⌘V 会把图片交给当前卡片。卡片未接收时，图片会保留为本机附件。使用卡片的粘贴按钮时，需在原生菜单中确认本次粘贴。卡片通过这个接口只收到重新编码的图片，剪贴板里的附带文字、来源链接和文件路径不会传入。
+**WebKit 工具如何接收图片和文件？** 在工具里按 ⌘V 或拖入文件时，Ferrila 会将内容交给对应的输入区。普通工具无法接收时，Ferrila 会提示你，剪贴板保持不变，也不会自动添加附件。指令栏、文件集合和明确使用附件的工作流仍可保存本机附件。剪贴板图片会重新编码，文件输入可收到文件名、类型和原始内容。随图片附带的剪贴板文字、来源链接和本机路径不会传入。使用工具的粘贴按钮时，按当前授权设置确认。
 
 **在 macOS 上打开应用或调用 Codex 时会发送什么？** 明确的应用名在本机匹配。需要判断意图时，选用的 Decision 服务可以收到经过筛选的请求和公共应用名称选项。已安装应用的清单和路径保存在本机。编程任务可交给已登录的 Codex CLI，使用其账户处理请求。同一任务的后续请求可带上经过筛选的近期对话。生成的文件保存在 Application Support/Orvlet/Codex 下各任务自己的目录中。
 
@@ -60,7 +60,7 @@
 
 **When do cards call a model?** The host checks AI workflows with synthetic inputs during creation or revision. Pressing a card’s AI send button sends that step’s text, re-encoded images or preceding result to the configured main model. Validation and use may incur charges. Remove sensitive content before sending.
 
-**How do images get pasted into WebKit cards?** Pressing ⌘V in a card’s editor offers the image to that card. If the card leaves the paste unhandled, Ferrila keeps the image as a local attachment. A card’s paste button requires confirmation in a native menu each time. The image paste interface provides only re-encoded pixels. Accompanying text, source links and file paths stay private.
+**How do WebKit tools receive images and files?** When you press ⌘V or drop a file in a tool, Ferrila sends the content to the corresponding input. If a standalone tool cannot accept it, Ferrila displays a message, leaves the clipboard unchanged and does not create an attachment. The command bar, file collections and workflows that explicitly use attachments can still keep local attachments. Ferrila re-encodes pasted image pixels. File inputs can receive the file name, type and original contents. Accompanying clipboard text, source links and local paths stay private. Paste buttons follow your confirmation settings.
 
 **What happens when I open an app or use Codex on macOS?** Ferrila matches explicit app names locally. For an ambiguous request, the selected Decision service can receive the screened request and public product-name choices. The installed app list and bundle paths stay on this Mac. Coding tasks can run through the signed-in Codex CLI using its account. Follow-ups can include screened recent conversation from the same task. Generated files remain in per-task folders under Application Support/Orvlet/Codex.
 

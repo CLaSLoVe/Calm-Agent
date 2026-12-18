@@ -22,6 +22,7 @@ struct StripSourceBounds: ViewModifier {
 struct ShellOutline: InsettableShape {
     var layout: ShellLayout?
     var fullscreen = false
+    var unframed = false
     var topTrim: CGFloat = 0
     var insetAmount: CGFloat = 0
 
@@ -37,6 +38,7 @@ struct ShellOutline: InsettableShape {
     }
 
     func path(in bounds: CGRect) -> Path {
+        if unframed { return Path(bounds) }
         let box = bounds.divided(atDistance: topTrim, from: .minYEdge).remainder
             .insetBy(dx: insetAmount, dy: insetAmount)
         let resting = RoundedRectangle(cornerRadius: max(0, 16 - insetAmount), style: .continuous)
@@ -125,14 +127,21 @@ struct ContentView: View {
     private var content: NSRect { model.sourceIsFullscreen ? playerFrame : model.shellLayout.localContent }
     private var viewport: NSRect { model.sourceIsFullscreen ? playerFrame : model.shellLayout.localVisibleContent }
     private var compact: NSRect { model.shellLayout.localCompact }
+    private var unframed: Bool { model.docked && !model.compactRailTucked && !model.sourceIsFullscreen }
     private var folding: Bool { model.shellLayout.foldingCard != nil && !model.sourceIsFullscreen }
+    private var detailOutline: ShellOutline {
+        let hideTitle = model.usesCardTitle && !cardTitle.visible && !model.taskShelfVisible &&
+            !folding && model.shellLayout.reveal == nil
+        return ShellOutline(unframed: !unframed, topTrim: hideTitle ? AttachedCardSize.title : 0)
+    }
     private var stripOpacity: Double {
         min(1, compact.width / max(1, model.fullCompactSize.width), compact.height / max(1, model.fullCompactSize.height))
     }
     private var outline: ShellOutline {
         let trim = model.compactRailTucked && model.usesCardTitle && !cardTitle.visible &&
             !model.taskShelfVisible && !folding && model.shellLayout.reveal == nil
-        return ShellOutline(layout: model.shellLayout, fullscreen: model.sourceIsFullscreen, topTrim: trim ? 30 : 0)
+        return ShellOutline(layout: model.shellLayout, fullscreen: model.sourceIsFullscreen,
+                            unframed: unframed, topTrim: trim ? 30 : 0)
     }
     private var detailOpacity: Double {
         if folding {
@@ -146,7 +155,7 @@ struct ContentView: View {
     private var verticalRail: Bool { model.shellLayout.edge == .left || model.shellLayout.edge == .right }
     var body: some View {
         ZStack(alignment: .topLeading) {
-            if !model.sourceIsFullscreen && model.shellLayout.edge != nil && !compact.isEmpty {
+            if !unframed && !model.sourceIsFullscreen && model.shellLayout.edge != nil && !compact.isEmpty {
                 Rectangle().fill(.primary.opacity(0.025 * stripOpacity))
                     .allowsHitTesting(false)
                     .frame(
@@ -172,6 +181,12 @@ struct ContentView: View {
                         ? max(1, content.height - (model.feedback == nil || model.sourceIsFullscreen ? 0 : model.feedbackSize.height))
                         : model.preferredWebSize.height
                 )
+                .overlay {
+                    if !model.collapsed, !model.taskShelfVisible, !model.sourceIsFullscreen,
+                       let id = model.selectedSideTask?.id {
+                        CardUpdatePulse(model: model, id: id, outline: ShellOutline(topTrim: outline.topTrim)).id(id)
+                    }
+                }
                 .scaleEffect(folding ? CalmMotion.cardScale(from: content.size, into: viewport.size) : 1)
                 .calmOpacity(folding || (!model.collapsed && !model.taskShelfVisible) ? 1 : 0,
                              reduced: model.motionReduced || folding)
@@ -179,7 +194,7 @@ struct ContentView: View {
                 .offset(x: folding ? (viewport.width - content.width) / 2 : content.minX - viewport.minX,
                         y: folding ? (viewport.height - content.height) / 2 : content.minY - viewport.minY)
                 .frame(width: viewport.width, height: viewport.height, alignment: .topLeading)
-                .clipped()
+                .clipShape(detailOutline)
                 .offset(x: viewport.minX, y: viewport.minY)
                 .allowsHitTesting(!model.collapsed && !model.taskShelfVisible)
                 .accessibilityHidden(model.collapsed || model.taskShelfVisible)
@@ -198,8 +213,21 @@ struct ContentView: View {
                     .frame(width: content.width, height: min(model.feedbackSize.height, content.height))
                     .offset(x: content.minX, y: content.maxY - min(model.feedbackSize.height, content.height))
             }
+            if model.usesCardTitle, !model.taskShelfVisible, !folding, model.shellLayout.reveal == nil,
+               let id = model.selectedSideTask?.id, !content.isEmpty {
+                AttachedCardResizeArea(model: model, id: id, visible: cardTitle.visible)
+                    .id(id)
+                    .frame(width: content.width, height: content.height)
+                    .offset(x: content.minX, y: content.minY)
+            }
             if !compact.isEmpty && !model.sourceIsFullscreen {
-                CalmStrip(model: model)
+                Group {
+                    if model.docked {
+                        EdgeStrip(model: model, layout: model.edgeStrip)
+                    } else {
+                        CalmStrip(model: model)
+                    }
+                }
                     .frame(width: compact.width, height: compact.height, alignment: model.shellLayout.edge == nil ? .bottomTrailing : .topLeading)
                     .clipped().opacity(stripOpacity)
                     .allowsHitTesting(!model.compactRailTucked).accessibilityHidden(model.compactRailTucked)
@@ -207,31 +235,27 @@ struct ContentView: View {
             }
         }
         .frame(width: model.shellLayout.frame.width, height: model.shellLayout.frame.height, alignment: .topLeading)
-        .background { WindowDragArea() }
-        .background {
-            ZStack {
-                Rectangle().fill(.regularMaterial)
-                LinearGradient(
-                    colors: scheme == .dark
-                        ? [
-                            Color(red: 0.14, green: 0.135, blue: 0.18).opacity(0.94),
-                            Color(red: 0.10, green: 0.095, blue: 0.14).opacity(0.94),
-                        ]
-                        : [
-                            Color(red: 0.98, green: 0.975, blue: 1).opacity(0.92),
-                            Color(red: 0.93, green: 0.925, blue: 0.965).opacity(0.9),
-                        ], startPoint: .topLeading, endPoint: .bottomTrailing)
-                LinearGradient(
-                    colors: [model.accent.opacity(0.055), .clear], startPoint: .topTrailing, endPoint: .bottomLeading)
+        .background(alignment: .topLeading) {
+            if unframed {
+                if !viewport.isEmpty {
+                    shellMaterial.overlay { WindowDragArea() }
+                        .frame(width: viewport.width, height: viewport.height)
+                        .clipShape(detailOutline)
+                        .offset(x: viewport.minX, y: viewport.minY)
+                }
+            } else {
+                shellMaterial.overlay { WindowDragArea() }
             }
         }
         .overlay {
-            ZStack {
-                outline.strokeBorder(scheme == .dark ? Color.white.opacity(0.13) : Color.white.opacity(0.9), lineWidth: 1)
-                outline.strokeBorder(model.accent.opacity(0.12), lineWidth: 0.5)
+            if !unframed {
+                ZStack {
+                    outline.strokeBorder(scheme == .dark ? Color.white.opacity(0.13) : Color.white.opacity(0.9), lineWidth: 1)
+                    outline.strokeBorder(model.accent.opacity(0.12), lineWidth: 0.5)
+                }
+                .calmOpacity(model.stackDimmed && !model.ambientTasks.isEmpty ? 0 : 1, reduced: model.motionReduced)
+                .allowsHitTesting(false)
             }
-            .calmOpacity(model.stackDimmed && !model.ambientTasks.isEmpty ? 0 : 1, reduced: model.motionReduced)
-            .allowsHitTesting(false)
         }
         .clipShape(outline)
         .contentShape(outline)
@@ -243,6 +267,23 @@ struct ContentView: View {
             if !model.sourceIsFullscreen { model.activeWindowPlayer?.exit() }
         }
         .onHover { model.pointerChanged($0) }
+    }
+
+    private var shellMaterial: some View {
+        ZStack {
+            Rectangle().fill(.regularMaterial)
+            LinearGradient(
+                colors: scheme == .dark
+                    ? [
+                        Color(red: 0.14, green: 0.135, blue: 0.18).opacity(0.94),
+                        Color(red: 0.10, green: 0.095, blue: 0.14).opacity(0.94),
+                    ]
+                    : [
+                        Color(red: 0.98, green: 0.975, blue: 1).opacity(0.92),
+                        Color(red: 0.93, green: 0.925, blue: 0.965).opacity(0.9),
+                    ], startPoint: .topLeading, endPoint: .bottomTrailing)
+            LinearGradient(colors: [model.accent.opacity(0.055), .clear], startPoint: .topTrailing, endPoint: .bottomLeading)
+        }
     }
 }
 
@@ -342,7 +383,13 @@ struct DetailContentView: View {
         }
     }
     private var toolbar: some View {
-        VStack(spacing: 0) {
+        let showing = model.showingWeb || model.visibleHandoff != nil
+        let pin = CardCommands.Action(id: model.pinned ? model.userText("取消固定", "Unpin card") :
+            model.userText("保持展开", "Keep open")) { model.pinned.toggle() }
+        let controls = model.selectedSideTask.map {
+            CardCommands(model: model, id: $0.id, pinAction: pin, usageVisible: showing ? nil : $usageVisible)
+        }
+        return VStack(spacing: 0) {
             HStack(spacing: 4) {
                 if let task = model.selectedSideTask {
                     CardCornerButton(model: model, task: task, floating: false, modifier: cardTitle.modifier)
@@ -365,18 +412,13 @@ struct DetailContentView: View {
                 }
                 Spacer(minLength: 4)
 
-                if let card = model.selectedSideTask {
-                    let showing = model.showingWeb || model.visibleHandoff != nil
-                    let pin = CardCommands.Action(id: model.pinned ? model.userText("取消固定", "Unpin card") :
-                        model.userText("保持展开", "Keep open")) { model.pinned.toggle() }
+                if let card = model.selectedSideTask, let controls {
                     if !model.collapsed {
                         CardQuickActions(model: model, owner: model.capsuleOwner(card.id), floating: false,
                                          pinned: model.pinned, pin: pin, revealed: cardTitle.shortcuts)
-                        if !showing, card.taskSurface?.markup.usage != nil {
-                            CardUsageButton(model: model, visible: $usageVisible)
-                        }
+                        CardChatButton(model: model, id: card.id)
                     }
-                    CardMoreMenu(model: model, task: card, pin: pin, showingCard: !showing) {
+                    CardMoreMenu(model: model, task: card, controls: controls, showingCard: !showing) {
                         if let tasks = pinnedTasksAction { Button(tasks.id, action: tasks.perform) }
                         if card.kind == .web || model.visibleHandoff != nil || model.libraryHasOriginal(card.id) {
                             Button(showing ? model.userText("显示卡片", "Show card") : model.userText("打开原件", "Show source")) {
@@ -392,7 +434,7 @@ struct DetailContentView: View {
                 }
             }.padding(.horizontal, 10).frame(height: 30).background {
                 WindowDragArea(
-                    cardCommands: model.selectedSideTask.map { CardCommands(model: model, id: $0.id) },
+                    cardCommands: controls,
                     onDoubleClick: model.selectedSideTask.map { task in
                         { model.openTaskFromDoubleClick(task.id) }
                     })
@@ -582,7 +624,7 @@ struct CommandPanelView: View {
             DraftAttachments(model: model)
             composerInput
         }
-        .acceptsFileDrop(model, target: model.commandAttachmentTarget)
+        .acceptsFileDrop(model, target: model.commandAttachmentTarget, composer:true)
         .onChange(of: model.commandAttachmentTarget) { _, _ in model.inspectedDraftAttachment = nil }
     }
 

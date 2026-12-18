@@ -111,6 +111,7 @@
                     exit(0)
                 }
                 if !remindersOnly {
+                    try await LocalProgramCheck.vectorDelivery(&checks)
                     checks += try await ProjectBoundaryCheck.composition()
                     checks += try await commandAttentionChecks()
                     checks += try await goalLoopChecks()
@@ -267,7 +268,59 @@
                     m.userText("已保存", "Saved") == "Saved", "English controls survive old preferences and a Chinese conversation.", &checks)
             }
             try await shortcutDuringDelivery(&checks)
+            try await shortcutDuringDecision(&checks)
             return checks
+        }
+
+        private static func shortcutDuringDecision(_ checks: inout [String]) async throws {
+            let trial = FreshExperiment(), model = trial.model
+            let app = GoalProtocolCheck.launcher(model)
+            model.settings.main = Endpoint(baseURL:"https://example.invalid/v1",model:AcceptanceModel.name)
+            model.settings.useFast = false
+            var release = false
+            defer {
+                release = true
+                model.cancelDialogue()
+                for task in model.sideTasks { model.removePresentation(task.id) }
+                app.commandPanel?.orderOut(nil)
+                app.panel.orderOut(nil)
+                trial.finish()
+            }
+            let request = "Arrange a recording"
+            try model.storeAttachments([.clipboardText("Recording notes")],to:nil)
+            let originals = model.attachments(for:nil)
+            model.commandUnderstandingCheck = { _ in
+                while !release { try await Task.sleep(for:.milliseconds(15)) }
+                return #"{"action":"ask","message":"Which room?","options":[{"title":"Studio","detail":"Use the studio."}]}"#
+            }
+            let first = Task { try await GoalProtocolCheck.enter(request,model:model,launcher:app) }
+            try await GoalProtocolCheck.waitFor { model.commandParked }
+            app.shortcut.receive(pressed:true)
+            app.shortcut.receive(pressed:false)
+            try require(!originals.isEmpty && model.attachments(for:nil).isEmpty,
+                "The next command has no access to the earlier draft's files", &checks)
+            model.commandUnderstandingCheck = { _ in #"{"action":"timer","seconds":300,"title":"Tea"}"# }
+            try await GoalProtocolCheck.enter("提醒我五分钟后泡茶",model:model,launcher:app)
+            try require(model.sideTasks.filter { $0.kind == .timer }.count == 1 &&
+                model.userActivities.contains { $0.title == request },
+                "A second Return starts its timer while the previous decision is still pending", &checks)
+            app.shortcut.receive(pressed:true)
+            app.shortcut.receive(pressed:false)
+            try await GoalProtocolCheck.waitFor { model.commandPanelVisible && model.composerField?.isEditable == true }
+            model.command = "Draft three"
+            try model.storeAttachments([.clipboardText("Other notes")],to:nil)
+            let nextFiles = model.attachments(for:nil)
+            release = true
+            try await first.value
+            guard let question = model.messages.first(where:{ $0.text == "Which room?" }),
+                  let owner = question.taskID else { throw PipelineFailure.presentation }
+            try require(model.command == "Draft three" && model.commandPanelVisible && model.dialogue == nil &&
+                model.unreadReplyIDs.contains(question.id) && model.userActivities.isEmpty &&
+                model.attachments(for:owner) == originals && model.attachments(for:nil) == nextFiles &&
+                model.messages.filter { $0.taskID == owner }.map(\.text) == [request,question.text],
+                "A late question stays unread with its own message and cannot replace the next draft", &checks)
+            model.openTaskConversation(owner)
+            try require(model.dialogue?.choices.first?.title == "Studio", "A background clarification remains actionable", &checks)
         }
 
         private static func shortcutDuringDelivery(_ checks: inout [String]) async throws {
@@ -837,7 +890,11 @@
             page.setUserPlaybackPaused(true)
             let root = "http://127.0.0.1:19244"
             func visit(_ path: String) async throws {
-                _ = try await page.action(["action": "navigate", "url": root + path])
+                do { _ = try await page.action(["action": "navigate", "url": root + path]) }
+                catch is PageReadUnavailable {
+                    let state = try? await page.evaluate("document.readyState + '/' + typeof window.__orvlet")
+                    throw AppError.message("History fixture \(path) unavailable, loading=\(page.webView.isLoading), reached=\(page.currentURL?.path == path), state=\(state ?? "no page")")
+                }
             }
             try await visit("/fixture")
             var unavailable = false

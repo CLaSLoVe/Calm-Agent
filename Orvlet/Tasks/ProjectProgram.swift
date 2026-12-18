@@ -86,7 +86,7 @@ struct ProjectProgram: Codable, Equatable {
         let string = ["type":"string"]
         let step: [String:Any] = ["type":"object", "required":["op"], "properties":[
             "op":["type":"string","enum":available.map(\.rawValue)], "code":string,
-            "filename":["type":"string","maxLength":200], "setup":["type":"string","maxLength":8192],
+            "filename":["type":"string","maxLength":255], "setup":["type":"string","maxLength":8192],
             "checks":LocalProgram.checkSchema, "dependencies":ProgramDependency.schema,
             "inputs":["type":"array","minItems":2,"items":["type":"integer","minimum":0],"description":"Ordered upstream references instead of from. JS reads input.text as a JSON array of UTF-8 strings. Python receives ordered files, names and references."] as [String:Any],
             "modules":["type":"object","additionalProperties":string,"description":"Local files. Python imports name.py or package/module.py. JS loads .js files in path order into the isolated global scope before the main body."] as [String:Any],

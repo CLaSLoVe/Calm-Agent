@@ -236,7 +236,8 @@ extension RequestRun {
             return
         }
         guard let id = context?.owner?.id, let task = model.sideTasks.first(where: { $0.id == id }),
-              task.kind == .workspace || task.attachmentCollection == true, attachments.isEmpty || task.workFile != nil || ownsLocalProject(id) else {
+              task.kind == .workspace || task.attachmentCollection == true,
+              attachments.isEmpty || task.workFile != nil || ownsLocalProject(id) || ownsLocalFileOutput(id) else {
             throw AppError.message(model.userText("这次没有交付可使用附件的工具，原文件已保留。", "No usable tool received these attachments. Your files are saved."))
         }
         let localFileSource = submittedDraft?.localFileSource
@@ -247,6 +248,12 @@ extension RequestRun {
         } else {
             try model.transferAttachments(localFiles, from: localFileSource, to: id)
         }
+    }
+
+    private func ownsLocalFileOutput(_ id:UUID) -> Bool {
+        guard let files = agent.publishedFiles[id], !files.isEmpty else { return false }
+        let outputs = model.attachments(for:id).filter { $0.produced == true && $0.localOnly == true }
+        return files.allSatisfy { file in outputs.contains(where:{ $0.id == file.id && $0.version == file.version }) }
     }
 }
 
@@ -276,14 +283,21 @@ extension AgentController {
             card.collectionDesign = design
             try ToolExecutionScope.current?.bindNewViews?([id])
             _ = try model.work.publishCollection(card,goalID:RequestRun.current?.goalID)
+            ToolExecutionScope.current?.effectStarted = true
         }
-        ToolExecutionScope.current?.effectStarted = true
         if !files.isEmpty {
             let previous = Set(model.attachments(for:id).map(\.id))
             try model.storeAttachments(files.map(AttachmentStore.Input.file),to:id,produced:true,localOnly:localOnly)
-            for item in model.attachments(for:id) where !previous.contains(item.id) {
-                _ = try model.attachmentURL(item)
-                ToolExecutionScope.current?.outcomes.append(.file(item.id,name:item.name))
+            // Staging errors roll back the batch. Only a committed manifest
+            // can leave an issued publication needing confirmation.
+            ToolExecutionScope.current?.effectStarted = true
+            let added = model.attachments(for:id).filter { !previous.contains($0.id) }
+            guard added.map(\.name) == files.map(\.lastPathComponent),
+                  try model.attachmentStore.load()[id] == model.attachmentDrafts[id] else { throw EffectUnconfirmed() }
+            for item in added {
+                guard let version = item.version else { throw EffectUnconfirmed() }
+                try version.check(model.attachmentURL(item))
+                recordFile(item.id,name:item.name,version:version,in:id)
             }
         }
         if let i = model.sideTasks.firstIndex(where: { $0.id == id }) {

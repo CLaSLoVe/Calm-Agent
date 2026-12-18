@@ -234,12 +234,22 @@ struct RequestFeedbackView: View {
                         .accessibilityLabel(model.userText("发送", "Send"))
                 }.padding(.horizontal, 9).frame(height: 28)
                     .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-                    .dropDestination(for: URL.self) { urls, _ in
-                        guard let id = feedback.taskID, feedback.id == model.feedback?.id,
-                              !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
-                        let saved = model.handleAttachmentDrop(urls, to: id)
-                        model.openTaskConversation(id)
-                        return saved
+                    .onDrop(of:CardExchange.accepted,isTargeted:nil) { providers in
+                        guard let id=feedback.taskID,!providers.isEmpty,feedback.id==model.feedback?.id else { return false }
+                        let token=feedback.id
+                        Task { @MainActor in
+                            do {
+                                var inputs=[AttachmentStore.Input]()
+                                for provider in providers { inputs.append(try await CardExchange.read(provider)) }
+                                guard model.feedback?.id==token else { return }
+                                if inputs.count==1,case .clipboardText(let text)=inputs[0] {
+                                    reply+=text
+                                } else if model.handleInputDrop(inputs,to:id,inCard:false) {
+                                    model.openTaskConversation(id)
+                                }
+                            } catch { model.attachmentIssue=(id,error.localizedDescription) }
+                        }
+                        return true
                     }
             } else {
                 Button(

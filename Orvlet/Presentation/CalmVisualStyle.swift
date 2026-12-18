@@ -26,7 +26,8 @@ enum CalmVisualStyle {
     // Both the initial compact tool and the expanded tool need the same design brief.
     static let toolDesign = """
         Use one main element for the whole tool. Its background fills the card edge to edge. Keep text and controls inset. For a drawing, game or editor, set main padding to zero and inset the controls inside. Let new results grow in normal flow. Reserve internal scrolling for long lists and editors.
-        Make the card a working tool. Let the object or activity determine the layout. Make the frequent gesture direct and its result prominent. Use spacing, alignment, type and one purposeful accent. The host supplies frame and title. Omit decorative outlines, nested panels, repeated headings, badges and tutorial copy. Keep units, input labels, consequences and actionable errors visible. Supply concise top-level usage for the host's ! button. Update it when gestures change.
+        Make the card a working tool. Let the object or activity determine the layout. Make the frequent gesture direct and its result prominent. Use spacing, alignment, type and one purposeful accent. The host supplies frame and title. Omit decorative outlines, nested panels, repeated headings, badges and tutorial copy. Keep units, input labels, consequences and actionable errors visible. Supply concise top-level usage for the host's How to use menu item. Update it when gestures change.
+        Walk through input, correction and handoff. Let people work on the visible object, correct an automatic proposal locally, and take the current result with them. Preserve other edits when switching items. Where useful let the result itself serve as the selector. Separate editing gestures from dragging a finished result. Exercise the real effect after a correction, including an alternative object when there are several.
         For familiar actions declare an empty button in the HTML, e.g. <button data-symbol="arrow.uturn.backward" aria-label="Undo"></button>. Choose a relevant SF Symbol and localized name. The host supplies icon, tooltip and text fallback. For ambiguous actions use a short visible verb. Use --ink, --muted, --tint, --soft and --line in both themes. Keep the native background or give the whole surface a purposeful color that supports both themes. Keep feedback local and neighboring controls still.
         Before committing, walk through each requested outcome from launch to the next use. Wire real gestures, keyboard handling and persistence as applicable. In app.checks give each distinct behavior a goal. Exercise a changed input and a follow-up or correction. Calculate expected results independently. Prefer resultSelector with exact text on the affected output, plus expect for saved data. Preview intricate spatial interactions with fictional data if needed. Keep simple tools on the direct path.
         """
@@ -114,6 +115,18 @@ enum CalmVisualStyle {
         :where(input,textarea,select){min-width:0}
         :where(input[type=range],input[type=checkbox],input[type=radio],select){cursor:pointer}
         :where(input:disabled,textarea:disabled,select:disabled){opacity:.6;cursor:default}
+        :where([data-region]){touch-action:none;user-select:none;-webkit-user-select:none;cursor:crosshair}
+        :where([data-export],[data-ferrila-grab],canvas[data-region-for],img:not([data-region],[data-source],[draggable=false])){cursor:grab}
+        :where([data-export]:active,[data-ferrila-grab]:active,canvas[data-region-for]:active){cursor:grabbing}
+        :where(canvas[data-region-for][data-selected]){outline:2px solid var(--tint);outline-offset:2px}
+        :where([data-ferrila-drop],[data-ferrila-pick]){outline:2px solid var(--tint);outline-offset:2px}
+        :where([data-ferrila-pick]){cursor:copy}
+        :where([data-ferrila-drop=reject],[data-ferrila-linked=broken]){outline:1px dashed #bb654f;outline-offset:2px}
+        :where([data-ferrila-drop=convert],[data-ferrila-drop=replace]){outline-style:dashed}
+        :where([data-ferrila-linked=active]){box-shadow:inset 2px 0 var(--tint)}
+        :where([data-ferrila-selected],[data-ferrila-related]){background:color-mix(in srgb,var(--tint) 14%,transparent)}
+        :where([data-ferrila-related]){box-shadow:inset 2px 0 var(--tint)}
+        :where(table[data-export]){user-select:none;-webkit-user-select:none}
         :where(input[type=file]){
           width:100%;min-height:44px;line-height:1.3;text-align:center;
           border:1px dashed color-mix(in srgb,var(--tint) 45%,transparent);border-radius:var(--radius);

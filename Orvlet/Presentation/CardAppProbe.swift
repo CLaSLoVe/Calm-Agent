@@ -115,6 +115,7 @@ enum CardAppProbe {
         let copied: Set<ClipboardFormat>
         let height: Double
         var pastes = Set<CardAppSession.PasteBinding>()
+        var pickers = [String]()
     }
 
     @discardableResult
@@ -153,6 +154,26 @@ enum CardAppProbe {
                 windowNumber:panel.windowNumber, context:nil, eventNumber:1, clickCount:1, pressure:1) else { throw PipelineFailure.execution }
             if type == .leftMouseDown { web.mouseDown(with:e) } else { web.mouseUp(with:e) }
         }
+    }
+
+    // Send directly to the isolated WebKit view. DOM dispatchEvent cannot
+    // exercise pointer capture or the host's trusted-gesture handlers.
+    private static func drag(_ web: WKWebView, points: [Double]) async throws {
+        guard let window=web.window, points.count==4 else { throw PipelineFailure.presentation }
+        func event(_ type:NSEvent.EventType,_ t:Double) throws -> NSEvent {
+            let x=points[0]+(points[2]-points[0])*t, y=points[1]+(points[3]-points[1])*t
+            let p=web.convert(NSPoint(x:x,y:web.isFlipped ? y : web.bounds.height-y),to:nil)
+            guard let e=NSEvent.mouseEvent(with:type,location:p,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,
+                windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1) else { throw PipelineFailure.execution }
+            return e
+        }
+        web.mouseDown(with:try event(.leftMouseDown,0))
+        defer { if let up=try? event(.leftMouseUp,1) { web.mouseUp(with:up) } }
+        _ = try await web.evaluateJavaScript("true")
+        for index in 1...8 {
+            web.mouseDragged(with:try event(.leftMouseDragged,Double(index)/8))
+        }
+        _ = try await web.evaluateJavaScript("true")
     }
 
     static func press(_ web: WKWebView, key: String = "\r", code: UInt16 = 36, flags: NSEvent.ModifierFlags = []) throws {
@@ -332,7 +353,11 @@ enum CardAppProbe {
                     }
                     if !steps.isEmpty { try verifyGeometry(try await inspect(web)) }
                     if let missing = goals.subtracting(verifiedGoals).sorted().first {
-                        throw failure("Verify the outcome for " + String(missing.prefix(160)) + " with a changed value, text, pixels or completed copy.",.coverage)
+                        let id = JSONText.encode(String(missing.prefix(160)))
+                        let issue = steps.contains { $0.goal == missing }
+                            ? "The check with goal \(id) did not prove a change."
+                            : "No interaction check has goal \(id). Set this ID on the step that triggers the effect."
+                        throw failure("\(issue) Verify a changed saved value, text, pixels or completed copy on that step. Keep the other checks.",.coverage)
                     }
                     guard copyControls.isSubset(of:testedCopies) else {
                         throw failure("Verify each copy control and requested clipboard format with a real click, copiedType and copied or copiedFrom.",.clipboard)
@@ -370,7 +395,12 @@ enum CardAppProbe {
                     observation["changed"] = patch.count
                 }
                 try Task.checkCancellation()
-                return (patch, observation, Verification(copied:verifiedFormats,height:height,pastes:session.sampledPastes))
+                var result = Verification(copied:verifiedFormats,height:height,pastes:session.sampledPastes)
+                if mode == .verify && steps.contains(where:{ $0.sampleFile != nil }) {
+                    result.pickers = try await web.callAsyncJavaScript("return window.cardObjects.pickers()",
+                        arguments:[:],in:nil,contentWorld:world) as? [String] ?? []
+                }
+                return (patch, observation, result)
             }
         } catch is CancellationError {
             throw CancellationError()
@@ -578,7 +608,13 @@ enum CardAppProbe {
         session.probePreview = { activated.append(Activation(action:"$preview." + $0,fields:[:])) }
         defer { session.action = nil; session.stop = nil; session.probePreview = nil }
         let result = try await web.callAsyncJavaScript(interact, arguments: arguments, in: nil, contentWorld: world)
-        guard let interaction = result as? String else { throw failure("\(label) could not interact with this control") }
+        let interaction:String
+        if mode == .verify, let points=result as? [Double], session.isolated {
+            try await drag(web,points:points)
+            interaction="local"
+        } else if let name=result as? String {
+            interaction=name
+        } else { throw failure("\(label) could not interact with this control") }
         let bound = interaction.hasPrefix("host:") ? String(interaction.dropFirst(5)) : nil
         var kind = bound == nil ? interaction : "host"
         guard ["local","host","copy","field","keyboard","download","import"].contains(kind) else {
@@ -824,6 +860,12 @@ enum CardAppProbe {
     if (control) {
       if (drag || value !== null) return 'needs a click or key on the registered control';
       return 'host:' + (control.hasAttribute('data-stop') ? '$stop' : control.dataset.action);
+    }
+    // Directly delivered AppKit events don't set the physical button mask.
+    // Author-only scripts still use the local pointer sequence with buttons=1.
+    if (verifying && drag && target.closest('[data-region],[data-reorder]')) {
+      const end=point(toX ?? px,toY ?? py);
+      return [start.clientX,start.clientY,end.clientX,end.clientY];
     }
     const copy = copying || !!target.closest('[data-copy]');
     if (editing && copy) return 'cannot write to the system clipboard';

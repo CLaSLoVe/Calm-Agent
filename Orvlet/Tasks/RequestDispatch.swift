@@ -2,6 +2,60 @@ import Combine
 import SwiftUI
 import WebKit
 
+// One Return owns its inputs through the first model call. Reopening the bar
+// changes where feedback goes, never what this submission can operate on.
+@MainActor
+final class BarSubmission {
+    let id: UUID
+    let text: String
+    let owner: UUID?
+    var turns: [DialogueTurn]
+    private(set) var detached = false
+    private(set) var fileOwner: UUID?
+    let source: UUID?
+    let files: [LocalAttachment]
+
+    init(id: UUID, text:String, turns:[DialogueTurn], snapshot:CommandSnapshot) {
+        self.id = id
+        self.text = text
+        self.turns = turns
+        owner = snapshot.owner
+        source = snapshot.attachmentSource
+        files = snapshot.localFiles
+    }
+
+    func detach(in model:AppModel) throws {
+        if !files.isEmpty && owner == nil {
+            try model.transferAttachments(files,from:source,to:id)
+            fileOwner = id
+        }
+        detached = true
+    }
+
+    // Permission prompts and source review use the single interactive editor.
+    // They may resume only after the newer session has ended.
+    func resumeReview(in model:AppModel, before deadline:TimeInterval) async throws {
+        guard detached else { return }
+        while model.commandSessionActive || model.suspendedBar != nil || !model.command.isEmpty ||
+                model.dialogue != nil || model.selectionConsent != nil || model.composerMarked || model.voiceInput.active {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { throw URLError(.timedOut) }
+            try await Task.sleep(for:.milliseconds(100))
+        }
+        try Task.checkCancellation()
+        guard ProcessInfo.processInfo.systemUptime < deadline else { throw URLError(.timedOut) }
+        guard let action = model.directActions.removeValue(forKey:id) else { throw CancellationError() }
+        detached = false
+        model.barMode = owner.map(AppModel.BarMode.reply) ?? (source == AppModel.newTaskDraft ? .newTask : .automatic)
+        model.conversationHistoryVisible = owner != nil
+        model.commandParked = true
+        model.command = text
+        model.dialogueTurns = turns
+        model.commandActivity = action.activity
+        model.dialogueJob = action.job
+        model.dialogue = .choosingDelivery
+    }
+}
+
 @MainActor
 extension AppModel {
     private static let selectionAccessKey = "selectionAllowedOrigins.v1"
@@ -98,6 +152,20 @@ extension AppModel {
         voiceInput.cancel()
         dialogue = .choosingDelivery
         dialogueJob = Task {
+            var entry: BarSubmission?
+            defer {
+                if let entry {
+                    if decidingSubmission === entry { decidingSubmission = nil }
+                    if entry.detached {
+                        directActions[entry.id] = nil
+                        if Task.isCancelled, let owner = entry.fileOwner, !attachments(for:owner).isEmpty,
+                           !messages.contains(where:{ $0.taskID == owner }) {
+                            let mid = recordSubmission(entry.text,owner:owner,submission:entry)
+                            rememberRetry(entry.text,for:owner,source:mid)
+                        }
+                    }
+                }
+            }
             do {
                 await barContext.awaitCapture()
                 let accepted = fileInput == .editor && owner == nil && attachments(for: commandAttachmentTarget).isEmpty ? predictionEngine.submissionContext(forced: forceNewTask) : nil
@@ -117,20 +185,37 @@ extension AppModel {
                 } else { selected = nil }
                 let goal = GoalSubmission(request:text,history:history,conversation:ticket,
                                           answerDisplay:answerDisplay,conversationDestination:selected)
+                let submitted = BarSubmission(id:commandActivity?.id ?? UUID(),text:text,turns:dialogueTurns,snapshot:snapshot)
+                entry = submitted
+                snapshot.submission = submitted
+                decidingSubmission = submitted
+                if pendingNavigation == .shortcut { selectChat(true,automatic:true) }
+                let captured = snapshot
+                let deadline = DecisionLimit.end(after:50)
                 let decision = try await DecisionLimit.run(seconds: 50) { [self] in
-                    try await goal.firstStep(in:self,snapshot:snapshot)
+                    try await goal.firstStep(in:self,snapshot:captured)
                 }
                 try Task.checkCancellation()
-                guard pendingCommandUnedited else {
+                if decidingSubmission === submitted { decidingSubmission = nil }
+                guard submitted.detached || pendingCommandUnedited else {
                     dialogue = nil
                     resumeParkedCommand()
                     refreshCommandSuggestions()
                     return
                 }
-                try await applyDecision(decision, text: text, snapshot: snapshot.binding(decision, submission: text))
+                let bound = try snapshot.binding(decision, submission:text)
+                if submitted.detached {
+                    for id in decision.requestedSources.compactMap({ bound.sources[$0]?.selectionID }) where !predictionEngine.containsSelection(id) {
+                        throw AppError.message(settings.commandBarLanguage.text("选区已变化，请重新选择。", "The selection changed. Select the text again."))
+                    }
+                    if decision.action == .desktop || decision.action == .launch || !decision.requestedSources.isEmpty {
+                        try await submitted.resumeReview(in:self,before:deadline)
+                    }
+                }
+                try await applyDecision(decision, text:text, snapshot:bound)
             } catch is CancellationError {} catch {
                 guard !Task.isCancelled else { return }
-                guard pendingCommandUnedited else { dialogue = nil; resumeParkedCommand(); return }
+                guard entry?.detached == true || pendingCommandUnedited else { dialogue = nil; resumeParkedCommand(); return }
                 let message: String
                 if let failure = error as? CommandResolutionFailure {
                     switch failure {
@@ -158,25 +243,29 @@ extension AppModel {
                         ? settings.commandBarLanguage.text("目标任务已变化，请重新选择。", "The task changed. Please select it again.")
                         : settings.commandBarLanguage.text("未能理解这条指令，请重试。", "I couldn't interpret this request. Please try again.")
                 } else { message = error is AppError ? error.localizedDescription : friendlyFailure(error) }
-                showCommandFailure(message)
+                if let entry, entry.detached {
+                    let owner = entry.owner ?? entry.id
+                    let mid = recordSubmission(text,owner:owner,submission:entry)
+                    rememberRetry(text,for:owner,source:mid)
+                    deliverReply(message,kind:.failure,taskID:owner)
+                } else { showCommandFailure(message) }
             }
         }
     }
 
-    private func submitControl(_ operation: String, target: UUID, request: String) throws {
-        guard let action = TaskControl(rawValue: operation) else { throw PipelineFailure.interpretation }
-        try applyControl(action, to: target)
-        _ = commitCommand(request, owner: target, answersQuestion: false)
-    }
-
     private func recordExchange(_ text: String, reply: String, choices: [DialogueChoice] = [],
-                                owner: UUID?, question: Bool, localReply: String? = nil) {
-        let group = dialogueTurns.last?.clarificationID ?? UUID()
-        let thread = messages.last(where: { $0.requestID == group })?.taskID ?? owner ?? UUID()
+                                owner: UUID?, question: Bool, localReply: String? = nil, submission:BarSubmission? = nil) {
+        let group = (submission?.turns ?? dialogueTurns).last?.clarificationID ?? UUID()
+        let thread = messages.last(where: { $0.requestID == group })?.taskID ?? owner ?? submission?.id ?? UUID()
         appendMessage(text, isUser:true, taskID:thread, requestID:group)
         let replies = question ? questionChoices(choices) : []
         let mid = appendMessage(reply, isUser:false, taskID:thread, requestID:group, excludedFromRecall:localReply != nil,
                                 replyChoices: question ? replies : nil)
+        if submission?.detached == true {
+            if question { goalConversations.barQuestions[thread] = mid }
+            unreadReplyIDs.insert(mid)
+            return
+        }
         dialogueTurns.append(.init(request:text, reply:localReply ?? reply, messageID:mid, clarificationID:question ? group : nil, choices:replies))
         dialogueTurns = GoalConversationMemory.bounded(dialogueTurns)
         command = ""
@@ -186,8 +275,8 @@ extension AppModel {
 
     @discardableResult
     func recordSubmission(_ text:String, owner:UUID, requestID:UUID? = nil,
-                          localOnly:Bool = false) -> UUID {
-        let group = dialogueTurns.last?.clarificationID
+                          localOnly:Bool = false, submission:BarSubmission? = nil) -> UUID {
+        let group = (submission?.turns ?? dialogueTurns).last?.clarificationID
         var thread = owner
         if let group, let prior = messages.last(where: { $0.requestID == group })?.taskID, prior != owner {
             let reusable = canMaterializeConversation(prior)
@@ -212,7 +301,13 @@ extension AppModel {
     }
 
     private func commitCommand(_ text: String, owner: UUID, restoreFocus: Bool = true,
-                               awaitingContent: Bool = false, answersQuestion: Bool = true) -> UUID {
+                               awaitingContent: Bool = false, answersQuestion: Bool = true, submission:BarSubmission? = nil) -> UUID {
+        if let submission, submission.detached {
+            let message = recordSubmission(submission.text,owner:owner,submission:submission)
+            if answersQuestion, let last = messages.last(where: { !$0.isUser && $0.taskID == owner }),
+               reminders.contains(where: { $0.id == last.id && $0.needsInput }) { dismissReminder(last.id) }
+            return message
+        }
         voiceInput.cancel()
         if conversationTaskID == nil { predictionEngine.submitted(awaitingContent: awaitingContent) }
         backgroundRequest = true
@@ -350,26 +445,30 @@ extension AppModel {
     }
 
     private func applyDecision(_ decision: CommandDecision, text: String, snapshot: CommandSnapshot) async throws {
+        let submission = snapshot.submission
+        var turns = submission?.turns ?? dialogueTurns
         let target = try snapshot.resolve(decision, in: self)
         // A question is a possible destination, not permission to move its exchange.
         // Only a selected reply or an explicit conversation keeps that question active.
         let conversation = decision.submission?.conversationDestination
         try conversation?.check(in:self)
-        if let group = dialogueTurns.last?.clarificationID {
+        if let group = turns.last?.clarificationID {
             let selected = conversation?.task ?? snapshot.owner
             if selected == nil || !messages.contains(where: { $0.requestID == group && $0.taskID == selected }) {
-                dialogueTurns.removeAll { $0.clarificationID == group }
+                turns.removeAll { $0.clarificationID == group }
             }
         }
         // A historical turn can identify a conversation. Only its current question can supply choices.
         if let conversation, let last = messages.last(where: { $0.taskID == conversation.task }),
-           last.replyChoices != nil, last.issueResolved != true, dialogueTurns.last?.messageID != last.id,
+           last.replyChoices != nil, last.issueResolved != true, turns.last?.messageID != last.id,
            decision.submission?.history.contains(where: { $0.messageID == last.id && $0.clarificationID != nil }) == true {
-            dialogueTurns = pendingExchanges(for:conversation.task, endingAt:last)
-            guard dialogueTurns.last?.messageID == last.id else { throw PipelineFailure.targetUnavailable }
+            turns = pendingExchanges(for:conversation.task, endingAt:last)
+            guard turns.last?.messageID == last.id else { throw PipelineFailure.targetUnavailable }
         }
-        let thread = dialogueTurns.last?.clarificationID
-        let pending = dialogueTurns.filter { thread != nil && $0.clarificationID == thread }
+        submission?.turns = turns
+        if submission?.detached != true { dialogueTurns = turns }
+        let thread = turns.last?.clarificationID
+        let pending = turns.filter { thread != nil && $0.clarificationID == thread }
         let request = decision.action == .task && decision.submission != nil ? text : (pending.map(\.request) + [text]).joined(separator: "\n")
         let id = target ?? UUID()
         if decision.fileUse == .unavailable || (!snapshot.localFiles.isEmpty &&
@@ -384,9 +483,9 @@ extension AppModel {
                 try verifyCollection(decision, snapshot: snapshot, id: id)
                 try Task.checkCancellation()
                 guard try snapshot.resolve(decision, in: self) == target,
-                      pendingCommandUnedited else { throw PipelineFailure.targetUnavailable }
+                      submission?.detached == true || pendingCommandUnedited else { throw PipelineFailure.targetUnavailable }
                 let card = try prepareCollection(decision, request: request, snapshot: snapshot, id: id)
-                _ = commitCommand(request, owner: id)
+                _ = commitCommand(request, owner: id, submission:submission)
                 publishCollection(card, request: request, location: decision.location)
                 recordToolDelivery(success: true, repaired: false)
             } catch is CancellationError { throw CancellationError() }
@@ -396,7 +495,7 @@ extension AppModel {
             }
         case .ask, .answer:
             recordExchange(text, reply:decision.message!, choices:decision.action == .ask ? decision.options ?? [] : [],
-                           owner:decision.submission?.conversationDestination?.task ?? target ?? snapshot.owner, question:decision.action == .ask)
+                           owner:decision.submission?.conversationDestination?.task ?? target ?? snapshot.owner, question:decision.action == .ask, submission:submission)
         case .activity:
             let days = decision.days ?? 7
             guard let scope = decision.operation else { throw PipelineFailure.interpretation }
@@ -417,7 +516,7 @@ extension AppModel {
                 return item.updated.formatted(date: .abbreviated, time: .shortened) + "  " + String(item.title.prefix(80)) + " · " + state
             }
             recordExchange(text, reply:([summary] + lines).joined(separator:"\n"), owner:snapshot.owner,
-                           question:false, localReply:summary)
+                           question:false, localReply:summary, submission:submission)
         case .desktop:
             let app = decision.application == "current" ? snapshot.application : decision.application
             guard let app, let action = DesktopOperation.Action(rawValue: decision.operation ?? "") else { throw PipelineFailure.targetUnavailable }
@@ -431,7 +530,7 @@ extension AppModel {
             let appName = LaunchableApp.key(decision.application!)
             let matches = launchableApplications().filter { $0.names.contains(appName) || $0.bundleID.lowercased() == appName }
             guard matches.count == 1, let app = matches.first else {
-                recordExchange(text, reply:"Which app? Please give its full name.", owner:snapshot.owner, question:true)
+                recordExchange(text, reply:"Which app? Please give its full name.", owner:snapshot.owner, question:true, submission:submission)
                 return
             }
             try await requestDesktop(DesktopOperation(appName: app.name, action: .focus, chinese: false, launchRequest: text) { [weak self] in
@@ -445,11 +544,11 @@ extension AppModel {
             let input = decision.source!
             if input == .missing {
                 let ask = settings.commandBarLanguage.text("贴一下原文或文件路径。", "Paste the text or file path here.")
-                recordExchange(text, reply:ask, owner:snapshot.owner, question:true)
+                recordExchange(text, reply:ask, owner:snapshot.owner, question:true, submission:submission)
                 return
             }
             if input == .inline {
-                let message = commitCommand(request, owner: id, awaitingContent: true)
+                let message = commitCommand(request, owner: id, awaitingContent: true, submission:submission)
                 requestedLocations[id] = decision.location
                 readingRequests.begin(request, id: id, messageID: message, intent: decision.intent!, input: .inline)
                 return
@@ -462,11 +561,11 @@ extension AppModel {
             try setCardModel(.sol, in: target, expecting: selection)
             let reply = userText("这张卡从下次运行起使用 Sol。点卡片底部的 Sol 可以换回 Luna。",
                                  "This card will use Sol on future runs. To switch back, open the model menu at the bottom of the card and choose Luna.")
-            recordExchange(text, reply: reply, owner: target, question: false)
+            recordExchange(text, reply: reply, owner: target, question: false, submission:submission)
         case .readingLayout, .followUp:
             guard let target, let index = sideTasks.firstIndex(where: { $0.id == target }),
                   var reading = sideTasks[index].reading else { throw PipelineFailure.targetUnavailable }
-            let message = commitCommand(request, owner: target)
+            let message = commitCommand(request, owner: target, submission:submission)
             if decision.action == .followUp {
                 readingRequests.submit(request, id: target, messageID: message)
             } else {
@@ -487,15 +586,17 @@ extension AppModel {
             guard let target else { throw PipelineFailure.targetUnavailable }
             if decision.action == .recoverPlayback {
                 guard recoverPlayback(target) else { throw PipelineFailure.targetUnavailable }
-                _ = commitCommand(request, owner: target, answersQuestion: false)
+                _ = commitCommand(request, owner: target, answersQuestion: false, submission:submission)
             } else {
                 guard let operation = decision.operation else { throw PipelineFailure.interpretation }
-                try submitControl(operation, target: target, request: request)
+                guard let action = TaskControl(rawValue:operation) else { throw PipelineFailure.interpretation }
+                try applyControl(action,to:target)
+                _ = commitCommand(request, owner:target, answersQuestion:false, submission:submission)
             }
         case .show:
             guard let target else { throw PipelineFailure.targetUnavailable }
             let thread = snapshot.owner ?? target
-            let submitted = commitCommand(text, owner:thread, restoreFocus:false, answersQuestion:false)
+            let submitted = commitCommand(text, owner:thread, restoreFocus:false, answersQuestion:false, submission:submission)
             let confirmed = (try? await revealProject(target)) != nil
             guard !Task.isCancelled, let entry = messages.last(where:{ $0.taskID == thread && $0.isUser }),
                   entry.id == submitted else { return }
@@ -527,7 +628,7 @@ extension AppModel {
             let goal = decision.submission?.id ?? UUID(), attempt = UUID()
             work.begin(goalID:goal,runID:attempt,request:text)
             let token = try work.reserveEffect(runID:attempt,operation:"timer_start",newViews:[task.id],wholeGoal:true)
-            _ = commitCommand(request, owner: task.id)
+            _ = commitCommand(request, owner: task.id, submission:submission)
             requestedLocations[task.id] = decision.location
             installCountdown(task, fromCommand: true)
             presentNewTask(task.id, request: request)
@@ -542,7 +643,7 @@ extension AppModel {
         case .everyday:
             guard let card = InstalledProject.local(decision.operation,in:preferences) else { throw PipelineFailure.interpretation }
             let fresh = UUID()
-            _ = commitCommand(request, owner: fresh)
+            _ = commitCommand(request, owner: fresh, submission:submission)
             requestedLocations[fresh] = decision.location
             defer { requestedLocations[fresh] = nil }
             do { try await openInstalledCopy(card, request: request, id: fresh, content: decision.message, items: decision.items) }
@@ -550,7 +651,7 @@ extension AppModel {
                 deliverReply(error.localizedDescription, kind: .failure, taskID: fresh)
             }
         case .settings, .expand, .collapse, .hide:
-            _ = commitCommand(text, owner: id)
+            _ = commitCommand(text, owner: id, submission:submission)
             switch decision.action {
             case .settings: onSettings?()
             case .expand: reveal()
@@ -561,15 +662,15 @@ extension AppModel {
             guard let target, target == snapshot.owner, let handle = decision.memoryHandle, memoryChoices(for: target)[handle] != nil else {
                 throw PipelineFailure.targetUnavailable
             }
-            let message = commitCommand(text, owner: target)
+            let message = commitCommand(text, owner: target, submission:submission)
             _ = handleForgetRequest(text, task: target, messageID: message, handle: handle)
         case .siteReport:
-            _ = commitCommand(text, owner: id)
+            _ = commitCommand(text, owner: id, submission:submission)
             if !handleSiteReport(text, owner: id, reference: target, siteURL: decision.siteURL) {
                 deliverReply("Specify the website.", kind: .needsInput, taskID: id)
             }
         case .groupEdit:
-            let message = commitCommand(request, owner: UUID())
+            let message = commitCommand(request, owner: UUID(), submission:submission)
             startCommand(request, receivedAt: snapshot.receivedAt, messageID: message, conversationReference: snapshot.owner, submission:decision.submission, resolveGroup: true)
         case .codex: throw CodexCommand.disabled
         case .task:
@@ -594,10 +695,10 @@ extension AppModel {
            !restoreHistoryTask(destination, showCard: false) { throw PipelineFailure.targetUnavailable }
         let conversation = decision.submission?.conversationDestination
         try conversation?.check(in:self)
-        let thread = conversation?.task ?? destination ?? UUID()
+        let thread = conversation?.task ?? destination ?? snapshot.submission?.fileOwner ?? UUID()
         let expectsAnswer = decision.submission?.deliveries?.contains { $0.evidence == .answer } == true
         let message = commitCommand(request, owner: thread,
-                                    awaitingContent: decision.action == .task && (destination == nil || expectsAnswer))
+                                    awaitingContent: decision.action == .task && (destination == nil || expectsAnswer), submission:snapshot.submission)
         if let index = messages.lastIndex(where: { $0.id == message }) {
             messages[index].localFileSource = snapshot.attachmentSource
             messages[index].acceptanceCriteria = decision.criteria
@@ -636,6 +737,7 @@ extension AppModel {
         }
         if !isLiveTest, mainServiceState == "unavailable" {
             checkModelConnections(taskID: taskID ?? messageID.flatMap { id in messages.first { $0.id == id }?.taskID })
+            if let messageID, !ownsCommandDelivery(messageID), commandSessionActive { return }
             if commandSessionActive && (!command.isEmpty || composerMarked || voiceInput.active) { return }
             selectChat(true, conversation: taskID)
             if messageID == nil && command.isEmpty { command = text }
@@ -652,7 +754,9 @@ extension AppModel {
             return
         }
         if let goal = submission, let saved = goal.resume, work.resumable(goal.id)?.id != saved.id {
-            showCommandFailure(PipelineFailure.targetUnavailable.localizedDescription)
+            if let messageID, !ownsCommandDelivery(messageID), let owner = messages.first(where:{ $0.id == messageID })?.taskID {
+                deliverReply(PipelineFailure.targetUnavailable.localizedDescription, kind:.failure,taskID:owner)
+            } else { showCommandFailure(PipelineFailure.targetUnavailable.localizedDescription) }
             return
         }
         let run = RequestRun(model:self, forceNewTask:forceNewTask, submission:submission)

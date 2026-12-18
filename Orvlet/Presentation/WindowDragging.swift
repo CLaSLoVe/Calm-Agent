@@ -12,6 +12,10 @@ enum CardModifierAction {
         default: self = .standard
         }
     }
+
+    func resolved(protected: Bool) -> Self {
+        self == .trash && protected ? .close : self
+    }
 }
 
 struct CardTitleState: Equatable {
@@ -179,26 +183,25 @@ struct CardCornerButton: View {
     let floating: Bool
     let modifier: CardModifierAction
 
-    private var icon: (symbol: String, label: String, id: String) {
-        switch modifier {
+    private func icon(for action: CardModifierAction) -> (symbol: String, label: String, id: String) {
+        switch action {
         case .standard: ("chevron.down", model.userText("折叠", "Collapse"), "return")
         case .close: ("xmark", model.userText("关闭", "Close"), "close")
-        case .trash:
-            if model.isFavoriteCard(model.capsuleOwner(task.id)) {
-                ("lock.fill", model.favoriteProtectionHint, "trash")
-            } else { ("trash", model.deleteTaskLabel, "trash") }
+        case .trash: ("trash", model.deleteTaskLabel, "trash")
         }
     }
 
     var body: some View {
         let prefix = floating ? "floating-" : "attached-"
         let owner = model.capsuleOwner(task.id)
+        let action = modifier.resolved(protected: model.isFavoriteCard(owner))
+        let icon = icon(for: action)
         Button {
             // A stale preview must never turn a plain click into a deletion.
             if let event = NSApp.currentEvent, event.type == .leftMouseUp,
                CardModifierAction(event.modifierFlags) != modifier { return }
             guard floating ? model.detachedIDs.contains(task.id) : model.selectedSideTask?.id == task.id else { return }
-            switch modifier {
+            switch action {
             case .standard:
                 if floating { model.foldLibraryCard(task.id) } else { model.collapse() }
             case .close:
@@ -215,7 +218,7 @@ struct CardCornerButton: View {
                 .frame(width: 24, height: 26).contentShape(Rectangle())
         }
         .buttonStyle(CalmButtonStyle()).focusable(false)
-        .disabled(modifier == .trash && (InstalledProject.ids.contains(owner) || model.isFavoriteCard(owner)))
+        .disabled(action == .trash && InstalledProject.ids.contains(owner))
         .help(icon.label).accessibilityLabel(icon.label).accessibilityIdentifier(prefix + icon.id)
     }
 }
@@ -229,6 +232,7 @@ struct TaskDragAppearance {
     let detachLabel: String
     let closeLabel: String
     let trashLabel: String
+    let protected: Bool
     let reducedMotion: Bool
 }
 
@@ -236,10 +240,11 @@ extension AppModel {
     func outsideDropHandler(for capsule: UUID) -> TaskDropHandler {
         let owner = capsuleOwner(capsule)
         return { [weak self] intent, point in
-            switch intent {
-            case .standard: self?.detachTask(capsule, at: point)
-            case .close: self?.closeTaskTool(capsule)
-            case .trash: self?.scheduleCardTrash(capsule, owner: owner)
+            guard let self, capsuleOwner(capsule) == owner else { return }
+            switch intent.resolved(protected: isFavoriteCard(owner)) {
+            case .standard: detachTask(capsule, at: point)
+            case .close: closeTaskTool(capsule)
+            case .trash: scheduleCardTrash(capsule, owner: owner)
             }
         }
     }
@@ -253,6 +258,7 @@ extension AppModel {
             trashLabel: InstalledProject.ids.contains(capsuleOwner(id))
                 ? userText("无法移入回收站", "Can’t move to Trash")
                 : userText("松开以移入回收站", "Release to move to Trash"),
+            protected: isFavoriteCard(capsuleOwner(id)),
             reducedMotion: motionReduced)
     }
 }
@@ -441,19 +447,39 @@ struct CardCommands: View {
     let id: UUID
 
     var pinAction: Action? = nil
+    var usageVisible: Binding<Bool>? = nil
+    var includeChat = true
     var includeOriginal = true
     var showsDeletion = true
+
+    var forMoreMenu: Self {
+        var commands = self
+        commands.includeChat = false
+        commands.includeOriginal = false
+        commands.showsDeletion = false
+        return commands
+    }
 
     struct Action: Identifiable {
         let id: String
         let perform: () -> Void
     }
 
+    private var usageAction: Action? {
+        guard let usageVisible, model.sideTasks.first(where: { $0.id == id })?.taskSurface?.markup.usage != nil
+        else { return nil }
+        let label = usageVisible.wrappedValue ? model.userText("收起使用方法", "Hide instructions") :
+            model.userText("使用方法", "How to use")
+        return Action(id: label) {
+            withAnimation(CalmMotion.response(reduced: model.motionReduced)) { usageVisible.wrappedValue.toggle() }
+        }
+    }
+
     var actions: [Action] {
         let language = model.settings.commandBarLanguage
         let owner = model.capsuleOwner(id)
         return [
-            Action(id: language.text("打开对话", "Open chat")) { model.openTaskConversation(owner) },
+            includeChat ? Action(id: language.text("打开对话", "Open chat")) { model.openTaskConversation(owner) } : usageAction,
             pinAction,
             includeOriginal && model.libraryHasOriginal(owner) ? Action(id: language.text("打开原件", "Open original")) {
                 model.openTaskFromDoubleClick(owner)
@@ -499,6 +525,8 @@ struct WindowDragArea: NSViewRepresentable {
     var taskPreview: TaskDragAppearance? = nil
     var dragging: (Bool) -> Void = { _ in }
     var dragPosition: ((CGPoint) -> Void)?
+    var edge: CapsuleEdge?
+    var moveDock: ((EdgeMove) -> Void)?
     var enabled = true
     var pressed: (Bool) -> Void = { _ in }
     func makeNSView(context: Context) -> DragView { DragView() }
@@ -515,11 +543,17 @@ struct WindowDragArea: NSViewRepresentable {
         view.taskPreview = taskPreview
         view.dragging = dragging
         view.dragPosition = dragPosition
+        view.edge = edge
+        view.moveDock = moveDock
         view.identifier = taskID.map { NSUserInterfaceItemIdentifier($0.uuidString) }
     }
     class DragView: NSView {
         var cardCommands: CardCommands?
         var dragPosition: ((CGPoint) -> Void)?
+        var edge: CapsuleEdge?
+        var moveDock: ((EdgeMove) -> Void)?
+        private var edgeDrag: EdgeCardDrag?
+        private var movingDock: ((EdgeMove) -> Void)?
 
         override func menu(for event: NSEvent) -> NSMenu? {
             guard let cardCommands else { return super.menu(for: event) }
@@ -566,7 +600,8 @@ struct WindowDragArea: NSViewRepresentable {
         var dragging: (Bool) -> Void = { _ in }
         private(set) var dragPreviewPanel: NSPanel?
         private var activeDrop: TaskDropHandler?
-        var outsideDropArmed: Bool { previewState.outside }
+        private var activePreview: TaskDragAppearance?
+        private(set) var outsideDropArmed = false
         var closeArmed: Bool { previewState.intent == .close }
         private var previewState = TaskDragPreviewState()
         private weak var compactSource: TaskDragSourceMarker.Marker?
@@ -581,14 +616,16 @@ struct WindowDragArea: NSViewRepresentable {
         }
         private var startOrigin: NSPoint = .zero
         private(set) var didDrag = false
-        override var acceptsFirstResponder: Bool { (onClick != nil || onOutsideDrop != nil) && enabled }
+        override var acceptsFirstResponder: Bool { (onClick != nil || onOutsideDrop != nil || moveDock != nil) && enabled }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override func mouseDown(with event: NSEvent) {
             guard enabled, let window else { return }
             Self.cancelPendingClicks()
             clearPreview()
             activeDrop = onOutsideDrop
-            if activeDrop != nil { window.makeFirstResponder(self) }
+            activePreview = taskPreview
+            edgeDrag = edge.map { EdgeCardDrag(edge: $0) }
+            if activeDrop != nil || moveDock != nil { window.makeFirstResponder(self) }
             startPoint = window.convertPoint(toScreen: event.locationInWindow)
             startOrigin = window.frame.origin
             didDrag = false
@@ -603,11 +640,30 @@ struct WindowDragArea: NSViewRepresentable {
             let firstDrag = !didDrag
             didDrag = true
             pressed(false)
+            // A protected title can be dragged out to close. Plain title drags still move the window.
+            if firstDrag, activeDrop == nil, allowsWindowDrag, moveDock == nil,
+               CardModifierAction(event.modifierFlags) == .trash, let commands = cardCommands,
+               commands.model.isFavoriteCard(commands.model.capsuleOwner(commands.id)) {
+                activeDrop = commands.model.outsideDropHandler(for: commands.id)
+                activePreview = commands.model.dragAppearance(commands.id)
+                window.makeFirstResponder(self)
+            }
             if activeDrop != nil {
+                edgeDrag?.track(NSPoint(x: dx, y: dy))
                 if firstDrag { beginPreview(at: startPoint) }
-                if let source = compactSource { dragPosition?(source.convert(event.locationInWindow, from: nil)) }
+                if let source = compactSource, edgeDrag == nil || edgeDrag?.direction == .along {
+                    dragPosition?(source.convert(event.locationInWindow, from: nil))
+                }
                 updateIntent(isOutsideDrop(event) ? CardModifierAction(event.modifierFlags) : nil)
-                positionPreview(at: NSPoint(x: previewHome.x + dx, y: previewHome.y + dy))
+                let sorting = edgeDrag?.direction == .along
+                positionPreview(at: NSPoint(x: previewHome.x + (sorting && edgeDrag?.edge.vertical == true ? 0 : dx),
+                                            y: previewHome.y + (sorting && edgeDrag?.edge.vertical == false ? 0 : dy)))
+                setDragCursor(.closedHand)
+                return
+            }
+            if firstDrag { movingDock = moveDock }
+            if let movingDock {
+                movingDock(.drag(start: startPoint, point: point))
                 setDragCursor(.closedHand)
                 return
             }
@@ -618,33 +674,59 @@ struct WindowDragArea: NSViewRepresentable {
             }
             window.setFrameOrigin(NSPoint(x: startOrigin.x + dx, y: startOrigin.y + dy))
         }
-        private func updateIntent(_ intent: CardModifierAction?) {
+        private func updateIntent(_ requested: CardModifierAction?) {
+            outsideDropArmed = requested != nil
+            // Releasing the modifiers on a title cancels closing without detaching the card.
+            let intent = onOutsideDrop == nil && requested == .standard ? nil :
+                requested?.resolved(protected: activePreview?.protected == true)
             guard previewState.intent != intent else { return }
             previewState.intent = intent
             dragPreviewPanel?.contentView?.needsDisplay = true
         }
         override func flagsChanged(with event: NSEvent) {
-            if startPoint != nil, outsideDropArmed { updateIntent(CardModifierAction(event.modifierFlags)) }
+            if startPoint != nil, didDrag, edgeDrag != nil {
+                updateIntent(isOutsideDrop(event) ? CardModifierAction(event.modifierFlags) : nil)
+            } else if startPoint != nil, outsideDropArmed {
+                updateIntent(CardModifierAction(event.modifierFlags))
+            }
             super.flagsChanged(with: event)
         }
         func isOutsideDrop(_ event: NSEvent) -> Bool {
             guard let window else { return false }
-            return !window.frame.insetBy(dx: -28, dy: -28).contains(
-                window.convertPoint(toScreen: event.locationInWindow))
+            let point = window.convertPoint(toScreen: event.locationInWindow)
+            if let edgeDrag, let startPoint {
+                guard edgeDrag.opens(NSPoint(x: point.x - startPoint.x, y: point.y - startPoint.y)) else { return false }
+                // Only detaching accepts a short pull. Closing or trashing still requires leaving the window.
+                if CardModifierAction(event.modifierFlags) == .standard { return true }
+            }
+            return !window.frame.insetBy(dx: -28, dy: -28).contains(point)
         }
         override func mouseUp(with event: NSEvent) {
             guard startPoint != nil else { return }
+            defer { didDrag = false }
+            let release = didDrag ? window?.convertPoint(toScreen: event.locationInWindow) : nil
+            let outside = didDrag && activeDrop != nil && isOutsideDrop(event)
             startPoint = nil
             pressed(false)
             setDragCursor(.arrow)
             endWindowMove()
+            if let movingDock {
+                self.movingDock = nil
+                if let release { movingDock(.drop(at: release)) }
+                else { movingDock(.cancel) }
+                return
+            }
+            if let release, let shell = window as? ShellPanel, let owner = shell.delegate as? AppDelegate {
+                owner.finishCapsuleDrag(at: release)
+            }
             if didDrag, activeDrop != nil {
-                let drop = enabled && isOutsideDrop(event) ? window?.convertPoint(toScreen: event.locationInWindow) : nil
-                if enabled, drop == nil, let source = compactSource,
+                updateIntent(outside ? CardModifierAction(event.modifierFlags) : nil)
+                let drop = enabled && previewState.outside ? window?.convertPoint(toScreen: event.locationInWindow) : nil
+                if enabled, drop == nil, edgeDrag == nil || edgeDrag?.direction == .along, let source = compactSource,
                    source.reorder?(source.convert(event.locationInWindow, from: nil)) == true {
                     clearPreview()
                 } else {
-                    finishPreview(drop: drop, intent: CardModifierAction(event.modifierFlags))
+                    finishPreview(drop: drop, intent: previewState.intent ?? .standard)
                 }
                 return
             }
@@ -678,6 +760,7 @@ struct WindowDragArea: NSViewRepresentable {
             }
             if event.keyCode == 53, startPoint != nil {
                 endWindowMove()
+                cancelDockMove()
                 startPoint = nil
                 didDrag = false
                 pressed(false)
@@ -695,7 +778,7 @@ struct WindowDragArea: NSViewRepresentable {
             if !CommandLine.arguments.contains("--background-checks") { cursor.set() }
         }
         private func beginPreview(at point: NSPoint) {
-            guard let appearance = taskPreview, let window, let root = window.contentView else { return }
+            guard let appearance = activePreview, let window, let root = window.contentView else { return }
             let grab = window.convertPoint(fromScreen: point)
             func marker(in view: NSView) -> TaskDragSourceMarker.Marker? {
                 if let marker = view as? TaskDragSourceMarker.Marker, marker.identifier == identifier,
@@ -776,7 +859,7 @@ struct WindowDragArea: NSViewRepresentable {
             }
             let from = previewCenter
             let target = previewHome
-            let reduced = taskPreview?.reducedMotion == true
+            let reduced = activePreview?.reducedMotion == true
             previewMotion.run(
                 duration: reduced ? 0 : 0.24, window: panel,
                 update: { [weak self] t in
@@ -792,8 +875,14 @@ struct WindowDragArea: NSViewRepresentable {
             dragPreviewPanel?.orderOut(nil)
             dragPreviewPanel = nil
             activeDrop = nil
+            activePreview = nil
             updateIntent(nil)
             if wasDragging { dragging(false) }
+        }
+        private func cancelDockMove() {
+            let cancel = movingDock
+            movingDock = nil
+            cancel?(.cancel)
         }
         override func viewWillMove(toWindow newWindow: NSWindow?) {
             if newWindow == nil {
@@ -802,6 +891,7 @@ struct WindowDragArea: NSViewRepresentable {
                 pendingClick = nil
                 pressed(false)
                 endWindowMove()
+                cancelDockMove()
                 startPoint = nil
                 didDrag = false
                 clearPreview()
@@ -838,10 +928,11 @@ struct WindowDragButtonStyle: PrimitiveButtonStyle {
     var onDoubleClick: (() -> Void)? = nil
     var delaySingleClick = false
     var allowsWindowDrag = true
+    var moveDock: ((EdgeMove) -> Void)?
     func makeBody(configuration: Configuration) -> some View {
         PressableDragButton(
             configuration: configuration, onDoubleClick: onDoubleClick,
-            delaySingleClick: delaySingleClick, allowsWindowDrag: allowsWindowDrag)
+            delaySingleClick: delaySingleClick, allowsWindowDrag: allowsWindowDrag, moveDock: moveDock)
     }
 }
 
@@ -850,6 +941,7 @@ private struct PressableDragButton: View {
     let onDoubleClick: (() -> Void)?
     let delaySingleClick: Bool
     let allowsWindowDrag: Bool
+    let moveDock: ((EdgeMove) -> Void)?
     @Environment(\.isEnabled) private var enabled
     @Environment(\.calmReducedMotion) private var reduced
     @Environment(\.accessibilityReduceMotion) private var systemReduced
@@ -862,7 +954,7 @@ private struct PressableDragButton: View {
                 WindowDragArea(
                     onClick: configuration.trigger, onDoubleClick: onDoubleClick,
                     delaySingleClick: delaySingleClick, allowsWindowDrag: allowsWindowDrag,
-                    enabled: enabled, pressed: { pressed = $0 }
+                    moveDock: moveDock, enabled: enabled, pressed: { pressed = $0 }
                 )
                 .accessibilityHidden(true)
             }
@@ -893,7 +985,7 @@ private struct PressableTaskCard: View {
             .overlay {
                 WindowDragArea(
                     onClick: configuration.trigger,
-                    onDoubleClick: opensTask ? { model.openTaskFromDoubleClick(id) } : nil,
+                    onDoubleClick: opensTask ? model.capsuleDoubleClick(id) : nil,
                     delaySingleClick: opensTask && model.taskClickWillCollapse(id),
                     onOutsideDrop: model.outsideDropHandler(for: id), taskID: id,
                     taskPreview: model.dragAppearance(id), dragging: { model.draggingTaskID = $0 ? id : nil },

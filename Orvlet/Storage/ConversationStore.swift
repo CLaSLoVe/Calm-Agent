@@ -306,6 +306,7 @@ extension AppModel {
             lastActionError = userText("无法保存，任务已保留。", "Could not save. The task was kept.")
             return
         }
+        invalidateTransfers(ids)
         preferences.set(ids.map(\.uuidString), forKey: "pendingTaskDeletion.v1")
         sessions.removeTasks(ids)
         recentSessions = sessions.entries

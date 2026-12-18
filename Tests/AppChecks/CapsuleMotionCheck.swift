@@ -162,6 +162,8 @@ enum CapsuleMotionCheck {
                   "Capsule motion checks preserve desktop focus")
         checks += try await idleCapsule()
         checks += try await parkedCapsule()
+        checks += try await EdgeStripCheck.run()
+        checks += try await AttachedCardSizeCheck.run()
         return checks
     }
 
@@ -227,9 +229,10 @@ enum CapsuleMotionCheck {
                   defaults.string(forKey: "capsule.parkingFrame") == NSStringFromRect(old),
                   "A system move outside a drag cannot relocate the capsule or change its saved position")
         host.layoutSubtreeIfNeeded()
-        let point = NSPoint(x: host.bounds.midX, y: host.isFlipped ? 20 : host.bounds.height - 20)
+        let grip = model.floatingStrip.grip
+        let point = NSPoint(x: grip.midX, y: host.isFlipped ? grip.midY : host.bounds.height - grip.midY)
         guard let drag = host.hitTest(host.convert(point, to: host.superview)) as? WindowDragArea.DragView,
-              drag.allowsWindowDrag, drag.onOutsideDrop == nil else { throw AppError.message("Missing capsule title drag") }
+              drag.allowsWindowDrag, drag.onOutsideDrop == nil else { throw AppError.message("Missing capsule grip") }
         let start = host.convert(point, to: nil)
         func event(_ type: NSEvent.EventType, _ point: NSPoint) -> NSEvent {
             NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
@@ -238,10 +241,14 @@ enum CapsuleMotionCheck {
         drag.mouseDown(with: event(.leftMouseDown, start))
         drag.mouseDragged(with: event(.leftMouseDragged, NSPoint(x: start.x + drop.minX - old.minX,
                                                                   y: start.y + drop.minY - old.minY)))
+        model.pointerChanged(false)
         drag.mouseUp(with: event(.leftMouseUp, start))
         try check(panel.frame == drop && model.shellLayout.compact == drop &&
                   defaults.string(forKey: "capsule.parkingFrame") == NSStringFromRect(drop),
-                  "Dragging the rendered title to a second display changes the saved position")
+                  "Dragging the rendered grip to a second display changes the saved position")
+        try await Task.sleep(for: .milliseconds(600))
+        try check(!model.stackDimmed && model.compactSourceFrames[nil] != nil && panel.frame == drop,
+                  "Releasing on the floating grip overrides a stale exit from the previous position")
         let saved = defaults.data(forKey: "capsule.parkingDisplay")
         try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-parked-capsule.png")
         model.testPointerDisplay = laptop

@@ -8,6 +8,7 @@ import WebKit
     let objects = CardObjects()
     private(set) var dragEvent: NSEvent?
     private(set) var pressID = 0
+    private var incoming:(binding:CardObjects.Binding,files:[[String:Any]])?
 
     override init(frame: CGRect, configuration: WKWebViewConfiguration) {
         objects.install(in:configuration)
@@ -15,6 +16,65 @@ import WebKit
         objects.web = self
     }
     required init?(coder: NSCoder) { nil }
+
+    // WebKit sometimes wins hit testing over the enclosing SwiftUI drop
+    // delegate. Keep local multi-format drags on the same host path there.
+    private func dropPoint(_ location:NSPoint) -> [CGFloat] {
+        let p=convert(location,from:nil)
+        return [p.x/pageZoom,(isFlipped ? p.y : bounds.height-p.y)/pageZoom]
+    }
+
+    override func draggingEntered(_ sender:NSDraggingInfo) -> NSDragOperation {
+        let board=sender.draggingPasteboard
+        guard board.types?.contains(.fileURL)==true,let binding=objects.binding() else {
+            return super.draggingEntered(sender)
+        }
+        incoming=(binding,CardExchange.dragMetadata(board))
+        objects.previewDrop(dropPoint(sender.draggingLocation),metadata:incoming?.files ?? [])
+        objects.model?.finishSpring(binding.view,accept:false,inside:true)
+        return .copy
+    }
+    override func draggingUpdated(_ sender:NSDraggingInfo) -> NSDragOperation {
+        guard let incoming else { return super.draggingUpdated(sender) }
+        guard incoming.binding.current() else { return [] }
+        objects.previewDrop(dropPoint(sender.draggingLocation),metadata:incoming.files)
+        return .copy
+    }
+    override func draggingExited(_ sender:NSDraggingInfo?) {
+        guard let incoming else { return super.draggingExited(sender) }
+        self.incoming=nil
+        objects.previewDrop(nil)
+        objects.model?.finishSpring(incoming.binding.view,accept:false)
+    }
+    override func prepareForDragOperation(_ sender:NSDraggingInfo) -> Bool {
+        incoming?.binding.current() ?? super.prepareForDragOperation(sender)
+    }
+    override func performDragOperation(_ sender:NSDraggingInfo) -> Bool {
+        guard let incoming else { return super.performDragOperation(sender) }
+        self.incoming=nil
+        return receiveDrop(sender.draggingPasteboard,at:sender.draggingLocation,binding:incoming.binding)
+    }
+    override func concludeDragOperation(_ sender:NSDraggingInfo?) {
+        incoming=nil
+        objects.previewDrop(nil)
+        super.concludeDragOperation(sender)
+    }
+    func receiveDrop(_ board:NSPasteboard,at location:NSPoint,binding:CardObjects.Binding) -> Bool {
+        guard binding.current(),let model=objects.model,let window,
+              let inputs=try? model.pasteInputs(from:board,to:binding.view,text:true), !inputs.isEmpty,
+              let lease=objects.freezeDrop(dropPoint(location)) else { return false }
+        model.finishSpring(binding.view,accept:true)
+        Task { [weak self,weak window] in
+            guard let pick=await lease.value,pick>0,let self,let window,self.window===window,binding.current() else { return }
+            if !(self.uiDelegate is CardAppSession) {
+                guard let (rows,_,restricted)=try? model.resolveTransfer(inputs,drop:true),!restricted else { return }
+                self.objects.placeInEditor(rows,point:self.dropPoint(location).map(Double.init),pick:pick)
+            } else {
+                _=model.handleInputDrop(inputs,to:binding.view,inCard:true,at:location,in:window,pick:pick)
+            }
+        }
+        return true
+    }
 
     override func mouseDown(with event:NSEvent) {
         pressID += 1
@@ -39,6 +99,12 @@ import WebKit
     weak var mount: ProjectSurface.Mount?
     weak var model: AppModel?
     private var panel: NSSavePanel?
+    var previewPoint:[CGFloat]?
+    var menuToken:Int?
+    var linkJobs=[String:UUID]()
+    var delivered=[String:FileVersion]()
+    var publishedReadings=[String:String]()
+    private(set) var portFocus=false
     private struct Transfer {
         let token:Int
         let mode:String
@@ -48,6 +114,7 @@ import WebKit
     }
     private var pending: Transfer?
     private(set) var editingText = false
+    private(set) var hasFocusedObject = false
     #if DEBUG
     var testBoard:NSPasteboard?
     var receiveDrag:((NSPasteboardItem) -> Void)?
@@ -105,8 +172,35 @@ import WebKit
         guard message.frameInfo.isMainFrame, let web, web === message.webView,
               let body = message.body as? [String:Any] else { return }
         if let editing = body["editor"] as? Bool { editingText = editing; return }
-        guard let binding = binding(), let token = body["token"] as? Int else { return }
-        if let mode = body["begin"] as? String, ["drag","copy","save"].contains(mode) {
+        if let port=body["portFocus"] as? Bool { portFocus=port; return }
+        if let focused = body["objectFocus"] as? Bool { hasFocusedObject = focused; return }
+        if let status = body["fileIssue"] as? String, let binding=binding() {
+            if status.isEmpty {
+                if model?.attachmentIssue?.target == binding.view { model?.attachmentIssue = nil }
+            } else { (web.uiDelegate as? CardAppSession)?.fileIssue(status) }
+            return
+        }
+        guard let binding=binding(), let model else { return }
+        if let key=body["reading"] as? String {
+            guard model.cardLinks.contains(where:{ $0.source.endpoint.view==binding.view && $0.source.endpoint.key==key }) else { return }
+            publishedReadings[key]=body["value"] as? String
+            for bridge in model.transferBridges { model.refreshLinks(in:bridge,from:binding.result) }
+            return
+        }
+        if let token=body["menu"] as? Int, let point=body["point"] as? [Double],point.count==2 {
+            showTransferMenu(token,at:point,source:body["link"] as? String,disconnect:body["disconnect"] as? String)
+            return
+        }
+        if body["cancelPick"] as? Bool==true { model.endHandoff(); return }
+        if let key=body["disconnect"] as? String { model.disconnectPort(key,in:binding); return }
+        if let keys=body["brush"] as? [String] { model.brush(keys,from:binding); return }
+        if let id=body["place"] as? String, let pick=body["pick"] as? Int,
+           let point=body["point"] as? [Double],point.count==2, let key=body["port"] as? String {
+            model.placeHandoff(id,binding:binding,point:point,pick:pick,key:key)
+            return
+        }
+        guard let token = body["token"] as? Int else { return }
+        if let mode = body["begin"] as? String, ["drag","copy","save","send","link"].contains(mode) {
             pending = Transfer(token:token,mode:mode,press:web.pressID,binding:binding,
                                clipboardVersion:mode == "copy" ? board?.changeCount : nil)
             return
@@ -115,14 +209,36 @@ import WebKit
         pending = nil
         guard let name = body["name"] as? String, let data = body["data"] as? String,
               let output = WorkflowOutput.exported(name:name,base64:data) else { return failed() }
+        let type=(body["type"] as? String)?.lowercased() ?? ""
+        let mime=type.isEmpty ? CardRepresentation.mime(name) : type
+        let alternatives=(body["alternatives"] as? [[String:String]] ?? []).compactMap { row -> CardRepresentation? in
+            guard let name=row["name"],WorkFile.safeLeaf(name),let type=row["type"],let text=row["text"],
+                  ["text/csv","text/plain"].contains(type) else { return nil }
+            return CardRepresentation(name:name,type:type,bytes:Data(text.utf8))
+        }
+        guard mime.utf8.count<128, mime.contains("/"),alternatives.count<=2,
+              alternatives.reduce(0,{ $0+$1.bytes.count })<=AttachmentStore.maximumBytes else { return failed() }
+        let info=AttachmentDrag.Export(binding:transfer.mode=="drag" ? binding : nil,type:mime,alternatives:alternatives)
         Task { [weak self] in
             guard let self, await self.current(transfer) else { return }
             do {
                 switch transfer.mode {
                 case "copy":
                     guard let board = self.board, board.changeCount == transfer.clipboardVersion else { return }
-                    try output.copy(to:board)
-                case "drag": try self.drag(output,transfer)
+                    let item=try AttachmentDrag.item(output,owner:binding.view,info:info)
+                    guard board.changeCount==transfer.clipboardVersion else { return }
+                    board.clearContents()
+                    guard board.writeObjects([item]) else { return self.failed() }
+                case "drag": try self.drag(output,transfer,info:info)
+                case "send","link":
+                    let first=CardRepresentation(name:name,type:mime,bytes:output.data)
+                    var handoff=CardHandoff(source:binding.view,inputs:[.representations([first]+alternatives)],binding:binding)
+                    if transfer.mode=="link" {
+                        guard let key=body["key"] as? String,
+                              let link=model.linkSource(binding,key:key,value:first) else { return self.failed() }
+                        handoff.link=link
+                    }
+                    model.beginHandoff(handoff)
                 default:
                     guard let url = await self.destination(output), await self.current(transfer) else { return }
                     try output.writeVerified(to:url)
@@ -148,15 +264,10 @@ import WebKit
         return await picker.beginSheetModal(for:window) == .OK ? picker.url : nil
     }
 
-    private func drag(_ output:WorkflowOutput, _ transfer:Transfer) throws {
+    private func drag(_ output:WorkflowOutput, _ transfer:Transfer, info:AttachmentDrag.Export) throws {
         guard let web, let event = web.dragEvent, web.pressID == transfer.press, event.window === web.window else { return }
-        let url = try AttachmentDrag.export(name:output.filename,owner:transfer.binding.view) { try output.writeVerified(to:$0) }
-        let item = NSPasteboardItem()
-        guard item.setString(url.absoluteString,forType:.fileURL) else { throw CocoaError(.fileWriteUnknown) }
-        if let format = output.clipboardFormat {
-            if format == .text, let text = String(data:output.data,encoding:.utf8) { item.setString(text,forType:.string) }
-            else { item.setData(output.data,forType:format.type) }
-        }
+        let item=try AttachmentDrag.item(output,owner:transfer.binding.view,info:info)
+        guard let raw=item.string(forType:.fileURL), let url=URL(string:raw) else { throw CocoaError(.fileWriteUnknown) }
         let drag = NSDraggingItem(pasteboardWriter:item)
         let point = web.convert(event.locationInWindow,from:nil)
         let image = NSImage(data:output.data) ?? NSWorkspace.shared.icon(forFile:url.path)

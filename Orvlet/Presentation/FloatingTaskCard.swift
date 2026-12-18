@@ -1,6 +1,37 @@
 import SwiftUI
 import WebKit
 
+struct CardUpdatePulse: View {
+    @ObservedObject var model: AppModel
+    let id: UUID
+    let outline: ShellOutline
+    @Environment(\.colorScheme) private var scheme
+    @State private var motion = CalmMotionDriver()
+    @State private var strength = 0.0
+
+    var body: some View {
+        let receipt = model.taskActivityReceipts[id]
+        let tint = CalmVisualStyle.tint(model.accent, scheme: scheme)
+        ZStack {
+            outline.strokeBorder(tint.opacity(0.10), lineWidth: 6)
+            outline.strokeBorder(tint.opacity(0.75), lineWidth: 2)
+        }
+        .opacity(strength)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        // Only a new, confirmed edit of the mounted card earns a pulse.
+        .onChange(of: receipt?.id) { _, _ in
+            motion.cancel()
+            strength = 0
+            guard receipt?.edit == true, receipt?.activity == .succeeded, !model.motionReduced else { return }
+            motion.run(duration: 1.1) { [binding = $strength] t in
+                binding.wrappedValue = min(1, 16 * t) * (1 - t)
+            }
+        }
+        .onDisappear { motion.cancel(); strength = 0 }
+    }
+}
+
 struct CardEditFeedback: View {
     @ObservedObject var model: AppModel
     let status: CardEditStatus
@@ -43,22 +74,21 @@ struct CardEditFeedback: View {
     }
 }
 
-struct CardUsageButton: View {
+struct CardChatButton: View {
     let model: AppModel
-    @Binding var visible: Bool
+    let id: UUID
 
     var body: some View {
-        let label = visible ? model.userText("收起使用方法", "Hide instructions") : model.userText("使用方法", "How to use")
+        let label = model.userText("打开对话", "Open chat")
         Button {
-            withAnimation(CalmMotion.response(reduced: model.motionReduced)) { visible.toggle() }
+            model.openTaskConversation(model.capsuleOwner(id))
         } label: {
-            Image(systemName: visible ? "exclamationmark.circle.fill" : "exclamationmark.circle")
+            Image(systemName: "bubble.left")
                 .font(.system(size: 13, weight: .medium))
                 .frame(width: 23, height: 23).contentShape(Rectangle())
         }
         .buttonStyle(CalmButtonStyle()).help(label).accessibilityLabel(label)
-        .accessibilityIdentifier("card-usage-toggle")
-        .onDisappear { visible = false }
+        .accessibilityIdentifier("card-open-chat")
     }
 }
 
@@ -84,6 +114,7 @@ struct CardUsageOverlay: View {
         .contentShape(Rectangle())
         .onTapGesture { visible = false }
         .accessibilityAction(.escape) { visible = false }
+        .onDisappear { visible = false }
         .transition(.opacity)
     }
 }
@@ -143,6 +174,7 @@ struct FloatingTaskCard: View {
                     }
                 }
                 .frame(width: size.width, height: size.height, alignment: .top)
+                .overlay { CardUpdatePulse(model: model, id: id, outline: outline) }
                 .overlay {
                     if usageVisible, handoff == nil, !task.opensSourceByDefault, let usage = task.taskSurface?.markup.usage {
                         CardUsageOverlay(text: usage, visible: $usageVisible)
@@ -187,6 +219,8 @@ struct FloatingTaskCard: View {
 
     private func titlebar(_ task: SideTask) -> some View {
         let edit = model.cardEditStatus(id)
+        let showing = task.opensSourceByDefault || handoff != nil
+        let controls = CardCommands(model: model, id: id, pinAction: pinAction, usageVisible: showing ? nil : $usageVisible)
         return HStack(spacing: 4) {
             CardCornerButton(model: model, task: task, floating: true, modifier: title.modifier)
             if task.kind != .timer && (!model.usesMusicCard(task) || task.opensSourceByDefault) {
@@ -196,13 +230,10 @@ struct FloatingTaskCard: View {
             }
             Spacer(minLength: 4)
             if let edit { CardEditFeedback(model: model, status: edit).padding(.trailing, 6) }
-            let showing = task.opensSourceByDefault || handoff != nil
             CardQuickActions(model: model, owner: model.capsuleOwner(id), floating: true,
                              pinned: pinned, pin: pinAction, revealed: title.shortcuts)
-            if !showing, task.taskSurface?.markup.usage != nil {
-                CardUsageButton(model: model, visible: $usageVisible)
-            }
-            CardMoreMenu(model: model, task: task, pin: pinAction, showingCard: !showing) {
+            CardChatButton(model: model, id: id)
+            CardMoreMenu(model: model, task: task, controls: controls, showingCard: !showing) {
                 if task.kind == .web || hasOriginal(task) {
                     Button(showing ? label("显示卡片", "Show card") : label("打开原件", "Show source")) {
                         if let handoff { handoff.close(); self.handoff = nil }
@@ -215,7 +246,7 @@ struct FloatingTaskCard: View {
         .foregroundStyle(.secondary)
         .padding(.horizontal, 9).frame(height: 34)
         .background {
-            WindowDragArea(cardCommands: CardCommands(model: model, id: id, pinAction: pinAction))
+            WindowDragArea(cardCommands: controls)
         }
         .alert(label("原件不可用", "Source unavailable"),
             isPresented: Binding(get: { sourceError != nil }, set: { if !$0 { sourceError = nil } })) {
@@ -312,7 +343,7 @@ struct ExpandedTaskCard: View {
     }
 
     @ViewBuilder private func scrollable<Content: View>(@ViewBuilder _ build: @escaping (CGSize?) -> Content) -> some View {
-        if !container.isWindow {
+        if !container.isWindow && !model.hasManualCardSize(task.id) {
             build(nil)
         } else {
             GeometryReader { space in

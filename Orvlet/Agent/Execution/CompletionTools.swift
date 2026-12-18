@@ -113,15 +113,11 @@ extension AgentController {
                 return ["answer": true, "verified": false]
             }
             if outcome == "task_ready" {
-                if let names = publishedFiles[activeTaskID], taskSurfaceReady,
+                if let files = publishedFiles[activeTaskID], taskSurfaceReady,
                    let card = model.sideTasks.first(where:{ $0.id == activeTaskID }), card.attachmentCollection == true {
-                    let attachments = model.attachments(for:card.id)
-                    for name in names {
-                        guard let item = attachments.first(where:{ $0.name == name }) else { throw PipelineFailure.targetUnavailable }
-                        _ = try model.attachmentURL(item)
-                    }
+                    try verifyPublishedFiles(files,in:card.id)
                     verifyEffect(input["reply"] as? String ?? model.userText("文件已保存。","Files saved."))
-                    return ["verified":true,"files":names]
+                    return ["verified":true,"files":files.map(\.name)]
                 }
                 if let receipt = taskControlReceipt, receipt.taskID == activeTaskID,
                     model.sideTasks.contains(where: { $0.id == receipt.taskID })

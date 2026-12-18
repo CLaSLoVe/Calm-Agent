@@ -337,6 +337,25 @@ enum FloatingTaskWindowsCheck {
         try await Task.sleep(for: .milliseconds(180))
     }
 
+    private static func dragLockedTitle(_ panel: NSPanel, release: NSEvent.ModifierFlags) throws -> Bool {
+        guard let host = panel.contentView else { throw PipelineFailure.presentation }
+        let point = NSPoint(x: 80, y: host.isFlipped ? 16 : host.bounds.height - 16)
+        guard let title = host.hitTest(host.convert(point, to: host.superview)) as? WindowDragArea.DragView
+        else { throw AppError.message("Missing draggable card title") }
+        let start = host.convert(point, to: nil)
+        let end = NSPoint(x: panel.frame.width + 90, y: start.y)
+        func send(_ type: NSEvent.EventType, _ location: NSPoint, _ flags: NSEvent.ModifierFlags) {
+            panel.sendEvent(NSEvent.mouseEvent(with: type, location: location, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: 1)!)
+        }
+        send(.leftMouseDown, start, [.command, .shift])
+        send(.leftMouseDragged, end, [.command, .shift])
+        let closing = title.closeArmed
+        send(.leftMouseUp, end, release)
+        return closing
+    }
+
     private static func checkCardShortcuts(_ panel: NSPanel, web: WKWebView, model: AppModel, id: UUID,
                                            checks: inout [String]) async throws {
         // Keep copy and paste entirely inside the test card. Never use the desktop pasteboard.
@@ -731,21 +750,21 @@ enum FloatingTaskWindowsCheck {
             try hover(owner, true)
             try await capture(owner, name + "-rest")
             guard let host = owner.contentView, let original = GoalProtocolCheck.web(host),
-                  let toggle = rect(owner,"card-usage-toggle"), let more = rect(owner,"card-more"),
-                  let fold = rect(owner,prefix + "return"), toggle.midX < more.midX, before.contains(toggle),
+                  let chat = rect(owner,"card-open-chat"), let more = rect(owner,"card-more"),
+                  let fold = rect(owner,prefix + "return"), chat.midX < more.midX, before.contains(chat),
                   before.contains(more), before.contains(fold), rect(owner,"card-usage-text") == nil
             else { throw AppError.message("Missing stationary controls in " + name) }
             let document = original.convert(original.bounds, to: host)
             let status = rect(owner,"card-edit-status")
             func stationary() -> Bool {
-                owner.frame == before && rect(owner,"card-usage-toggle") == toggle && rect(owner,"card-more") == more &&
+                owner.frame == before && rect(owner,"card-open-chat") == chat && rect(owner,"card-more") == more &&
                 rect(owner,"card-edit-status") == status && original.convert(original.bounds, to: host) == document
             }
             func hidden() -> Bool {
                 rect(owner,prefix + "favorite") == nil && rect(owner,prefix + "pin") == nil
             }
             try StateMachineCheck.require(hidden() && rect(owner,prefix + "delete") == nil,
-                name + " initially exposes only help and more at the right", &checks)
+                name + " initially exposes only chat and more at the right", &checks)
             try await modifiers(.command, in: owner, wait: 70)
             try StateMachineCheck.require(stationary(), name + " keeps its content in place during reveal", &checks)
             if !model.motionReduced {
@@ -755,8 +774,8 @@ enum FloatingTaskWindowsCheck {
             guard let star = rect(owner,prefix + "favorite"), let pin = rect(owner,prefix + "pin")
             else { throw AppError.message("Missing Command buttons in " + name) }
             try StateMachineCheck.require(before.contains(star) && before.contains(pin) &&
-                star.maxX <= pin.minX && pin.maxX <= toggle.minX,
-                "\(name) fits the shortcuts before help \(star) \(pin) \(toggle) in \(before)", &checks)
+                star.maxX <= pin.minX && pin.maxX <= chat.minX,
+                "\(name) fits the shortcuts before chat \(star) \(pin) \(chat) in \(before)", &checks)
             try StateMachineCheck.require(rect(owner,prefix + "close") == fold && stationary(),
                 name + " keeps the title bar and tool in place after reveal", &checks)
             func starPixels() throws -> Data {
@@ -786,6 +805,12 @@ enum FloatingTaskWindowsCheck {
             try StateMachineCheck.require(model.pendingCardTrash[id] == nil && owner.frame == before &&
                 rect(owner,prefix + "favorite") == star && rect(owner,prefix + "close") == fold,
                 name + " protects this card and keeps both corners fixed", &checks)
+            try await modifiers([.command,.shift], in: owner)
+            let closing = try dragLockedTitle(owner, release: [])
+            try StateMachineCheck.require(closing && stationary() && rect(owner,prefix + "close") == fold
+                && rect(owner,prefix + "trash") == nil && model.pendingCardTrash.isEmpty && model.work.view(id)?.closed != true,
+                name + " offers close when locked and cancels without moving if modifiers are released", &checks)
+            try await modifiers(.command, in: owner)
             try await press(owner, prefix + "favorite")
             try await GoalProtocolCheck.waitFor { !model.isFavoriteCard(id) }
             func pinned() -> Bool { name == "window" ? owner.level == .floating : model.pinned }
@@ -800,19 +825,34 @@ enum FloatingTaskWindowsCheck {
                 try StateMachineCheck.require(hidden() && stationary(),
                     name + " leaves no button behind after a quick Command tap", &checks)
             }
-            try hover(owner, false)
             try StateMachineCheck.require(pinned() == wasPinned && hidden() && stationary() && rect(owner,prefix + "return") == fold,
-                name + " retracts both shortcuts without moving the card, help, menu or document", &checks)
-            try await press(owner,"card-usage-toggle")
+                name + " retracts both shortcuts without moving the card, chat, menu or document", &checks)
+            // Exercise the shared menu command without tracking a popup on the user's screen.
+            func chooseHelp(_ label: String) throws {
+                let point = NSPoint(x: 80, y: host.isFlipped ? 16 : host.bounds.height - 16)
+                guard let title = host.hitTest(host.convert(point, to: host.superview)) as? WindowDragArea.DragView,
+                      let actions = title.cardCommands?.forMoreMenu.actions,
+                      let help = actions.first(where: { $0.id == label })
+                else { throw AppError.message("Missing " + label + " in " + name) }
+                try StateMachineCheck.require(!actions.contains { $0.id == model.userText("打开对话", "Open chat") },
+                    name + " keeps help in More without repeating the chat button", &checks)
+                help.perform()
+            }
+            try chooseHelp(model.userText("使用方法", "How to use"))
             try await GoalProtocolCheck.waitFor { rect(owner,"card-usage-text") != nil }
             try await SideScreenCheck.snapshot(owner,path:"/tmp/orvlet-usage-\(name).png")
             try StateMachineCheck.require(rect(owner,"card-usage-text").map { owner.frame.contains($0) } == true &&
-                owner.frame == before && rect(owner,"card-usage-toggle") == toggle,
+                owner.frame == before && rect(owner,"card-open-chat") == chat,
                 "\(name) opens the help layer without resizing or shifting its controls", &checks)
-            try await press(owner,"card-usage-toggle")
+            try chooseHelp(model.userText("收起使用方法", "Hide instructions"))
             try await GoalProtocolCheck.waitFor { rect(owner,"card-usage-text") == nil }
             try StateMachineCheck.require(GoalProtocolCheck.web(host) === original && owner.frame == before && !owner.isKeyWindow,
                 "\(name) restores the mounted tool after help without taking focus", &checks)
+            try await clickCorner(owner, "card-open-chat", flags: [])
+            try StateMachineCheck.require(model.conversationTaskID == id && model.conversationHistoryVisible,
+                name + " opens the displayed card's chat in one click", &checks)
+            model.selectChat(false)
+            try hover(owner, false)
         }
         let transition = "getComputedStyle(document.querySelector('#toggle')).transitionDuration"
         let reduced = try await web.evaluateJavaScript(transition) as? String
@@ -858,8 +898,45 @@ enum FloatingTaskWindowsCheck {
         _ = try await web.evaluateJavaScript("document.querySelector('#toggle').click()")
         try await GoalProtocolCheck.waitFor { panel.frame.height > small.height + 210 }
         model.commandRuns.removeAll()
+        model.settings.reduceMotion = false
+        func edgeSamples() throws -> [NSColor] {
+            guard let host = panel.contentView else { throw PipelineFailure.presentation }
+            let edge = NSRect(x: host.bounds.midX, y: host.isFlipped ? host.bounds.maxY - 6 : 0, width: 2, height: 6)
+            guard let image = host.bitmapImageRepForCachingDisplay(in: edge) else { throw PipelineFailure.presentation }
+            host.cacheDisplay(in: edge, to: image)
+            return try (0..<image.pixelsHigh).map { y in
+                guard let color = image.colorAt(x: image.pixelsWide / 2, y: y)?.usingColorSpace(.sRGB)
+                else { throw PipelineFailure.presentation }
+                return color
+            }
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        let frameBeforeUpdate = panel.frame
+        let resting = try edgeSamples()
+        func edgeDifference() throws -> CGFloat {
+            let current = try edgeSamples()
+            return zip(current, resting).map { a, b in
+                abs(a.redComponent - b.redComponent) + abs(a.greenComponent - b.greenComponent)
+                    + abs(a.blueComponent - b.blueComponent)
+            }.max() ?? 0
+        }
+        // Without display ticks the first intermediate frame comes one third
+        // into the 1.1 s animation. Sample through the midpoint on both paths.
+        let started = ContinuousClock.now
         model.recordTaskOutcome(id,.succeeded,edit:true)
         try await capture(panel,"updated")
+        var peak = try edgeDifference()
+        while ContinuousClock.now < started + .milliseconds(550) {
+            try await Task.sleep(for: .milliseconds(45))
+            peak = max(peak, try edgeDifference())
+        }
+        try await Task.sleep(until: started + .milliseconds(1250), clock: .continuous)
+        let settled = try edgeDifference()
+        try StateMachineCheck.require(panel.frame == frameBeforeUpdate && !panel.ignoresMouseEvents &&
+            (model.motionReduced ? peak < 0.04 : peak > 0.1) && settled < 0.04,
+            "An edit briefly lights the card edge without moving it or blocking input (\(peak), \(settled))", &checks)
+        try await capture(panel,"updated-settled")
+        model.settings.reduceMotion = true
         let fits = try await web.evaluateJavaScript("""
             (()=>{const last=document.querySelector('section').lastChild.getBoundingClientRect();
               return last.bottom<=innerHeight && document.documentElement.scrollWidth<=innerWidth})()
@@ -1025,7 +1102,19 @@ enum FloatingTaskWindowsCheck {
             "Clicking the attached Command cross closes the card and keeps the same saved project", &checks)
         _ = model.openLibraryCard(id, at: NSPoint(x: -16000, y: -16000))
         await windows.waitForInitialLayout(id)
-        guard let last = windows.panel(for: id) else { throw AppError.message("Missing reopened card") }
+        guard let locked = windows.panel(for: id) else { throw AppError.message("Missing reopened card") }
+        model.favoriteLibraryCards([id],true)
+        try hover(locked,true)
+        try await modifiers([.command,.shift], in: locked)
+        let closing = try dragLockedTitle(locked, release: [.command,.shift])
+        try await modifiers([], in: side)
+        try StateMachineCheck.require(closing && model.work.view(id)?.closed == true && model.isFavoriteCard(id)
+            && model.work.view(id)?.selected == selected && model.pendingCardTrash.isEmpty && !locked.isVisible,
+            "Dragging a locked window out by its title closes it without deleting the project", &checks)
+        model.favoriteLibraryCards([id],false)
+        _ = model.openLibraryCard(id, at: NSPoint(x: -16000, y: -16000))
+        await windows.waitForInitialLayout(id)
+        guard let last = windows.panel(for: id) else { throw AppError.message("Missing unlocked card") }
         last.makeFirstResponder(nil)
         try StateMachineCheck.require(CardDeleteKey.matches(deleteEvent(in:last), in:last) &&
             CardDeleteKey.matches(deleteEvent(in:last, code:117), in:last) &&

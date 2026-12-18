@@ -520,6 +520,14 @@ enum AttachmentCheck {
                    !model.collapsed && card.acceptsAttachments, "The expanded side panel owns the generated file view before pasting")
         board.clearContents()
         board.setData(Data([0,1]), forType: .png)
+        // The fixture reuses one panel for the composer and the collection. Exercise
+        // both focus owners explicitly instead of leaving the composer mounted.
+        let editor = NSTextView(frame: panel.contentView?.bounds ?? .zero)
+        panel.contentView = editor
+        try verify(try panel.makeFirstResponder(editor) && !paste() && model.attachmentIssue == nil &&
+                   model.attachments(for:card.id) == [first], "An active text editor keeps paste away from the collection")
+        try await render(AttachmentCollectionView(model:model, id:card.id), "before-paste")
+        try verify(!(panel.firstResponder is NSTextView), "The collection receives paste after its editor leaves")
         try verify(try paste() && model.attachmentIssue != nil && model.attachments(for: card.id) == [first],
                    "Invalid pasted image reports failure without losing prior files")
         board.clearContents()
@@ -698,7 +706,8 @@ enum AttachmentCheck {
         let ledger = missing.agent.executionLedger
         try ledger.declare([.init(result:first.name,evidence:.file,filename:first.name)])
         ledger.record(.init(result:[:],verification:.init(reply:"Saved")),for:[0],outcomes:[.file(first.id,name:first.name)],existing:[])
-        missing.agent.publishedFiles[card.id] = [first.name]
+        guard let version = first.version else { throw PipelineFailure.execution }
+        missing.agent.recordFile(first.id,name:first.name,version:version,in:card.id)
         do {
             try missing.agent.prepareDelivery("Saved", run: missing)
             throw PipelineFailure.execution

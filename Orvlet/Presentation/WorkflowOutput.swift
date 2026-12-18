@@ -87,19 +87,26 @@ extension WorkflowOutput {
         try Self.preview(data,as:clipboardFormat)
     }
 
+    // Vector images need AppKit's renderer. ImageIO thumbnails only cover
+    // the raster formats on some macOS versions.
+    nonisolated static func vectorImage(_ data:Data, fitting limit:CGSize) -> CGImage? {
+        guard let document = try? XMLDocument(data:data,options:[.nodeLoadExternalEntitiesNever]),
+              let root = document.rootElement(), root.localName == "svg",
+              root.uri == nil || root.uri == "http://www.w3.org/2000/svg",
+              let image = NSImage(data:data), image.isValid,
+              image.size.width.isFinite, image.size.height.isFinite,
+              image.size.width > 0, image.size.height > 0 else { return nil }
+        let scale = min(limit.width / image.size.width, limit.height / image.size.height)
+        guard scale.isFinite, scale > 0 else { return nil }
+        var rect = NSRect(x:0, y:0, width:max(1,image.size.width * scale), height:max(1,image.size.height * scale))
+        return image.cgImage(forProposedRect:&rect, context:nil, hints:nil)
+    }
+
     @MainActor fileprivate static func preview(_ data:Data, as format:ClipboardFormat?) throws -> Preview {
         let invalid = CocoaError(.fileReadCorruptFile)
         switch format {
         case .svg:
-            guard let document = try? XMLDocument(data:data,options:[.nodeLoadExternalEntitiesNever]),
-                  let root = document.rootElement(), root.localName == "svg",
-                  root.uri == nil || root.uri == "http://www.w3.org/2000/svg",
-                  let image = NSImage(data: data), image.isValid,
-                  image.size.width > 0, image.size.height > 0 else { throw invalid }
-            let scale = min(1600 / image.size.width, 800 / image.size.height)
-            var rect = NSRect(x: 0, y: 0, width: max(1, image.size.width * scale),
-                              height: max(1, image.size.height * scale))
-            guard let pixels = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { throw invalid }
+            guard let pixels = vectorImage(data,fitting:CGSize(width:1600,height:800)) else { throw invalid }
             return .image(pixels, .svg)
         case .png, .jpeg:
             let type: UTType = format == .png ? .png : .jpeg
@@ -123,9 +130,7 @@ extension WorkflowOutput {
     }
 
     @MainActor static func exported(name:String, base64:String) -> Self? {
-        guard !name.isEmpty, name.utf8.count <= 200, !name.hasPrefix("."),
-              !name.contains(where: { "/:\\".contains($0) || $0.isNewline }),
-              name.rangeOfCharacter(from:.controlCharacters) == nil,
+        guard WorkFile.safeLeaf(name),
               base64.utf8.count <= ((CardAppSession.exportLimit + 2) / 3) * 4,
               let data = Data(base64Encoded:base64), !data.isEmpty, data.count <= CardAppSession.exportLimit
         else { return nil }
@@ -146,7 +151,10 @@ extension WorkflowOutput {
         guard try Data(contentsOf:url,options:.mappedIfSafe) == data else { throw CocoaError(.fileWriteUnknown) }
     }
 
-    @MainActor func verifyPreview() throws { _ = try preview() }
+    @MainActor func verifyPreview() throws {
+        try WorkFile.validateStructure(data,name:filename,path:"$.filename")
+        _ = try preview()
+    }
 
     @discardableResult @MainActor func copy(to board: NSPasteboard) throws -> ClipboardFormat? {
         guard let format = clipboardFormat else {
@@ -263,6 +271,7 @@ struct WorkflowOutputPanel: View {
                     Image(pixels, scale: 1, label: Text(output.filename))
                         .resizable().scaledToFit().padding(8)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .onDrag { dragResult() }
                 case let .text(value):
                     ScrollView {
                         Text(verbatim: value).font(.system(size: 12, design: .monospaced))
@@ -270,21 +279,20 @@ struct WorkflowOutputPanel: View {
                     }
                 case .file:
                     Label(output.filename,systemImage:"doc").lineLimit(1).truncationMode(.middle)
-                        .onDrag {
-                            do {
-                                let url = try AttachmentDrag.export(name:output.filename,owner:id) { try output.data.write(to:$0) }
-                                return AttachmentDrag.provider(url)
-                            } catch {
-                                model.attachmentIssue = (id,error.localizedDescription)
-                                return NSItemProvider()
-                            }
-                        }
+                        .onDrag { dragResult() }
                 case nil:
                     Text(output.filename).lineLimit(1).truncationMode(.middle)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityIdentifier("workflow-output-preview")
+            .contextMenu {
+                Button(language.text("发送到…","Send to…")) {
+                    guard model.workflowOutput(for:id)==output else { return }
+                    let item=CardRepresentation(name:output.filename,type:CardRepresentation.mime(output.filename),bytes:output.data)
+                    model.beginHandoff(CardHandoff(source:id,inputs:[.representations([item])]))
+                }
+            }
             VStack(spacing: 4) {
                 Button {
                     do { try output.copy(to: .general); confirmed = .copy }
@@ -316,6 +324,18 @@ struct WorkflowOutputPanel: View {
             guard confirmed != nil else { return }
             try? await Task.sleep(for: .seconds(1.5))
             if !Task.isCancelled { confirmed = nil }
+        }
+    }
+
+    private func dragResult() -> NSItemProvider {
+        do {
+            guard model.workflowOutput(for:id)==output else { throw PipelineFailure.targetUnavailable }
+            let url=try AttachmentDrag.export(name:output.filename,owner:id) { try output.writeVerified(to:$0) }
+            AttachmentDrag.offers[url.resolvingSymlinksInPath()] = .init(type:CardRepresentation.mime(output.filename),version:FileVersion(output.data))
+            return AttachmentDrag.provider(url)
+        } catch {
+            model.attachmentIssue=(id,error.localizedDescription)
+            return NSItemProvider()
         }
     }
 

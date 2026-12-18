@@ -70,7 +70,7 @@ extension AppModel {
                     guard text.utf8.count <= 65_536 else { throw AppError.message(userText("文字超过 64 KB。", "Text exceeds 64 KB.")) }
                     remaining -= text.utf8.count
                 case .image(let data): remaining -= data.count
-                case .file: return
+                case .file, .representations: return
                 }
             }
             guard current.count + inputs.count <= 100, remaining >= 0 else {

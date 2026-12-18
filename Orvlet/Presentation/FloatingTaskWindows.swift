@@ -234,8 +234,10 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
         guard !frames.isEmpty else { return false }
         let screen = NSScreen.screens.first { $0.frame.intersects(anchor) }?.visibleFrame
             ?? Self.probeBounds
-        let size = task.opensSourceByDefault ? model.preferredWebSize : model.cardWindowSize(task)
-        let target = ShellLayout.place(anchor: anchor, content: size, orientation: model.settings.compactLayout, screen: screen)
+        let size = task.opensSourceByDefault ? model.preferredWebSize : model.attachedCardSize(task)
+        let target = model.docked
+            ? model.edgeStrip.place(at: model.edgeParking, content: size, in: screen)
+            : ShellLayout.place(anchor: anchor, content: size, orientation: model.settings.compactLayout, screen: screen)
         return frames.contains { $0.insetBy(dx: -12, dy: -12).intersects(target.frame) }
     }
 

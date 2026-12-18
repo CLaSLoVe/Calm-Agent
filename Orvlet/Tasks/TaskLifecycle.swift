@@ -115,7 +115,11 @@ extension AppModel {
 
     func adoptRequestTask(_ owner: TaskRequestContext.Owner, keepingPreviousResult: Bool = false) {
         guard var request = activeRequest else { return }
-        let prior = request.placeholderID ?? (!keepingPreviousResult && request.owner?.kind == .result ? request.owner?.id : nil)
+        let prior = request.placeholderID ?? request.owner.flatMap { previous -> UUID? in
+            guard !keepingPreviousResult, previous.kind == .result,
+                  !sideTasks.contains(where:{ $0.id == previous.id && $0.isRetainedCard }) else { return nil }
+            return previous.id
+        }
         if let prior, prior != owner.id {
             taskAliases[prior] = owner.id
             siteMemory.adopt(prior, as: owner.id)

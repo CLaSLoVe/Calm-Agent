@@ -60,6 +60,13 @@ enum LibraryCheck {
             _ = item.perform(action)
         }
         try await Task.sleep(for: .milliseconds(200))
+        try pressControl("capsule-all-cards", in: strip)
+        try await Task.sleep(for: .milliseconds(120))
+        try check(model.cardLibraryWindow != nil && !model.taskShelfVisible,
+                  "The four-button floating toolbar opens All Cards directly")
+        model.cardLibraryWindow?.close()
+        strip.rootView = AnyView(PinnedTasksButton(model: model))
+        try await Task.sleep(for: .milliseconds(120))
         try pressControl("capsule-tasks", in: strip)
         try await Task.sleep(for: .milliseconds(120))
         try check(model.taskShelfVisible && model.cardLibraryWindow == nil && Set(model.quickTasks.map(\.id)) == [calendar.id, focus],

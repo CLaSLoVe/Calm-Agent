@@ -19,7 +19,7 @@ struct AgentMemoryReset {
         "commandFeedback.v1", "generatedCommandUsage.v1", "dismissedSuggestionCategories.v1",
         "ignoredSuggestionCategories.v1", "recentCountdownMinutes.v1", "removedCommandSuggestions.v1",
         "playbackSources.v2", "presentation.windows.v1", "presentation.timerRows.v1", "presentation.choices.v1", "floatingTaskWindows.v1",
-        "diagnostics.v1", "toolQuality.v1"
+        "diagnostics.v1", "toolQuality.v1", "capsule.edgeCards", "capsule.attachedSizes"
     ]
     private func memoryKeys() -> [String] {
         (defaults.persistentDomain(forName: domain) ?? [:]).keys.filter { key in

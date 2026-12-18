@@ -52,7 +52,8 @@ enum AgentContext {
         let privateOutput = actions.contains { $0.workflow?.usesModel == true }
         return state.filter { $0.key != "input" && (!privateOutput || $0.key != "result") }
     }
-    static func task(_ task: SideTask, definition: Bool = false, liveObjects: Bool = false) -> [String: Any] {
+    @MainActor static func task(_ task: SideTask, definition: Bool = false, liveObjects: Bool = false,
+                     editing: Bool = false) -> [String: Any] {
         if definition, var surface = task.taskSurface {
             let state = modelValues(task.state, surface: surface)
             let keys = surface.state.keys.sorted()
@@ -91,12 +92,19 @@ enum AgentContext {
                 app.resources = nil
                 app.testState = nil
                 result["stateKeys"] = surface.state.keys.sorted()
-                if liveObjects {
-                    result["renderer"] = "Live app. For current content or selection use inspect_results with objectsFor set to this view id, then operate_result. For code edits fetch control_task inspect with detail=definition. Keep private inputs local."
-                } else {
-                    result["renderer"] = "Current local app with its checks. Live values and test fixtures are private. Omitted code, state and checks carry over in appEdit."
-                    if let bytes = try? JSONEncoder().encode(app) { result["app"] = try? JSONSerialization.jsonObject(with:bytes) }
+                // A bound edit can start from a small published program even while
+                // mounted. Never inline resources, fixture values or live state.
+                if !liveObjects || (editing && ProgramWorkspace.CardDraft.canInline(app.sections)),
+                   let bytes = try? JSONEncoder().encode(app),
+                   !liveObjects || bytes.count <= 8192 {
+                    result["app"] = try? JSONSerialization.jsonObject(with:bytes)
                 }
+                let controls = liveObjects
+                    ? "Live app. For current content or selection use inspect_results with objectsFor set to this view id, then operate_result. "
+                    : ""
+                result["renderer"] = controls + (result["app"] != nil
+                    ? "Current local app with its checks. Live values and test fixtures are private. Omitted code, state and checks carry over in appEdit."
+                    : "For code edits fetch control_task inspect with detail=definition. Keep private inputs local.")
             }
             result["inputs"] = surface.fields
             let state = modelValues(task.liveValues ?? surface.state, surface:surface)
@@ -179,10 +187,18 @@ extension AppModel {
         return facts
     }
 
-    func resolvedTaskContext(_ task: SideTask, definition: Bool = false) -> [String: Any] {
-        let mounted = !definition && activeRequest?.submittedTaskID == task.id &&
-            projectMounts.allObjects.contains { $0.id == task.id && ($0.view as? CardObjectView)?.objects.binding() != nil }
-        var result = AgentContext.task(modelTaskDescription(task), definition:definition,liveObjects:mounted)
+    func resolvedTaskContext(_ task: SideTask, definition: Bool = false, ledger: RequestExecutionLedger? = nil) -> [String: Any] {
+        let objects = projectMounts.allObjects.compactMap { mount -> CardObjects? in
+            guard !definition, activeRequest?.submittedTaskID == task.id, mount.id == task.id,
+                  let web = mount.view as? CardObjectView, web.objects.binding() != nil else { return nil }
+            return web.objects
+        }
+        let mounted = !objects.isEmpty
+        // An existing project's selection and a code edit can share a goal
+        // binding. Keep source opt-in while a live object has focus.
+        let editing = mounted && !objects.contains(where: { $0.hasFocusedObject }) && work.view(task.id).flatMap { work.artifact($0.selected) }
+            .map { ledger?.needsProgramEdit($0) == true } == true
+        var result = AgentContext.task(modelTaskDescription(task), definition:definition,liveObjects:mounted,editing:editing)
         result["lastCardFailure"] = lastCardFailure(task.id)
         return result
     }

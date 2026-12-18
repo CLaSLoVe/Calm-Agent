@@ -248,31 +248,29 @@ extension AgentController {
     private func apply(_ plan:FolderWorkspace.Plan, folder:FolderWorkspace, revision:Int) async throws -> [String:Any] {
         try Task.checkCancellation()
         guard revision == steeringRevision, folder === selectedFolder else { throw CancellationError() }
-        let files = plan.fileNames.map { RequestExecutionLedger.Outcome.file(UUID(),name:$0) }
-        if let scope = ToolExecutionScope.current {
-            var remaining = files
-            for goal in scope.fileGoals.sorted(by:{ $0.filename != nil && $1.filename == nil }) {
-                guard let index = remaining.firstIndex(where:{ $0.matches(goal,existing:[]) }) else {
-                    throw ToolArgumentError(path:"$.goal",issue:"No file was written. Bind the file goal to the matching destination.")
-                }
-                remaining.remove(at:index)
-            }
-        }
+        var files = [FolderWorkspace.SavedFile]()
+        try ToolExecutionScope.current?.validateFileNames(plan.fileNames)
         if plan.count > 0 {
             try ProgramAuthority.check()
             try await model.confirmFolderChanges(plan,folder:folder)
             try ProgramAuthority.check()
             guard revision == steeringRevision, folder === selectedFolder else { throw CancellationError() }
+            do { files = try await folder.commit(plan) }
+            catch FolderWorkspace.Problem.partial {
+                ToolExecutionScope.current?.effectStarted = true
+                throw EffectUnconfirmed()
+            }
             ToolExecutionScope.current?.effectStarted = true
-            do { try await folder.commit(plan) }
-            catch { throw try TaskBlocker(reply:model.userText("操作中断，请核对目录和备份，避免重复写入。","Check the folder and backups before retrying an interrupted change.")) }
             guard revision == steeringRevision else { throw CancellationError() }
             let message = model.userText("已完成 \(plan.count) 项文件更改。","Applied \(plan.count) file changes.")
             verifyOperation(message + (plan.backups.isEmpty ? "" : model.userText("原件备份在同一目录。"," Originals were backed up in place.")))
         }
         var receipt: [String:Any] = ["applied":plan.count,"backups":plan.backups,"untrusted":true]
         if !files.isEmpty {
-            ToolExecutionScope.current?.outcomes.append(contentsOf:files)
+            for file in files {
+                executionLedger.folderFiles[file.id] = file
+                ToolExecutionScope.current?.outcomes.append(.file(file.id,name:file.name))
+            }
             receipt["verified"] = true
             let materials = plan.materialReceipts
             if !materials.isEmpty { receipt["saved"] = materials }

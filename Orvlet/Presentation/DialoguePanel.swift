@@ -149,6 +149,7 @@ extension AppModel {
             op.cancel()
         }
         dialogueJob?.cancel()
+        decidingSubmission = nil
         dialogueJob = nil
         dialogueTurns = []
         predictionEngine.endDialogue()

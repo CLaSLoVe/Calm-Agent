@@ -684,6 +684,7 @@ enum GoalCompletionCheck {
             #"{"action":"task","location":"attached","target":"t0","deliveries":[{"result":"Calibrate","evidence":"project","target":"t0"}]}"#
         }
         var calls = 0, sizes = [Int](), versions = [String](), declarations = [Int](), fullDeclarations = [Int]()
+        var repairScripts = [String]()
         let started = Date()
         model.agent.completionOverride = { turns in
             calls += 1
@@ -700,6 +701,7 @@ enum GoalCompletionCheck {
                           let info = try? JSONSerialization.jsonObject(with:Data(text.utf8)) as? [String:Any],
                           let draft = info["currentDraft"] as? [String:Any], let version = draft["base"] as? String else { continue }
                     versions.append(version)
+                    if let script = (draft["sections"] as? [String:String])?["script"] { repairScripts.append(script) }
                 }
             }
             let deltas = [("scale=1","scale=2"), ("bias=0","bias=1"), ("scale=9","scale=6"), ("scale=2","scale=6")]
@@ -722,6 +724,8 @@ enum GoalCompletionCheck {
         guard calls == 4, failures.count == 2, budgets == [3,2], disk.view(id)?.selected == key,
               mismatch?["fieldPath"] as? String == "$.appEdit.edits[0].find", mismatch?["arguments"] == nil,
               versions.count == 3, versions[0] != versions[1], versions[1] == versions[2],
+              repairScripts.count == 3, repairScripts[0].contains("scale=2,bias=0"),
+              repairScripts[1].contains("scale=2,bias=1"), repairScripts[2] == repairScripts[1],
               declarations.count == 3, zip(declarations,fullDeclarations).allSatisfy({ $0 > 2 && $0 < $1 }),
               disk.design(key)?.markup?.program?.script == expected, disk.artifact(key)?.revision == before+1,
               disk.artifact(key)?.values["units"] == "mV",
@@ -1019,7 +1023,9 @@ enum GoalCompletionCheck {
             unsafe.testState = ["x":"hidden-value"]
             let sensitive = ProgramWorkspace.CardDraft(request:agent.executionLedger.conflictScope,view:id,target:binding,program:unsafe)
             let source = try sensitive.inspect(["base":sensitive.version,"part":"script"],agent:agent)
-            check(source["source"] == nil && !JSONText.encode(sensitive.summary).contains("hidden-value"),
+            check(source["source"] == nil && !JSONText.encode(sensitive.summary).contains("hidden-value") &&
+                  sensitive.repairContext(agent:agent)["sections"] == nil &&
+                  otherRequest.repairContext(agent:agent)["sections"] == nil,
                   "Draft inspection withholds sensitive literals and private test state")
             agent.failedStep = FailedStep(name:"present_ui",arguments:args,cardDraft:retained)
             agent.failedStep?.draftOnly = .definition

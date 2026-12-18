@@ -44,6 +44,31 @@
             let messages: [[String: Any]] = [
                 ["role": "system", "content": "Fixture instructions"], ["role": "user", "content": "Check tools"],
             ]
+            let sample: [Any] = [messages, tool, "报价🙂", ["nested": ["a", "b/c"]]]
+            try check(JSONText.byteCount(sample) == JSONText.encode(sample).utf8.count,
+                      "Unsorted diagnostic byte counts preserve UTF-8 wire lengths")
+            do {
+                let trial = FreshExperiment()
+                defer { trial.finish() }
+                let model = trial.model
+                var prompts = [[[String: Any]]]()
+                model.commandUnderstandingCheck = { turns in
+                    prompts.append(turns)
+                    return #"{"action":"answer","message":"An answer"}"#
+                }
+                let questions = ["Explain the sample in dataset 7401.", "Suggest a title for novel 9327."]
+                for question in questions {
+                    let goal = GoalSubmission(request: question, history: [])
+                    let result = try await goal.firstStep(in: model, snapshot: CommandSnapshot(model, owner: nil, forced: false))
+                    try check(result.initialCall != nil, "A complete first-turn answer needs no further generation")
+                }
+                let openings = prompts.compactMap { $0.first?["content"] as? String }
+                try check(prompts.count == 2 && openings.count == 2 && openings[0] == openings[1]
+                    && !openings[0].contains(questions[0]) && !openings[0].contains(questions[1])
+                    && prompts.compactMap { $0.last?["content"] as? String } == questions
+                    && !JSONText.encode(prompts[1]).contains(questions[0]),
+                    "Two independent submissions share only stable instructions and keep their own inputs")
+            }
             let old = String(repeating: "过往记录", count: 300)
             for api in ModelAPI.allCases {
                 var limited = Endpoint(baseURL: "https://fixture.invalid/v1", model: "budget-fixture")

@@ -428,7 +428,8 @@ enum DetailViewportCheck {
         model.dismissFeedback()
         try await Task.sleep(for: .milliseconds(100))
         hosting.layoutSubtreeIfNeeded()
-        let plus = NSPoint(x: hosting.bounds.width - 22, y: hosting.isFlipped ? 20 : hosting.bounds.height - 20)
+        let footer = model.floatingStrip.toolbar
+        let plus = NSPoint(x: footer.maxX - 14, y: hosting.isFlipped ? footer.midY : hosting.bounds.height - footer.midY)
         guard let button = hosting.hitTest(hosting.convert(plus, to: hosting.superview)) as? WindowDragArea.DragView,
               button.onClick != nil else { throw AppError.message("The compact plus button is unreachable") }
         try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-plus-unread.png")

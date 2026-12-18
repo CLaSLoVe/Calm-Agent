@@ -37,7 +37,19 @@ final class AgentController {
     var interfaceAttempted = false
     var interfaceTicket: TaskRevisionLedger.Ticket?
     var pendingSurface: SurfacePlan?
-    var publishedFiles: [UUID:[String]] = [:]
+    struct PublishedFile {
+        let id: UUID
+        let name: String
+        let version: FileVersion
+        var outcome: RequestExecutionLedger.Outcome { .file(id,name:name) }
+    }
+    var publishedFiles: [UUID:[PublishedFile]] = [:]
+
+    func recordFile(_ id:UUID, name:String, version:FileVersion, in view:UUID) {
+        let file = PublishedFile(id:id,name:name,version:version)
+        publishedFiles[view,default:[]].append(file)
+        ToolExecutionScope.current?.outcomes.append(file.outcome)
+    }
     var acceptanceIssue: String?
     var acceptanceRejected: Bool { recovery.total > 0 || recovery.definitionFailures > 0 }
     private(set) var steeringRevision = 0
@@ -337,11 +349,14 @@ final class AgentController {
                 }
                 if let task = model.sideTasks.first(where: { $0.id == activeTaskID }), model.activeRequest?.owner != nil
                 {
-                    let context = model.resolvedTaskContext(task)
+                    let context = model.resolvedTaskContext(task, ledger: executionLedger)
                     if context["lastCardFailure"] != nil {
                         turns.append(["role": "system", "content": AgentPrompts.cardTroubleshooting])
                     }
                     if context["app"] != nil {
+                        turns.append(["role": "system", "content": """
+                            When the resolved task includes app, it is the inspected program and checks for that revision. For a code edit, work directly from those sections with present_ui.appEdit. Copy each unique find fragment literally from its section, or replace the affected section. For changed behavior, trace the test inputs through the edited code and recompute both saved and displayed expectations. Inspect again only for missing information or a changed revision. Live content and selection still require their own observation.
+                            """])
                         var compact = context
                         compact["app"] = nil
                         compact["renderer"] = "Local app. The active draft supersedes the published source."

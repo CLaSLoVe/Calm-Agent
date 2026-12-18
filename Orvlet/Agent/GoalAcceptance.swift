@@ -47,6 +47,25 @@ extension AgentController {
         return proof
     }
 
+    func verifyPublishedFiles(_ files:[PublishedFile], in view:UUID) throws {
+        guard let task = model.sideTasks.first(where: { $0.id == view }) else { throw PipelineFailure.targetUnavailable }
+        if let document = task.workFile {
+            guard files.count == 1, let file = files.first,
+                  document.directoryID == file.id, document.name == file.name, document.version == file.version
+            else { throw EffectUnconfirmed() }
+            try document.verifyContents()
+            return
+        }
+        guard task.isFileCollection, let saved = try model.attachmentStore.load()[view] else { throw EffectUnconfirmed() }
+        let current = model.attachments(for:view)
+        for file in files {
+            guard let item = current.first(where:{ $0.id == file.id }),
+                  item.name == file.name, item.version == file.version, item.produced == true,
+                  saved.contains(item) else { throw EffectUnconfirmed() }
+            try file.version.check(model.attachmentURL(item))
+        }
+    }
+
     func prepareDelivery(_ reply: String, run: RequestRun) throws {
         guard run.submission != nil else { return }
         try Task.checkCancellation()
@@ -74,26 +93,18 @@ extension AgentController {
             }
         }
         var verifiedFiles = Set<RequestExecutionLedger.Outcome>()
-        for (id, names) in publishedFiles {
-            guard let task = model.sideTasks.first(where: { $0.id == id }) else { throw PipelineFailure.targetUnavailable }
-            for name in names {
-                if let file = task.workFile, file.name == name {
-                    try file.verifyContents()
-                    verifiedFiles.insert(.file(file.directoryID,name:name))
-                } else {
-                    guard let file = model.attachments(for: id).first(where: { $0.name == name }) else {
-                        throw PipelineFailure.targetUnavailable
-                    }
-                    guard let version = file.version else { throw EffectUnconfirmed() }
-                    try version.check(model.attachmentURL(file))
-                    verifiedFiles.insert(.file(file.id,name:name))
-                }
-            }
+        for (view, files) in publishedFiles {
+            try verifyPublishedFiles(files,in:view)
+            verifiedFiles.formUnion(files.map(\.outcome))
         }
         // Check the exact file, including restored checkpoints and runtime exports.
         for receipt in executionLedger.fulfilled.values {
             guard let outcome = receipt.outcome, case .file(let id,let name) = outcome,
                   !verifiedFiles.contains(outcome) else { continue }
+            if let file = executionLedger.folderFiles[id] {
+                guard file.name == name, (try? file.verify()) != nil else { throw EffectUnconfirmed() }
+                continue
+            }
             guard let file = model.work.snapshot.artifacts.values.compactMap(\.file)
                 .first(where:{ $0.directoryID == id && $0.name == name }) else { throw EffectUnconfirmed() }
             try file.verifyContents()

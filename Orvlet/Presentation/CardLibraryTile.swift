@@ -71,6 +71,7 @@ struct CardLibraryTile: View {
 
     private var favoriteButton: some View {
         CardFavoriteButton(model: model, owner: item.id, identifier: "library-favorite-" + item.id.uuidString)
+            .buttonStyle(CalmButtonStyle())
     }
 
     private var trashButton: some View {

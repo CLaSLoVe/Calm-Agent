@@ -282,7 +282,7 @@
                 model.collapse()
                 model.pinned = true
                 try check(
-                    model.windowSize == NSSize(width: 136, height: 116) && model.microMediaTasks.count == 1
+                    model.windowSize == NSSize(width: 136, height: 123) && model.microMediaTasks.count == 1
                         && model.microTimerTasks.count == 1 && model.overflowTaskCount == 1,
                     "Vertical ambient mode keeps music and a timer in two bounded slots")
                 try await pause()
@@ -292,7 +292,7 @@
                 model.setCompactLayout(.horizontal)
                 try await pause()
                 try check(
-                    delegate.panel.frame.size == NSSize(width: 352, height: 44)
+                    delegate.panel.frame.size == NSSize(width: 396, height: 44)
                         && model.ambientTasks.map(\.id) == restingIDs,
                     "Horizontal layout keeps the same controls in a bounded 44-point strip")
                 try await snapshot(delegate.panel, path: "/tmp/orvlet-calm-horizontal.png")
@@ -325,18 +325,18 @@
                 model.setCompactTaskLimit(1)
                 try await pause()
                 try check(
-                    model.ambientTasks.count == 1 && delegate.panel.frame.size == NSSize(width: 136, height: 78),
+                    model.ambientTasks.count == 1 && delegate.panel.frame.size == NSSize(width: 136, height: 85),
                     "Changing the limit to one immediately resizes the vertical stack")
                 model.setCompactTaskLimit(3)
                 try await pause()
                 try check(
                     model.ambientTasks.count == 3 && model.overflowTaskCount == 0
-                        && delegate.panel.frame.size == NSSize(width: 136, height: 154),
+                        && delegate.panel.frame.size == NSSize(width: 136, height: 161),
                     "Increasing the limit reveals existing tasks without recreating them")
                 model.setCompactLayout(.horizontal)
                 try await pause()
                 try check(
-                    delegate.panel.frame.size == NSSize(width: 478, height: 44),
+                    delegate.panel.frame.size == NSSize(width: 522, height: 44),
                     "Horizontal stack honors the same configurable limit")
                 model.setCompactTaskLimit(2)
                 model.setCompactLayout(.vertical)

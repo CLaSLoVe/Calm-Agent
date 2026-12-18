@@ -83,6 +83,9 @@ nonisolated enum WorkflowMedia {
             case .file(let url) where input.mayBeImage:
                 data = try AttachmentStore.fileBytes(url, invalidFile:invalidImage.localizedDescription)
             case .image(let bytes): data = bytes
+            case .representations(let options) where input.mayBeImage:
+                guard let first=options.first else { throw invalidImage }
+                data = first.bytes
             default: throw invalidImage
             }
             let source = try Source(data)

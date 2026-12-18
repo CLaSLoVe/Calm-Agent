@@ -8,6 +8,7 @@ enum CardDesignTrial {
     static let requests = [
         "design-score": "羽毛球活动用，给我做张记分牌卡片。阿宁在左，小乔在右，从零比零开始。直接点谁的分数谁就加一分，误点能撤销上一次。关了再打开要能接着记。",
         "design-print": "我印独立小册子，每张大纸排 8 页。做张随时改页数的卡片，先按 77 页，告诉我要用几张大纸，还空几页。改完回车就能算。",
+        "design-illustration": "做个给文章配图的小工具。我想从横图里取一块正方形，导出 512 × 512 的 PNG。",
         "design-seats": "给我一个小放映厅的座位卡，3 排，每排 4 座，按顺序标 1 到 12，一开始全空。点座号占座，再点释放。能直接看到还剩多少空座。"
     ]
 
@@ -47,7 +48,8 @@ enum CardDesignTrial {
             await windows.waitForInitialLayout(id)
             try await GoalProtocolCheck.waitFor {
                 guard let web = GoalProtocolCheck.web(host) else { return false }
-                return try await web.evaluateJavaScript("!!document.body?.innerText.trim()") as? Bool == true
+                let ready = key == "design-illustration" ? "!!document.querySelector('input,button,canvas,img')" : "!!document.body?.innerText.trim()"
+                return try await web.evaluateJavaScript(ready) as? Bool == true
             }
             guard let web = GoalProtocolCheck.web(host) else { throw PipelineFailure.execution }
             func observe(_ phase:String) async throws -> String {
@@ -76,6 +78,35 @@ enum CardDesignTrial {
             let initial = try await observe("initial")
             let passed: Bool
             switch key {
+            case "design-illustration":
+                let board=NSPasteboard.withUniqueName()
+                defer { board.releaseGlobally() }
+                guard panel.makeFirstResponder(web), board.setData(try CardAppCheck.sampleFrame().1,forType:.png),
+                      model.handleAttachmentPaste(from:board,to:id,in:panel) else { throw PipelineFailure.presentation }
+                // Find the displayed image and its result by pixels. A custom
+                // implementation need not use a particular component or label.
+                let identify="""
+                    const images=[...document.querySelectorAll('canvas,img')].filter(el=>cardVisible(el));
+                    const size=el=>[el.naturalWidth??el.width,el.naturalHeight??el.height].join('x');
+                    const input=images.find(el=>size(el)==='48x24'), result=images.find(el=>size(el)==='512x512');
+                    if (!input || !result) return false;
+                    input.setAttribute('data-trial-input','');
+                    result.setAttribute('data-trial-result','');
+                    return true;
+                    """
+                _ = try await observe("pasted")
+                try await GoalProtocolCheck.waitFor {
+                    try await web.callAsyncJavaScript(identify,arguments:[:],in:nil,contentWorld:CardObjects.world) as? Bool == true
+                }
+                let (_,before,_)=try await CardObjectCheck.receive(web,"[data-trial-result]")
+                try await CardObjectCheck.drag(web,"[data-trial-input]",from:.init(x:0.5,y:0.5),to:.init(x:0.72,y:0.5))
+                _ = try await observe("adjusted")
+                let (_,after,_)=try await CardObjectCheck.receive(web,"[data-trial-result]")
+                let raster=NSBitmapImageRep(data:after)
+                row["edited"] = before != after
+                row["attachmentCount"] = model.attachments(for:id).count
+                passed = before != after && raster?.pixelsWide==512 && raster?.pixelsHigh==512 &&
+                    model.attachments(for:id).isEmpty && model.attachmentIssue?.target != id
             case "design-score":
                 try await tap("0",index:1)
                 let point = try await observe("point")
