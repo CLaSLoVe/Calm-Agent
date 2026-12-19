@@ -344,11 +344,15 @@
             model.settings.reduceMotion = false
             model.settings.allowAgents = false
             delegate.openSettings(tab: 0, for: model)
-            guard let window = delegate.settingsWindow, let content = window.contentView else {
-                throw AppError.message("Settings window missing")
-            }
+            guard let window = delegate.settingsWindow else { throw AppError.message("Settings window missing") }
             // Keep the isolated owner alive when the optional manual preview is open.
             previewModel = model
+            let checks = try await tabTransitions(model: model, window: window)
+            if !CommandLine.arguments.contains("--hold-preview") { window.orderOut(nil) }
+            return checks
+        }
+        static func tabTransitions(model: AppModel, window: NSWindow) async throws -> [String] {
+            guard let content = window.contentView else { throw AppError.message("Settings content missing") }
             func elements(_ root: Any, depth: Int = 0) -> [NSObject] {
                 guard depth < 30, let node = root as? NSObject else { return [] }
                 let children =
@@ -401,7 +405,6 @@
             model.settings.reduceMotion = false
             model.settings.appearance = .light
             model.settingsTabRequested = 0
-            if !CommandLine.arguments.contains("--hold-preview") { window.orderOut(nil) }
             return checks
         }
         private static var previewModel: AppModel?

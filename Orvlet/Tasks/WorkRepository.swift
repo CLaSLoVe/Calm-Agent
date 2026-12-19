@@ -63,6 +63,7 @@ struct WorkArtifact: Codable, Identifiable {
     var protectedInputs: [String:String]?
     var workflowOutput: LocalAttachment?
     var cardModel: CardModel?
+    var cardConnection: CardConnection?
     var cardHistory: [CardTurn]?
     var contextTurnCount: Int?
     var displayHistory: [CardTurn]? {
@@ -76,7 +77,10 @@ struct WorkArtifact: Codable, Identifiable {
     }
 
     mutating func inheritHistory(from prior: WorkArtifact) {
-        if id == prior.id { cardModel = prior.cardModel }
+        if id == prior.id {
+            cardModel = prior.cardModel
+            cardConnection = prior.cardConnection
+        }
         cardHistory = prior.cardHistory
         let current = definition.actions.compactMap(\.workflow).first
         let old = prior.definition.actions.compactMap(\.workflow).first
@@ -833,6 +837,7 @@ final class WorkRepository {
     func purgeTrash(_ entries: [UUID: Date], attachments: [LocalAttachment]) throws {
         guard InstalledProject.ids.isDisjoint(with: entries.keys) else { throw PipelineFailure.targetUnavailable }
         guard unreadable["trash"] == nil else { throw CocoaError(.fileReadCorruptFile) }
+        var accounts = [String]()
         try commit {
             var results = Set<UUID>()
             for (id, date) in entries {
@@ -841,12 +846,16 @@ final class WorkRepository {
                 snapshot.trash?[id] = nil
             }
             results.subtract((snapshot.trash ?? [:]).values.flatMap(\.results))
+            accounts = results.compactMap { id in
+                snapshot.recycledResults?[id]?.artifact.cardConnection?.privateAccount(for: id)
+            }
             let outputs = results.compactMap { snapshot.recycledResults?.removeValue(forKey: $0)?.artifact.workflowOutput }
             for file in attachments + outputs {
                 if snapshot.discardedFiles == nil { snapshot.discardedFiles = [:] }
                 snapshot.discardedFiles?[file.id] = file
             }
         }
+        for account in accounts { try SecretStore.serviceCredentials.save("", account: account) }
     }
 
     func completeFileRemoval() throws {

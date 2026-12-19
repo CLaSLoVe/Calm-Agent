@@ -844,7 +844,63 @@ enum CardAppCheck {
         _ = try await rendered(launcher.panel, "90°")
     }
 
+    private static func pickerOutput(_ panel: NSPanel) async throws {
+        let data = try sampleFrame().1.base64EncodedString(options:.lineLength64Characters)
+        var program = CardProgram(html:"""
+            <main><div class="row"><label>选择图片<input id="pick" type=file accept="image/*"></label>
+            <button>粘贴图片</button></div><canvas width="204" height="64"></canvas></main>
+            """, script:"""
+              document.querySelector('input').onchange=async e=>{
+                const image=new Image();
+                image.src=URL.createObjectURL(e.target.files[0]);
+                await image.decode();
+                document.querySelector('canvas').getContext('2d').drawImage(image,0,0,204,64);
+                URL.revokeObjectURL(image.src);
+              };
+            """, css:".row,label{display:flex;align-items:center;gap:8px}.row button{white-space:nowrap}canvas{display:block;margin-top:10px}",
+            checks:[.init(selector:"button",visibleText:"粘贴图片"),
+                    .init(selector:"#pick",value:"data:image/png;base64,"+data,visual:true,goal:"load",sampleFile:"palette.png",resultSelector:"canvas")])
+        func verify(_ app: CardProgram) async throws {
+            _ = try await CardAppProbe.verify(TaskSurface(title:"Palette",markup:app.markup(),fields:[],actions:[],state:[:]),interactions:["load"])
+        }
+        try await verify(program)
+        let originalSize = panel.contentLayoutRect.size
+        let session = CardAppSession()
+        session.isolated = true
+        session.interfaceLanguage = .english
+        let web = session.makeView()
+        panel.setContentSize(NSSize(width:300,height:134))
+        panel.contentView = web
+        defer { session.invalidate(); panel.contentView = nil; panel.setContentSize(originalSize) }
+        session.load(try program.markup(),state:[:])
+        try await GoalProtocolCheck.waitFor { session.ready }
+        guard try await web.evaluateJavaScript("""
+            (()=>{const b=document.querySelector('#pick').getBoundingClientRect(),
+              label=document.querySelector('label').getBoundingClientRect(),paste=document.querySelector('button').getBoundingClientRect();
+              return b.width>=110 && label.height<=46 && b.right<=paste.left && paste.right<=innerWidth;})()
+            """) as? Bool == true else { throw AppError.message("An inline file picker squeezed its caption or neighbour") }
+        let image = try await web.takeSnapshot(configuration:nil)
+        if let tiff = image.tiffRepresentation, let png = NSBitmapImageRep(data:tiff)?.representation(using:.png,properties:[:]) {
+            try png.write(to:URL(fileURLWithPath:"/tmp/orvlet-narrow-after.png"))
+        }
+        program.script = ""
+        for region in ["canvas","#pick","main",nil] {
+            program.checks[1].resultSelector = region
+            do {
+                try await verify(program)
+                throw AppError.message("A label or the filename alone proved the import")
+            } catch let error as ToolArgumentError where error.checkStep == 2 &&
+                (error.checkFailure == .result || error.checkFailure == .coverage) {}
+        }
+        program.checks[1].value = "data:image/png;base64,a@b!"
+        do {
+            try await verify(program)
+            throw AppError.message("Invalid sample bytes reached the file chooser")
+        } catch let error as ToolArgumentError where error.checkStep == 2 && error.reasonCode == "sample_encoding" {}
+    }
+
     static func surfaceDefaults(_ panel: NSPanel) async throws {
+        try await pickerOutput(panel)
         guard let tool = AgentToolRegistry.definitions.first(where:{ ($0["function"] as? [String:Any])?["name"] as? String == "present_ui" }),
               let function = AgentToolRegistry.brief(tool)["function"] as? [String:Any],
               let parameters = function["parameters"] as? [String:Any],

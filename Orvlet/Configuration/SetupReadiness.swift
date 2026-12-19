@@ -114,12 +114,17 @@ extension CalendarService {
 }
 
 extension AppModel {
-    private static let permissionsReviewed = "permissions.daily.reviewed.v1"
+    func savePreferences() {
+        if !isLiveTest || preferences !== UserDefaults.standard { settings.save(to: preferences) }
+    }
 
-    var needsPermissionSetup: Bool { !preferences.bool(forKey: Self.permissionsReviewed) }
+    var needsPermissionSetup: Bool { !preferences.bool(forKey: AppSettings.permissionsReviewed) }
 
     func markPermissionsReviewed() {
-        preferences.set(true, forKey: Self.permissionsReviewed)
+        if needsPermissionSetup, preferences.object(forKey: "modelSettings") == nil {
+            savePreferences()
+        }
+        preferences.set(true, forKey: AppSettings.permissionsReviewed)
     }
 
     var routineAccess: Bool {
@@ -202,7 +207,7 @@ extension AppModel {
     func setAgentConnections(_ enabled: Bool) {
         settings.allowAgents = enabled
         if !isLiveTest {
-            settings.save()
+            savePreferences()
             if enabled { bridge.start() } else { bridge.stop() }
         }
         checkStartupReadiness()

@@ -13,7 +13,7 @@ struct EdgeStripRow: View {
     @State private var hoveringToggle = false
     static let inactive = ProjectActivity()
 
-    private var full: Bool { model.edgeRevealed || model.edgeShowsFull(task) }
+    private var full: Bool { model.edgeStripExpanded || model.edgeShowsFull(task) }
     private var tint: Color { CalmVisualStyle.tint(model.accent, scheme: scheme) }
     private var title: String { model.libraryMetadata[task.id]?.name ?? task.title }
     private var timer: SideTask? { task.kind == .timer ? model.primaryTimerEntry : nil }
@@ -40,7 +40,7 @@ struct EdgeStripRow: View {
     }
 
     var body: some View {
-        let extra = edge.vertical && model.edgeRevealed ? EdgeStripLayout.toggleWidth : 0
+        let extra = edge.vertical && model.edgeStripExpanded ? EdgeStripLayout.toggleWidth : 0
         ZStack(alignment: .topLeading) {
             capsule.offset(x: edge == .right ? extra : 0)
             if toggleVisible {
@@ -82,7 +82,7 @@ struct EdgeStripRow: View {
                     RoundedRectangle(cornerRadius: 10)
                         .fill(Color.white.opacity(scheme == .light ? (hovered ? 1 : 0.72) : (hovered ? 0.12 : 0.065)))
                         .shadow(color: Color.black.opacity(0.08), radius: 3, y: 1)
-                        .calmOpacity(model.edgeRevealed && !selected ? 1 : 0, reduced: model.motionReduced)
+                        .calmOpacity(model.edgeStripExpanded && !selected ? 1 : 0, reduced: model.motionReduced)
                 }
         }
         .overlay {
@@ -141,7 +141,7 @@ struct EdgeStripRow: View {
 
     private var glyphCenter: CGPoint {
         CGPoint(x: edge.vertical ? (edge == .left ? 15 : size.width - 15) : max(size.width / 2, directWidth + 14),
-                y: edge.vertical ? size.height / 2 : (edge == .top ? 15 : size.height - 15))
+                y: edge.vertical ? size.height / 2 : size.height - 15)
     }
 
     private var controlCenter: CGPoint {
@@ -151,7 +151,7 @@ struct EdgeStripRow: View {
     }
 
     private var textCenter: CGPoint {
-        if !edge.vertical { return CGPoint(x: size.width / 2, y: edge == .top ? 45 : 19) }
+        if !edge.vertical { return CGPoint(x: size.width / 2, y: 19) }
         return CGPoint(x: edge == .left ? 32 + labelWidth / 2 : size.width - 32 - labelWidth / 2, y: size.height / 2)
     }
 
@@ -178,7 +178,7 @@ struct EdgeStripRow: View {
         }
         .foregroundStyle(tint)
         .frame(width: 20, height: 20)
-        .background(model.accent.opacity(model.edgeRevealed ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 7))
+        .background(model.accent.opacity(model.edgeStripExpanded ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 7))
         .overlay(alignment: .bottomTrailing) {
             if running { Circle().fill(tint).frame(width: 4, height: 4) }
         }

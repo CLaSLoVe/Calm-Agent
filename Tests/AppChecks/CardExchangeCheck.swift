@@ -197,6 +197,7 @@ import WebKit
             <div id="c" data-receive="three" data-accept="text/plain">Reading</div>
             <div data-record="k8">R</div><div data-record="different">R</div>
             <input id="url" type="url" aria-label="Reference" placeholder="URL">
+            <textarea id="notes" aria-label="Notes"></textarea>
             """,script:"""
             receiveAt("two",async ([file])=>{const text=await file.text();if(!text.includes('Core'))throw Error();return text});
             for (const el of document.querySelectorAll('[data-receive]')) {
@@ -306,6 +307,20 @@ import WebKit
             try await CardAppProbe.click(web,"#next")
             try await GoalProtocolCheck.waitFor { try await web.evaluateJavaScript("document.querySelector('#reading').value") as? String=="19 μm" }
             try check(state("three")=="18 μm" && model.cardLinks.isEmpty && source != id,"Disconnect preserves the saved value and stops following")
+            let notePoint=try await point("#notes")
+            let cue="WEBVTT\n\n00:00.000 --> 00:02.000\n潮汐"
+            let inserted=try await dest.callAsyncJavaScript("""
+                const note=document.querySelector('#notes'), file={name:'cue.vtt',type:'text/vtt'};
+                const r=await cardObjects.reserve([file],true,p);
+                if (r.status!=='bound' || !await cardObjects.importFiles(r.token,[{...file,bytes}])) return false;
+                const invalid=await cardObjects.reserve([file],true,p);
+                if (await cardObjects.importFiles(invalid.token,[{...file,bytes:'/w=='}])) return false;
+                const binary=await cardObjects.reserve([{name:'raw',type:'application/octet-stream'}],true,p);
+                note.dataset.accept='text/csv';note.dataset.receive='table';
+                const typed=await cardObjects.reserve([{...file,alternatives:[{name:'copy.txt',type:'text/plain'}]}],true,p);
+                return binary.status==='invalid' && typed.status==='invalid' && note.value===cue;
+                """,arguments:["p":notePoint,"bytes":Data(cue.utf8).base64EncodedString(),"cue":cue],in:nil,contentWorld:CardObjects.world) as? Bool
+            try check(inserted==true,"Text editing accepts subtitles literally and preserves the value on invalid bytes, binary data and incompatible explicit ports")
         }
     }
 }

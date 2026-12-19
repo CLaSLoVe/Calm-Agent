@@ -98,6 +98,10 @@ enum ModelClient {
         #endif
         let streamOption = try endpoint.options.object(endpoint.options.parameters, label: "Request parameters")["stream"]
         if onStream != nil && streamOption == nil { body["stream"] = true }
+        if body["stream"] as? Bool == true, endpoint.options.api == .chatCompletions,
+           url.host == "api.openai.com", body["stream_options"] == nil {
+            body["stream_options"] = ["include_usage": true]
+        }
         let headers = try ModelWire.headers(endpoint: endpoint, key: key)
         let started = Date()
         let callID = UUID().uuidString
@@ -253,13 +257,19 @@ enum ModelClient {
         }
         if let onStream, body["stream"] as? Bool == true {
             try await authorizeTransmission()
-            do { sent(); return try await received(stream(request, key: key, headers: headers, responseByteLimit: responseByteLimit, notify: onStream)) }
+            let expectsUsage = (body["stream_options"] as? [String: Any])?["include_usage"] as? Bool == true
+            do {
+                sent()
+                return try await received(stream(request, key: key, headers: headers, responseByteLimit: responseByteLimit,
+                                                 expectsUsage: expectsUsage, notify: onStream))
+            }
             catch {
                 let reason = error.localizedDescription.lowercased()
                 guard reason.contains("stream"), reason.contains("http 400") || reason.contains("http 422") else { throw error }
                 try DecisionLimit.claimRetry(or: error)
                 var buffered = body
                 buffered["stream"] = false
+                buffered.removeValue(forKey: "stream_options")
                 request.httpBody = try JSONSerialization.data(withJSONObject: buffered)
             }
         }

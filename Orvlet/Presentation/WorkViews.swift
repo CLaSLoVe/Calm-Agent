@@ -464,6 +464,11 @@ extension AppModel {
         if protected {
             guard userTitle != nil || transfer != nil, boundToOwner() else { return nil }
         }
+        if operation.workflow?.connection == .card, original.cardConnection == nil,
+           transfer == nil, let owner, userTitle != nil {
+            editingCardConnection = owner
+            return nil
+        }
         if workJobs[id] != nil, protected || workJobTokens[id]?.protected == true {
             if let owner, userTitle != nil {
                 let message = userText("上一个操作仍在运行。这次没有提交，输入已保留。","Still running. This input was not submitted.")
@@ -543,7 +548,8 @@ extension AppModel {
                     let output = try await ProgramAuthority.$context.withValue(context ?? ProgramAuthority.context) {
                         try ProgramAuthority.check()
                         return try await recipe.run(source,model:self,userInitiated:userTitle != nil || transfer != nil,
-                                                    cardModel:pending.cardModel,history:transfer == nil ? pending.workflowContext : [],onStream:preview)
+                                                    cardModel:pending.cardModel,artifact:pending.id,
+                                                    history:transfer == nil ? pending.workflowContext : [],onStream:preview)
                     }
                     if !boundToOwner() {
                         throw AppError.message(userText("卡片已切换，请在原卡片中重试。","Card changed. Retry on the original card."))

@@ -154,7 +154,7 @@ enum DecisionAPICheck {
         ])
         defaults.set(oldEstimate, forKey: "gptDailyEstimateUSD")
         let migrated = ModelUsage(defaults: defaults)
-        try check(migrated.day(at: now).dollars == 0.5 && migrated.history(count: 7, ending: now).isEmpty,
+        try check(migrated.day(at: now).dollars == 0.5 && migrated.history(count: 7, ending: now).first?.models.isEmpty == true,
                   "Upgrades keep the existing estimate without inventing token history")
         defaults.removeObject(forKey: "gptDailyEstimateUSD")
         let meter = ModelUsage(defaults: defaults)
@@ -174,8 +174,8 @@ enum DecisionAPICheck {
         try check(restored.day(at: now).partial && !restored.day(at: tomorrow).partial && restored.day(at: now).dollars == meter.day(at: now).dollars,
                   "Unknown receipts mark the estimate incomplete without losing known spend")
         let counts = restored.day(at: now).models
-        try check(counts["gpt-6.2-sol"] == .init(input: 142000, output: 100) &&
-                  counts["gpt-6-luna"] == .init(input: 1000, output: 5000),
+        try check(counts["gpt-6.2-sol"]?.input == 142000 && counts["gpt-6.2-sol"]?.output == 100 &&
+                  counts["gpt-6-luna"]?.input == 1000 && counts["gpt-6-luna"]?.output == 5000,
                   "Token history restores actual model totals including free output without counting cached input twice")
         restored.record(model: "other", tier: "default", decisions: false,
                         usage: ["prompt_tokens": 45, "completion_tokens": 55], openAI: false, at: tomorrow)

@@ -214,7 +214,7 @@ struct RequestProgress: View {
                 .transition(.opacity)
             }
         }
-        .animation(model.motionReduced ? nil : .easeInOut(duration: 0.16), value: model.showsRequestProgress)
+        .animation(CalmMotion.animation(reduced: model.motionReduced), value: model.showsRequestProgress)
     }
 }
 

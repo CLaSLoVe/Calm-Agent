@@ -84,16 +84,16 @@ struct FeatureRows: View {
                 ($0 == .accessibility || $0 == .selectionReader) && $0.state(in: model) == .blocked
             }
         }
-        VStack(alignment: .leading, spacing: preview ? 18 : 12) {
+        VStack(alignment: .leading, spacing: 12) {
             ForEach(features) { feature in
                 HStack(alignment: .top, spacing: 12) {
                     Image(systemName: feature.symbol)
                         .font(.system(size: 16, weight: .medium))
                         .frame(width: 23, height: 20).foregroundStyle(.tint)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(feature.title).font(.system(size: preview ? 15 : 14, weight: .medium))
+                        Text(feature.title).font(.system(size: 14, weight: .medium))
                         Text(preview ? feature.detail : feature.issue ?? feature.prerequisite ?? feature.detail)
-                            .font(.system(size: preview ? 13 : 12)).foregroundStyle(.secondary)
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         if !preview, feature.id == firstNeedingAccess?.id, let permission = feature.permissions.first {
                             Button(model.settings.commandBarLanguage.text("需开启辅助功能", "Enable Accessibility")) {

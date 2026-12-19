@@ -28,6 +28,10 @@ COMPOSITION_LIVE = ('partial-delivery-live', 'program-call-live', 'resource-bind
 SUITES = {
     **{name: ('--composer-input-check', f'orvlet-{name}.json') for name in COMPOSITION_LIVE},
     'delivery-restart': ('--generative-latency', 'delivery-restart'),
+    'card-connections': ('--state-machine-check', 'orvlet-card-connections-checks.json'),
+    'card-connections-live': ('--state-machine-check', 'orvlet-card-connections-live-checks.json'),
+    'webkit-session': ('--state-machine-check', 'orvlet-webkit-session-checks.json'),
+    'settings-motion': ('--state-machine-check', 'orvlet-settings-motion-checks.json'),
     'core': ('--state-machine-check', 'orvlet-core-checks.json'),
     'card-contracts': ('--state-machine-check', 'orvlet-card-contracts-checks.json'),
     'library': ('--state-machine-check', 'orvlet-library-checks.json'),
@@ -83,7 +87,7 @@ BACKGROUND_SUITES = ('composer-input', 'state-machines', 'model-api', 'memory')
 
 def select_suites(suites, full, show_ui):
     if full:
-        return [name for name in SUITES if name not in (*COMPOSITION_LIVE, 'core', 'native-video', 'source-lookup-live', 'prediction-live', 'workflow-live', 'generalization-live', 'resources-live', 'single-image-live', 'photo-card-live', 'resource-file-live', 'project-live', 'public-assets-live', 'project-runtime', 'combinations-live', 'attachments-live', 'collection-live', 'dialogue-live', 'intent-live', 'native-adguard')] if show_ui else list(BACKGROUND_SUITES)
+        return [name for name in SUITES if name not in (*COMPOSITION_LIVE, 'core', 'card-connections-live', 'native-video', 'source-lookup-live', 'prediction-live', 'workflow-live', 'generalization-live', 'resources-live', 'single-image-live', 'photo-card-live', 'resource-file-live', 'project-live', 'public-assets-live', 'project-runtime', 'combinations-live', 'attachments-live', 'collection-live', 'dialogue-live', 'intent-live', 'native-adguard')] if show_ui else list(BACKGROUND_SUITES)
     selected = list(dict.fromkeys(suites or ['core']))
     if 'state-machines' in selected and 'core' in selected:
         selected.remove('core')
@@ -135,7 +139,7 @@ def main() -> int:
     selected = select_suites(args.suites, args.full, args.show_ui)
     if any(name not in SUITES for name in selected):
         parser.error('Only local suite names are accepted: ' + ', '.join(SUITES))
-    if not args.show_ui and any(name not in (*BACKGROUND_SUITES, *COMPOSITION_LIVE, 'host-tools', 'delivery-restart', 'confirmation', 'core', 'library', 'card-contracts', 'card-windows', 'timer-cadence', 'task-history', 'system-browser', 'native-browser', 'native-video', 'native-adguard', 'native-grouped', 'source-lookup-live', 'prediction-live', 'workflow-live', 'generalization-live', 'resources-live', 'single-image-live', 'photo-card-live', 'resource-file-live', 'project-live', 'public-assets-live', 'project-runtime', 'combinations-live', 'attachments-live', 'collection-live', 'dialogue-live', 'intent-live') for name in selected):
+    if not args.show_ui and any(name not in (*BACKGROUND_SUITES, *COMPOSITION_LIVE, 'host-tools', 'delivery-restart', 'confirmation', 'core', 'settings-motion', 'webkit-session', 'card-connections', 'card-connections-live', 'library', 'card-contracts', 'card-windows', 'timer-cadence', 'task-history', 'system-browser', 'native-browser', 'native-video', 'native-adguard', 'native-grouped', 'source-lookup-live', 'prediction-live', 'workflow-live', 'generalization-live', 'resources-live', 'single-image-live', 'photo-card-live', 'resource-file-live', 'project-live', 'public-assets-live', 'project-runtime', 'combinations-live', 'attachments-live', 'collection-live', 'dialogue-live', 'intent-live') for name in selected):
         parser.error('This suite may show windows. Use background suites by default; --show-ui is an explicit opt-in.')
     def interrupted(signum, frame):
         raise KeyboardInterrupt
@@ -259,10 +263,14 @@ def run_suites(args, parser, selected, app):
                         command.append('--library-only')
                     if name == 'card-windows':
                         command.append('--card-windows-only')
+                    if name == 'webkit-session':
+                        command.append('--isolated-web-session')
                     if name == 'timer-cadence':
                         command.append('--timer-cadence-only')
-                    if name == 'core':
-                        command.append('--core-only')
+                    if name == 'card-connections-live':
+                        command.append('--allow-live-services')
+                    if name in ('core', 'settings-motion', 'webkit-session', 'card-connections', 'card-connections-live'):
+                        command.append(f'--{name}-only')
                     count = 0
                     native = name in ('native-browser', 'native-video', 'native-adguard', 'native-grouped')
                     if name == 'native-grouped':
@@ -285,7 +293,7 @@ def run_suites(args, parser, selected, app):
                         command.extend(['--allow-live-services', '--verify-resources-only'])
                     if name == 'public-assets-live':
                         command.extend(['--allow-live-services','--public-assets'])
-                    if name == 'host-tools':
+                    if name in ('host-tools', 'card-connections'):
                         command.append('--host-tools')
                     if name == 'project-runtime':
                         command.append('--project-runtime')
@@ -307,18 +315,22 @@ def run_suites(args, parser, selected, app):
                     if name == 'native-video':
                         command.append('--verify-live-video')
                     with profile_dir as profile, experiment_state() as state:
-                        web_session = name == 'state-machines' and not native
-                        phases = 2 if web_session else (4 if name == 'native-browser' else 1)
+                        # Give navigation and large offscreen window batches their own
+                        # WebKit process lifetimes. Keep a separate report for each.
+                        sessions = [('', '--without-web-session'), ('-web', '--web-session-only'),
+                                    ('-windows', '--window-session-only')] if name == 'state-machines' and not native else []
+                        phases = len(sessions) if sessions else (4 if name == 'native-browser' else 1)
                         for phase in range(phases):
                             phase_started = time.time()
-                            suffix = '-web' if web_session and phase else ['', '-restart', '-disabled', '-saved'][phase]
+                            suffix = sessions[phase][0] if sessions else ['', '-restart', '-disabled', '-saved'][phase]
                             with (output / f'{name}{suffix}.log').open('w') as suite_log:
                                 try:
-                                    phase_flags = ['--verify-native-persistence'] if phase else []
-                                    if web_session:
-                                        phase_flags = ['--web-session-only' if phase else '--without-web-session']
-                                    if phase >= 2: phase_flags.append('--verify-native-disabled')
-                                    if phase == 3: phase_flags.append('--verify-saved-logins')
+                                    if sessions:
+                                        phase_flags = [sessions[phase][1]]
+                                    else:
+                                        phase_flags = ['--verify-native-persistence'] if phase else []
+                                        if phase >= 2: phase_flags.append('--verify-native-disabled')
+                                        if phase == 3: phase_flags.append('--verify-saved-logins')
                                     subprocess.run(command + phase_flags, cwd=ROOT,
                                         env={**os.environ, 'ORVLET_NATIVE_CHECK_PROFILE': profile, 'ORVLET_CHECK_STATE': state,
                                              **({'ORVLET_RESOURCE_REPORT':str(output.resolve())} if name in ('resources-live','single-image-live','photo-card-live') else {}),

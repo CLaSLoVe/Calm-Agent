@@ -41,12 +41,42 @@
             let cardsOnly = CommandLine.arguments.contains("--card-contracts-only")
             let libraryOnly = CommandLine.arguments.contains("--library-only")
             let windowsOnly = CommandLine.arguments.contains("--card-windows-only")
-            let suite = libraryOnly ? "library" : windowsOnly ? "card-windows" : cardsOnly ? "card-contracts" : timersOnly ? "timer-cadence" : coreOnly ? "core" : (remindersOnly ? "card-reminders" : "state-machine")
-            let report = URL(fileURLWithPath: "/tmp/orvlet-\(suite)-checks.json")
+            let settingsOnly = CommandLine.arguments.contains("--settings-motion-only")
+            let suite = settingsOnly ? "settings-motion" : libraryOnly ? "library" : windowsOnly ? "card-windows" : cardsOnly ? "card-contracts" : timersOnly ? "timer-cadence" : coreOnly ? "core" : (remindersOnly ? "card-reminders" : "state-machine")
+            let connectionSuite = ["card-connections", "card-connections-live"].first { CommandLine.arguments.contains("--\($0)-only") }
+            let webkitOnly = CommandLine.arguments.contains("--webkit-session-only")
+            let reportName = webkitOnly ? "webkit-session" : connectionSuite ?? suite
+            let report = URL(fileURLWithPath: "/tmp/orvlet-\(reportName)-checks.json")
             do {
                 try require(
                     NSApplication.shared.windows.allSatisfy { !$0.isVisible },
                     "Background checks start before any app window is created", &checks)
+                if webkitOnly {
+                    try await WebKitSessionCheck.run(&checks)
+                    try JSONSerialization.data(withJSONObject: ["ok": true, "checks": checks]).write(to: report)
+                    exit(0)
+                }
+                if let connectionSuite {
+                    checks += try await CardConnectionCheck.run(live: connectionSuite.hasSuffix("-live"))
+                    try JSONSerialization.data(withJSONObject: ["ok": true, "checks": checks]).write(to: report)
+                    exit(0)
+                }
+                if settingsOnly {
+                    var failures = [String]()
+                    do { checks += try await SettingsUsageCheck.run() }
+                    catch { failures.append(error.localizedDescription) }
+                    do { checks += try await EdgeStripCheck.run() }
+                    catch { failures.append(error.localizedDescription) }
+                    do { try await DialogueCheck.answerPreview { try require($0, $1, &checks) } }
+                    catch { failures.append(error.localizedDescription) }
+                    do { try await UserActivityCheck.run { try require($0, $1, &checks) } }
+                    catch { failures.append(error.localizedDescription) }
+                    do { try await FloatingTaskWindowsCheck.checkLanding { try require($0, $1, &checks) } }
+                    catch { failures.append(error.localizedDescription) }
+                    if !failures.isEmpty { throw AppError.message(failures.joined(separator: " / ")) }
+                    try JSONSerialization.data(withJSONObject: ["ok": true, "checks": checks]).write(to: report)
+                    exit(0)
+                }
                 if libraryOnly {
                     checks += try await ProjectBoundaryCheck.run()
                     checks += try await LibraryCheck.run()
@@ -104,13 +134,19 @@
                     try JSONSerialization.data(withJSONObject: ["ok": true, "checks": checks]).write(to: report)
                     exit(0)
                 }
-                if CommandLine.arguments.contains("--web-session-only") {
-                    checks += try await webSessionChecks()
-                    try require(NSApp.windows.allSatisfy { !$0.isVisible }, "Web session leaves no visible windows", &checks)
+                let windows = CommandLine.arguments.contains("--window-session-only")
+                if windows || CommandLine.arguments.contains("--web-session-only") {
+                    if windows {
+                        checks += try await windowSessionChecks()
+                    } else {
+                        checks += try await webSessionChecks()
+                    }
+                    try require(NSApp.windows.allSatisfy { !$0.isVisible }, "Background session leaves no visible windows", &checks)
                     try JSONSerialization.data(withJSONObject: ["ok": true, "checks": checks]).write(to: report)
                     exit(0)
                 }
                 if !remindersOnly {
+                    checks += try await EdgeStripCheck.run(activeWindowsOnly: true)
                     try await LocalProgramCheck.vectorDelivery(&checks)
                     checks += try await ProjectBoundaryCheck.composition()
                     checks += try await commandAttentionChecks()
@@ -150,7 +186,10 @@
                 checks += try journalRecoveryChecks()
                 checks += try await LocalCredentialsCheck.run()
                 checks += try await ModelProfileRecoveryCheck.run()
-                if !CommandLine.arguments.contains("--without-web-session") { checks += try await webSessionChecks() }
+                if !CommandLine.arguments.contains("--without-web-session") {
+                    checks += try await webSessionChecks()
+                    checks += try await windowSessionChecks()
+                }
                 try require(
                     NSApplication.shared.windows.allSatisfy { !$0.isVisible },
                     "Offscreen render checks leave no visible windows", &checks)
@@ -164,13 +203,16 @@
                 exit(1)
             }
         }
-        private static func webSessionChecks() async throws -> [String] {
-            var checks = try await ReadingCheck.run()
-            checks += try await playbackRecoveryChecks()
-            checks += try await DetailViewportCheck.run()
+        private static func windowSessionChecks() async throws -> [String] {
+            var checks = try await DetailViewportCheck.run()
             checks += try await WindowDragCheck.run()
             try await TaskDismissalCheck.run()
             checks += try await CapsuleMotionCheck.run()
+            return checks
+        }
+        private static func webSessionChecks() async throws -> [String] {
+            var checks = try await ReadingCheck.run()
+            checks += try await playbackRecoveryChecks()
             checks += try await PlaybackActivityCheck.run()
             checks += try await MusicRequestCheck.routingChecks()
             checks += try await CommandDestinationCheck.run()

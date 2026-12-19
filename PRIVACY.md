@@ -6,7 +6,7 @@
 
 **模型会收到什么？** 处理自然语言请求或生成界面时，Ferrila 会将相关请求、对话、任务状态、生成的代码和所需的网页内容发送给你在设置中选择的模型服务。内容可能包括网页标题、地址、文字和操作按钮；WebKit 版启用视觉输入后，发送任务网页截图前会显示图片和接收模型。确认的图片只用于下一轮判断。macOS 版会把相关的自定义提示词正文发给所选主模型。清除 Agent 记忆会保留这些文件。请留意所使用模型服务的隐私政策。
 
-**卡片何时调用模型？** 创建或修改带模型步骤的卡片时，宿主会用合成输入验证接口。点击卡片上标明发送给 AI 的按钮，才会把该步骤的文字、重新编码的图片或前一步结果发送给当前主模型。验证和运行都可能产生费用。发送前请移除敏感内容。详见[卡片模型接口](docs/card-model.zh-CN.md)。
+**卡片何时调用模型？** 创建或修改 AI 卡片时，Ferrila 使用合成输入检查流程。要求独立连接的卡片用本机样例测试，无需先填密钥。点击发送后，该步骤的文字、重新编码的图片、前一步结果和已启用的上下文会发给卡片所选的服务。普通卡片默认跟随主模型。密钥由本机宿主保存和使用，不交给卡片脚本。切换连接后不会自动发送原账号的对话历史。模型调用可能产生费用。发送前请移除敏感内容。详见[卡片模型接口](docs/card-model.zh-CN.md)。
 
 **WebKit 工具如何接收图片和文件？** 在工具里按 ⌘V 或拖入文件时，Ferrila 会将内容交给对应的输入区。普通工具无法接收时，Ferrila 会提示你，剪贴板保持不变，也不会自动添加附件。指令栏、文件集合和明确使用附件的工作流仍可保存本机附件。剪贴板图片会重新编码，文件输入可收到文件名、类型和原始内容。随图片附带的剪贴板文字、来源链接和本机路径不会传入。使用工具的粘贴按钮时，按当前授权设置确认。
 
@@ -58,7 +58,7 @@
 
 **What reaches the model?** Natural-language assistance and interface generation send relevant requests, conversation, task state, generated code, and necessary page content to the model provider you choose in Settings. This may include page titles, URLs, text, and controls. In the WebKit app with vision enabled, you can review a task page image and its recipient before sending it for the next model decision. On macOS, relevant custom prompt text goes to the selected main model. Clearing agent memory leaves your prompt files in place. Review your provider's privacy policy.
 
-**When do cards call a model?** The host checks AI workflows with synthetic inputs during creation or revision. Pressing a card’s AI send button sends that step’s text, re-encoded images or preceding result to the configured main model. Validation and use may incur charges. Remove sensitive content before sending.
+**When do cards call a model?** Ferrila checks workflows with synthetic inputs. Cards requiring their own connection use local samples before setup. Pressing Send passes the step’s text, re-encoded images, preceding result and enabled conversation context to the selected service. Cards follow the main model by default. The host stores keys locally and keeps them out of card scripts. Changing the card connection starts a new context without forwarding earlier turns. Model calls may incur charges. Remove sensitive content before sending.
 
 **How do WebKit tools receive images and files?** When you press ⌘V or drop a file in a tool, Ferrila sends the content to the corresponding input. If a standalone tool cannot accept it, Ferrila displays a message, leaves the clipboard unchanged and does not create an attachment. The command bar, file collections and workflows that explicitly use attachments can still keep local attachments. Ferrila re-encodes pasted image pixels. File inputs can receive the file name, type and original contents. Accompanying clipboard text, source links and local paths stay private. Paste buttons follow your confirmation settings.
 

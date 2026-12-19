@@ -1155,6 +1155,10 @@ extension AgentController {
                         reply += model.userText(" 尚未用原输入验证上次的问题。", " The previous failure has not been retested with your input.")
                     }
                 }
+            } else if surface.actions.contains(where: { $0.workflow?.connection == .card }),
+                      model.work.artifact(committed)?.cardConnection == nil {
+                reply = model.userText("卡片已创建。点卡片下方的「连接 API」，选择已保存的配置或填写自己的密钥。",
+                                       "Card created. Click Connect API on the card to choose a saved profile or enter your own key.")
             } else if let runtime = surface.runtime {
                 reply = (runtime.refresh?.intervalSeconds ?? 1) > 3
                     ? model.userText("已安排任务。", "Your task is scheduled.")
@@ -1173,6 +1177,9 @@ extension AgentController {
         }
         finishWorkPresentation(keeping:[activeTaskID])
         var receipt: [String:Any] = ["verified":true,"task_id":activeTaskID.uuidString,"actions":surface.actions.map(\.id)]
+        if surface.actions.contains(where: { $0.workflow?.connection == .card }) {
+            receipt["connection"] = model.work.artifact(committed)?.cardConnection == nil ? "awaiting_user_setup" : "bound"
+        }
         if let document = surface.runtime?.refresh?.document,
            let item = model.work.artifact(committed),
            let file = item.file, file.name == document.filename, let text = item.values[document.key],

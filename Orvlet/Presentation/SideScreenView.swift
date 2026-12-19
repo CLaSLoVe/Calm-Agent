@@ -199,7 +199,7 @@ struct ContentView: View {
                 .allowsHitTesting(!model.collapsed && !model.taskShelfVisible)
                 .accessibilityHidden(model.collapsed || model.taskShelfVisible)
             if model.taskShelfVisible && !model.sourceIsFullscreen {
-                CalmTaskShelf(model: model)
+                CalmTaskShelf(model: model, hasToolbar: !model.compactRailTucked)
                     .frame(width: content.width, height: content.height)
                     .opacity(detailOpacity)
                     .offset(x: content.minX - viewport.minX, y: content.minY - viewport.minY)
@@ -301,7 +301,7 @@ struct DetailContentView: View {
 
     var pinnedTasksAction: CardCommands.Action? {
         guard model.compactRailTucked, !model.taskShelfVisible else { return nil }
-        return CardCommands.Action(id: model.userText("任务", "Tasks")) { model.taskShelfVisible = true }
+        return CardCommands.Action(id: model.userText("活动窗口", "Active Windows")) { model.taskShelfVisible = true }
     }
 
     private var toolbarHeight: CGFloat { model.hasWebAddressBar ? 52 : 30 }

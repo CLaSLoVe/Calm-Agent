@@ -38,7 +38,7 @@ extension AppModel {
         let generation = controller.playbackGeneration
         var before = initial
         return try await EffectConfirmation.observe(seconds: 30) { [self] in
-            let after = try await controller.observe()
+            let after = try await controller.playbackState()
             try Task.checkCancellation()
             guard !controller.disposed, browserSessions.page(controller.id) === controller,
                   controller.navigationGeneration == navigation, controller.playbackGeneration == generation,

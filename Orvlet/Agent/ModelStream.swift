@@ -3,7 +3,8 @@ import Foundation
 extension ModelClient {
     @TaskLocal static var streamFullText = false
     static func stream(_ request: URLRequest, key: String, headers: [String: String]?,
-                       responseByteLimit: Int? = nil, notify: (String, String?) -> Void) async throws -> [String: Any] {
+                       responseByteLimit: Int? = nil, expectsUsage: Bool = false,
+                       notify: (String, String?) -> Void) async throws -> [String: Any] {
         let (bytes, response) = try await session.bytes(for: request)
         defer { bytes.task.cancel() }
         guard let http = response as? HTTPURLResponse else { throw AppError.message("Missing model response.") }
@@ -42,6 +43,11 @@ extension ModelClient {
             if data == "[DONE]" { break }
             guard let event = try JSONSerialization.jsonObject(with: Data(data.utf8)) as? [String: Any] else { continue }
             responseTier = event["service_tier"] as? String ?? responseTier
+            // Chat Completions may send the receipt in a final chunk with no choices.
+            if finish != nil {
+                if let received = event["usage"] as? [String: Any] { usage = received; break }
+                continue
+            }
             if let error = event["error"], !(error is NSNull) { throw ModelWire.providerFailure(error) }
             if event["type"] as? String == "response.failed" {
                 throw ModelWire.providerFailure((event["response"] as? [String:Any])?["error"])
@@ -62,7 +68,7 @@ extension ModelClient {
                 }
                 if let reason = choice["finish_reason"] as? String {
                     finish = reason
-                    break
+                    if !expectsUsage || !usage.isEmpty { break }
                 }
                 continue
             }

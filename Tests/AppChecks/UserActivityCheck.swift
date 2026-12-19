@@ -38,7 +38,10 @@ enum UserActivityCheck {
         let name = "app.orvlet.activity." + UUID().uuidString
         let defaults = UserDefaults(suiteName: name)!
         let model = AppModel(defaults: defaults)
+        model.settings.capsuleMode = .floating
         model.isLiveTest = true
+        model.settings.main = Endpoint(baseURL: "https://example.invalid/v1", model: "fixture")
+        model.settings.useFast = false
         model.persistHistory = false
         model.settings.commandBarLanguage = .chinese
         model.settings.appearance = .light
@@ -89,8 +92,10 @@ enum UserActivityCheck {
         model.command = "你好"
         model.sendCommand()
         await model.dialogueJob?.value
+        for run in model.commandRuns { await run.job?.value }
         try await Task.sleep(for: .milliseconds(220))
-        try verify(!model.showsRequestProgress && model.userActivities.isEmpty && !model.commandPanelVisible,
+        try verify(!model.showsRequestProgress && model.userActivities.isEmpty && !model.commandPanelVisible &&
+                   model.answerPreviewRows.first?.message.text == "好",
                    "A fast answer closes the Bar and leaves the running timer quiet")
         model.selectChat(true, restoreFocus: false)
         try verify(model.commandPanelVisible && model.command.isEmpty, "Reopening after a quick answer starts with a clean Bar")
@@ -184,8 +189,11 @@ enum UserActivityCheck {
         try await Task.sleep(for: .milliseconds(420))
         guard let next = strip.anchor, let one = model.userActivities.first(where: { $0.title == "整理上周会议记录" }),
               let late = paints[one.title] else { throw AppError.message("No parallel activity") }
-        try verify(next.window === shell && abs(frame(next).midX - model.shellLayout.compact.minX - 50) < 1,
-                   "The horizontal strip uses the same centre slot without covering either toolbar control")
+        let grip = model.shellLayout.compact.stripRect(model.floatingStrip.grip)
+        let toolbar = model.shellLayout.compact.stripRect(model.floatingStrip.toolbar)
+        try verify(next.window === shell && abs(frame(next).midX - grip.midX) < 1 &&
+                   abs(frame(next).midY - grip.midY) < 1 && !frame(next).intersects(toolbar),
+                   "The horizontal progress indicator stays centered in the grip and clear of toolbar controls")
         guard let container = shell.contentView,
               let control = DebugHarness.accessibleElement("user-activity-dots", in: container) else {
             throw AppError.message("Missing progress button")

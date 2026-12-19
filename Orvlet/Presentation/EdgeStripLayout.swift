@@ -1,14 +1,13 @@
 import AppKit
 
 enum CapsuleEdge: String, Codable, CaseIterable {
-    case left, right, top, bottom
+    case left, right, bottom
 
     var vertical: Bool { self == .left || self == .right }
     var detail: DetailEdge {
         switch self {
         case .left: .right
         case .right: .left
-        case .top: .below
         case .bottom: .above
         }
     }
@@ -16,7 +15,6 @@ enum CapsuleEdge: String, Codable, CaseIterable {
         switch self {
         case .left: "chevron.right"
         case .right: "chevron.left"
-        case .top: "chevron.down"
         case .bottom: "chevron.up"
         }
     }
@@ -24,7 +22,6 @@ enum CapsuleEdge: String, Codable, CaseIterable {
         switch self {
         case .left: delta.x
         case .right: -delta.x
-        case .top: -delta.y
         case .bottom: delta.y
         }
     }
@@ -32,7 +29,6 @@ enum CapsuleEdge: String, Codable, CaseIterable {
         switch self {
         case .left: max(0, point.x - screen.minX)
         case .right: max(0, screen.maxX - point.x)
-        case .top: max(0, screen.maxY - point.y)
         case .bottom: max(0, point.y - screen.minY)
         }
     }
@@ -45,10 +41,17 @@ struct EdgeParking: Equatable, Codable {
     var displayID: String?
 
     static func restore(_ preferences: UserDefaults) -> Self {
-        guard let data = preferences.data(forKey: "capsule.edgeParking"),
-              let saved = try? JSONDecoder().decode(Self.self, from: data),
-              (0...1).contains(saved.position) else { return Self() }
-        return saved
+        guard let data = preferences.data(forKey: "capsule.edgeParking") else { return Self() }
+        let decoder = JSONDecoder()
+        if let saved = try? decoder.decode(Self.self, from: data) {
+            return (0...1).contains(saved.position) ? saved : Self()
+        }
+        // A horizontal offset on the former top edge has no vertical equivalent.
+        struct Legacy: Decodable { let edge: String; let displayID: String? }
+        guard let old = try? decoder.decode(Legacy.self, from: data), old.edge == "top" else { return Self() }
+        let moved = Self(edge: .right, displayID: old.displayID)
+        moved.save(preferences)
+        return moved
     }
 
     func save(_ preferences: UserDefaults) {
@@ -73,8 +76,7 @@ struct EdgeParking: Equatable, Codable {
         }
         let x = edge.vertical ? (edge == .left ? screen.minX : screen.maxX - size.width)
             : start(screen.minX, screen.width, size.width)
-        let y = edge.vertical ? start(screen.minY, screen.height, size.height)
-            : (edge == .top ? screen.maxY - size.height : screen.minY)
+        let y = edge.vertical ? start(screen.minY, screen.height, size.height) : screen.minY
         return NSRect(origin: NSPoint(x: x, y: y), size: size)
     }
 }
@@ -86,7 +88,16 @@ struct EdgeStripLayout: Equatable {
     let size: NSSize
     let toolbar: CGRect
     let rows: [UUID: CGRect]
-    let visible: CGRect
+    private let occupied: CGRect
+    private let tools: [CapsuleTool?]
+
+    var grip: CGRect {
+        CGRect(x: toolbar.minX + toolCenter(nil).x - Self.tab / 2, y: toolbar.midY - Self.tab / 2,
+               width: Self.tab, height: Self.tab)
+    }
+    var visible: CGRect {
+        expanded ? CGRect(origin: .zero, size: size) : occupied.union(grip)
+    }
 
     static let tab: CGFloat = 30
     static let toggleWidth: CGFloat = 22
@@ -109,8 +120,6 @@ struct EdgeStripLayout: Equatable {
         size = NSSize(width: breadth, height: depth)
         let emptyX: CGFloat = vertical ? (edge == .right ? breadth - Self.tab : 0) : (breadth - Self.tab) / 2
         let emptyTab = CGRect(x: emptyX, y: edge == .bottom ? depth - Self.tab : 0, width: Self.tab, height: Self.tab)
-        toolbar = CGRect(x: (breadth - Self.barWidth) / 2, y: items.isEmpty ? 1 : edge == .bottom ? 4 : depth - 32,
-                         width: Self.barWidth, height: 28)
         var slots: [UUID: CGRect] = [:]
         var occupied = items.isEmpty ? emptyTab : CGRect.null
         for (index, item) in items.enumerated() {
@@ -119,22 +128,31 @@ struct EdgeStripLayout: Equatable {
             let h = !vertical && !full ? Self.tab : height
             let offset = CGFloat(index) * step
             let rect = CGRect(x: vertical ? (edge == .right ? breadth - w : 0) : (breadth - length) / 2 + offset,
-                              y: vertical ? 6 + offset : (edge == .bottom ? depth - h : 0),
+                              y: vertical ? 6 + offset : depth - h,
                               width: w, height: h)
             slots[item.id] = rect
             occupied = occupied.union(rect)
         }
         rows = slots
-        visible = expanded ? CGRect(origin: .zero, size: size) : occupied
-    }
+        self.occupied = occupied
+        toolbar = CGRect(x: (breadth - Self.barWidth) / 2, y: items.isEmpty ? 1 : (vertical ? depth : occupied.minY) - 32,
+                         width: Self.barWidth, height: 28)
 
-    /// The lone plus remains directly under the pointer as an empty strip unfolds.
-    func toolCenter(_ tool: CapsuleTool?) -> CGPoint {
+        // In an empty strip the plus stays at the edge, with the grip next to it.
         var order: [CapsuleTool?] = CapsuleTool.allCases.map { $0 }
         let anchor = edge == .left ? 0 : edge == .right ? 4 : 2
-        order.insert(nil, at: anchor) // The handle occupies a non-action slot.
-        if rows.isEmpty, let index = order.firstIndex(of: .add) { order.swapAt(anchor, index) }
-        return CGPoint(x: 15 + CGFloat(order.firstIndex(of: tool) ?? 0) * 28, y: 14)
+        if items.isEmpty {
+            order.removeAll { $0 == .add }
+            order.insert(nil, at: min(anchor, order.count))
+            order.insert(.add, at: anchor)
+        } else {
+            order.insert(nil, at: anchor)
+        }
+        tools = order
+    }
+
+    func toolCenter(_ tool: CapsuleTool?) -> CGPoint {
+        CGPoint(x: 15 + CGFloat(tools.firstIndex(of: tool) ?? 0) * 28, y: 14)
     }
 
     func screenRect(_ rect: CGRect, in anchor: NSRect) -> NSRect {
@@ -148,7 +166,7 @@ struct EdgeStripLayout: Equatable {
         let id = rows.first { _, row in
             expanded && edge.vertical ? (row.minY..<row.maxY).contains(local.y) : row.contains(local)
         }?.key
-        return (expanded || rows.isEmpty || id != nil, id)
+        return (expanded || rows.isEmpty || id != nil || grip.contains(local), id)
     }
 
     func place(at parking: EdgeParking, content: NSSize?, in screen: NSRect) -> ShellLayout {
@@ -165,7 +183,6 @@ struct EdgeStripLayout: Equatable {
         switch edge {
         case .left: card.origin.x = anchor.maxX + gap
         case .right: card.origin.x = anchor.minX - gap - width
-        case .top: card.origin.y = anchor.minY - gap - height
         case .bottom: card.origin.y = anchor.maxY + gap
         }
         card.origin.x = min(max(safe.minX, card.minX), safe.maxX - width)

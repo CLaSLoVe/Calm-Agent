@@ -33,8 +33,9 @@ final class CalmMotionDriver: NSObject {
     ) {
         cancel()
         guard duration > 0, let screen = window?.screen ?? NSScreen.main else {
+            let ticket = revision
             update(1)
-            completion()
+            if revision == ticket { completion() }
             return
         }
         self.update = update
@@ -47,12 +48,16 @@ final class CalmMotionDriver: NSObject {
         clockTarget = target
         let selector = #selector(ClockTarget.tick(_:))
         let displayLink = screen.displayLink(target: target, selector: selector)
+        let peak = Float(min(120, screen.maximumFramesPerSecond))
+        if peak > 60 {
+            displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: peak, preferred: peak)
+        }
         link = displayLink
         displayLink.add(to: .main, forMode: .common)
         let ticket = revision
         DispatchQueue.main.asyncAfter(deadline: .now() + duration / 3) { [weak self] in
             guard let self, self.revision == ticket, self.lastTick == self.started else { return }
-            self.advance()
+            self.advance(to: CACurrentMediaTime())
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
             guard let self, self.revision == ticket else { return }
@@ -61,15 +66,17 @@ final class CalmMotionDriver: NSObject {
     }
     private func tick(_ link: CADisplayLink) {
         guard self.link === link else { return }
-        advance()
+        // Align geometry and opacity to presentation time, even when main-thread callbacks arrive unevenly.
+        advance(to: link.targetTimestamp)
     }
-    private func advance() {
-        lastTick = CACurrentMediaTime()
+    private func advance(to timestamp: CFTimeInterval) {
+        guard timestamp > lastTick else { return }
+        lastTick = timestamp
         frame(max(0, min(1, (lastTick - started) / duration)))
     }
     private func frame(_ t: Double) {
         let ticket = revision
-        update?(t * t * t * (t * (6 * t - 15) + 10))
+        update?(CalmMotion.progress(t))
         guard ticket == revision else { return }
         if t >= 1 {
             let finished = completion
@@ -84,8 +91,10 @@ enum CalmMotion {
     static let expand: TimeInterval = 0.32
     static let collapse: TimeInterval = 0.26
     static let content: TimeInterval = 0.20
+    // Zero speed at both ends, with a longer deceleration than acceleration.
+    static func progress(_ t: Double) -> Double { t * t * (6 - 8 * t + 3 * t * t) }
     static func animation(reduced: Bool) -> Animation? {
-        reduced ? nil : .easeInOut(duration: content)
+        reduced ? nil : .smooth(duration: content, extraBounce: 0)
     }
     static func layout(reduced: Bool) -> Animation? {
         reduced ? nil : .smooth(duration: 0.32, extraBounce: 0)

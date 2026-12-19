@@ -102,7 +102,8 @@ final class AppModel: ObservableObject {
         if taskShelfVisible {
             let chrome: CGFloat = 52 + (compactRailTucked ? 32 : 0) + (lastActionError == nil ? 0 : 34)
             let rows = quickTasks.count
-            return NSSize(width: 320, height: chrome + (rows == 0 ? 0 : min(302, CGFloat(rows) * 46 + 2)))
+            // Five full rows and a glimpse of the next one when the list scrolls.
+            return NSSize(width: 248, height: chrome + (rows == 0 ? 32 : min(256, CGFloat(rows) * 46 + 2)))
         }
         if collapsed { return feedback == nil ? nil : feedbackSize }
         let detail = windowSize
@@ -196,6 +197,7 @@ final class AppModel: ObservableObject {
     private let memoryURL: URL?
     lazy var memoryDB = MemoryDatabase(url: memoryURL)
     lazy var siteMemory = SiteMemory(model: self)
+    @Published var editingCardConnection: UUID?
     lazy var work = WorkRepository(defaults: isLiveTest && preferences === UserDefaults.standard
         ? UserDefaults(suiteName:"orvlet.work.check." + UUID().uuidString)! : preferences, recoverInterrupted: true)
     var extensionStorage: AnyObject?
@@ -234,6 +236,7 @@ final class AppModel: ObservableObject {
             ? UserDefaults(suiteName:FreshExperiment.newSuite())! : defaults
         #endif
         preferences = defaults
+        settings = AppSettings.load(from: defaults)
         edgeParking = EdgeParking.restore(defaults)
         edgeCardChoices = defaults.dictionary(forKey: "capsule.edgeCards") as? [String: Bool] ?? [:]
         let desktopProfile = defaults === UserDefaults.standard && !MemoryDatabase.runsChecks
@@ -560,7 +563,7 @@ final class AppModel: ObservableObject {
             || selectedSideTask.map { cardEditStatus($0.id) != nil } == true
     }
     @Published var history: [HistoryEntry] = []
-    @Published var settings = AppSettings.load() {
+    @Published var settings: AppSettings {
         didSet {
             if oldValue.capsuleMode != settings.capsuleMode {
                 edgeHover.reset()

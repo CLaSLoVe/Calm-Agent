@@ -46,15 +46,18 @@ struct FailedStep {
         var fields: [String: Any] = [:]
         var paths: [String: Any] = [:]
         var bindings = Set<String>()
+        let editing = name == "present_ui" && arguments["appEdit"] != nil && arguments["app"] == nil
         for (key, value) in changes {
             let name = key.hasPrefix("$.") ? String(key.dropFirst(2)) : key.hasPrefix(".") ? String(key.dropFirst()) : key
             if ["goal","additionalGoals"].contains(name), !bindings.insert(name).inserted {
                 throw ToolArgumentError(path:"$." + name,issue:"Supply the binding once in changes.",reasonCode:"duplicate_binding")
             }
-            if key.hasPrefix("$.") { paths[key] = value }
-            else if key.hasPrefix(".") { paths["$" + key] = value }
-            else if key.contains(".") || key.contains("[") { paths["$." + key] = value }
-            else { fields[key] = value }
+            if !key.contains(".") && !key.contains("[") { fields[key] = value; continue }
+            let path = editing ? CardProgram.editPath("$." + name) : "$." + name
+            guard paths[path] == nil else {
+                throw ToolArgumentError(path:path,issue:"Supply each corrected field once.",reasonCode:"duplicate_binding")
+            }
+            paths[path] = value
         }
         // The model may bind the repair itself. Never silently reuse a different retained index.
         for key in ["goal","additionalGoals"] {
@@ -83,11 +86,20 @@ struct FailedStep {
             retained["appEdit"] = edit
         }
         var patched = merge(retained, fields)
+        var inherited: [String:Any]?
         for path in paths.keys.sorted() {
             guard path.range(of: #"^\$(?:\.[A-Za-z_][A-Za-z0-9_-]*|\[[0-9]{1,4}\])+$"#, options: .regularExpression) != nil else {
                 throw ToolArgumentError(path: "$.changes", issue: "use the exact reported field path")
             }
             let keys = path.dropFirst().split { ".[]".contains($0) }.map(String.init)
+            // Load only a missing parent of a nested correction. Explicit
+            // changes, including arrays from earlier proposals, take priority.
+            if let cardDraft, keys.count > 2, keys[0] == "appEdit",
+               var edit = patched["appEdit"] as? [String:Any], edit[keys[1]] == nil {
+                if inherited == nil { inherited = try cardDraft.baseline.editFields() }
+                edit[keys[1]] = inherited?[keys[1]]
+                patched["appEdit"] = edit
+            }
             let invalid = ToolArgumentError(path: path, issue: "the retained definition has no such parent or array index")
             func replace(_ current: Any, at index: Int) throws -> Any {
                 guard index < keys.count else { return paths[path]! }
@@ -389,7 +401,7 @@ extension AgentController {
             model.activity = model.userText("正在调整方案…", "Adjusting the approach…")
             if let draft {
                 if let card = failedStep?.cardDraft {
-                    let result = card.applied ? "Candidate retained. Fix the failed check." : "Patch discarded. Correct the literal or replace the section."
+                    let result = card.applied ? "Candidate retained. Use the observed failure to fix the implementation or its test. Preserve the evidence for every required effect." : "Patch discarded. Correct the literal or replace the section."
                     return "\(result) \(recovery.remainingDrafts) revisions left. Keep the target, inputs and required behavior."
                 }
                 let scope = if case .field(let field) = draft { "Change only \(field)." } else { "Revise the definition without weakening the required checks." }

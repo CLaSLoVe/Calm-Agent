@@ -2,6 +2,7 @@ import SwiftUI
 
 struct CalmTaskShelf: View {
     @ObservedObject var model: AppModel
+    var hasToolbar = false
     @State private var hovered: UUID?
     @State private var dragged: UUID?
     @State private var insertion: (id: UUID, after: Bool)?
@@ -15,7 +16,12 @@ struct CalmTaskShelf: View {
             if let error = model.lastActionError {
                 Text(verbatim: error).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
             }
-            if !rows.isEmpty {
+            if rows.isEmpty {
+                Text(model.userText("暂无活动窗口", "No active windows"))
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 26)
+                    .accessibilityIdentifier("shelf-empty")
+            } else {
                 ScrollView {
                     LazyVStack(spacing: 4) {
                         ForEach(rows) { task in
@@ -47,36 +53,14 @@ struct CalmTaskShelf: View {
                     HStack(spacing: 9) {
                         Image(systemName: "square.grid.2x2").frame(width: 20)
                         Text(model.userText("全部卡片", "All Cards"))
-                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .medium))
                         Spacer(minLength: 0)
+                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .medium))
                     }.padding(.leading, 10).frame(height: 28).contentShape(Rectangle())
                 }
                 .accessibilityIdentifier("shelf-all-cards")
-                if model.hasUnreadReply {
-                    Button { model.openLatestUnreadReply() } label: {
-                        Image(systemName: "bubble.left.fill").foregroundStyle(model.accent)
-                            .frame(width: 30, height: 28).contentShape(Rectangle())
-                    }
-                    .help(model.userText("查看未读回复","Read latest reply"))
-                    .accessibilityLabel(model.userText("查看未读回复","Read latest reply"))
-                    .accessibilityIdentifier("shelf-unread")
-                } else {
-                    Button {
-                        model.taskShelfVisible = false
-                        model.openTaskHistory()
-                    } label: {
-                        Image(systemName: "bubble.left").frame(width: 30, height: 28).contentShape(Rectangle())
-                    }
-                    .help(model.userText("对话历史","Chat history"))
-                    .accessibilityLabel(model.userText("对话历史","Chat history"))
-                    .accessibilityIdentifier("shelf-chat")
+                if !hasToolbar {
+                    shortcuts
                 }
-                Button { model.openNewTask() } label: {
-                    Image(systemName: "plus").frame(width: 30, height: 28).contentShape(Rectangle())
-                }
-                .help(model.userText("新建任务", "New task"))
-                .accessibilityLabel(model.userText("新建任务", "New task"))
-                .accessibilityIdentifier("shelf-add").disabled(model.commandThinking)
             }
             .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
             .padding(.trailing, 6)
@@ -84,6 +68,34 @@ struct CalmTaskShelf: View {
         .buttonStyle(CalmButtonStyle()).padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onExitCommand { model.taskShelfVisible = false }
+    }
+
+    @ViewBuilder private var shortcuts: some View {
+        if model.hasUnreadReply {
+            Button { model.openLatestUnreadReply() } label: {
+                Image(systemName: "bubble.left.fill").foregroundStyle(model.accent)
+                    .frame(width: 30, height: 28).contentShape(Rectangle())
+            }
+            .help(model.userText("查看未读回复","Read latest reply"))
+            .accessibilityLabel(model.userText("查看未读回复","Read latest reply"))
+            .accessibilityIdentifier("shelf-unread")
+        } else {
+            Button {
+                model.taskShelfVisible = false
+                model.openTaskHistory()
+            } label: {
+                Image(systemName: "bubble.left").frame(width: 30, height: 28).contentShape(Rectangle())
+            }
+            .help(model.userText("对话历史","Chat history"))
+            .accessibilityLabel(model.userText("对话历史","Chat history"))
+            .accessibilityIdentifier("shelf-chat")
+        }
+        Button { model.openNewTask() } label: {
+            Image(systemName: "plus").frame(width: 30, height: 28).contentShape(Rectangle())
+        }
+        .help(model.userText("新建任务", "New task"))
+        .accessibilityLabel(model.userText("新建任务", "New task"))
+        .accessibilityIdentifier("shelf-add").disabled(model.commandThinking)
     }
 
     private func row(_ task: SideTask) -> some View {

@@ -543,7 +543,7 @@ final class AgentController {
                     "category": Diagnostics.category(error), "stage": "validation",
                     "requestID": model.activeRequest?.id.uuidString ?? "", "taskID": activeTaskID.uuidString,
                     "attempt": recovery.total + recovery.definitionFailures + 1,
-                    "fieldPath": issue?.path ?? "", "reasonCode":issue?.reasonCode ?? ""])
+                    "fieldPath": issue?.repairPath ?? "", "reasonCode":issue?.reasonCode ?? issue?.checkFailure?.rawValue ?? ""])
                 if failedStep?.name != validatingTool { failedStep = nil }
                 let instruction = try await recoverOrPause(error, tool: validatingTool, arguments: validatingInput)
                 var attempted = response
@@ -652,6 +652,7 @@ final class AgentController {
                     let check = (error as? ToolArgumentError) ?? ToolArgumentError.decoding(error)
                     if let failure = check?.checkFailure {
                         var fields:[String:Any] = ["reasonCode":failure.rawValue, "requestID":model.activeRequest?.id.uuidString ?? ""]
+                        fields["kind"] = check?.reasonCode
                         if let index = check?.checkStep { fields["stage"] = "step_\(index)" }
                         Diagnostics.record("card_check_failed",fields)
                     }
@@ -659,7 +660,7 @@ final class AgentController {
                         "name": name, "category": Diagnostics.category(error),
                         "requestID": model.activeRequest?.id.uuidString ?? "", "taskID": activeTaskID.uuidString,
                         "attempt": recovery.total + recovery.definitionFailures + 1,
-                        "fieldPath": check?.path ?? "", "reasonCode":check?.reasonCode ?? "",
+                        "fieldPath": check?.repairPath ?? "", "reasonCode":check?.reasonCode ?? check?.checkFailure?.rawValue ?? "",
                     ])
                     if executionLedger.hasUnconfirmed || name == "control_media" { throw error }
                     failedStep = FailedStep.tools.contains(name) || check?.rejectedDraft != nil

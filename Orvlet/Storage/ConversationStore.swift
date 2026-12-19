@@ -663,11 +663,15 @@ extension AppModel {
                 return userText("找不到要修改的代码片段，卡片保持原样。", "The code fragment to change could not be located. Your card is unchanged.")
             }
         }
-        if let issue = (error as? ToolArgumentError)?.checkFailure {
-            return issue.message + " Your request is saved."
+        if let check = error as? ToolArgumentError, let issue = check.checkFailure {
+            let step = check.checkStep.map { userText("第 \($0) 步检查未通过。", "Check \($0) failed. ") } ?? ""
+            let detail = check.reasonCode == "sample_encoding"
+                ? userText("测试文件编码无效。", "The test file encoding is invalid.")
+                : userText(issue.chineseMessage, issue.message)
+            return step + detail + userText("原请求已保留。", " Your request is saved.")
         }
-        if field?.hasPrefix("$.app.checks") == true {
-            return userText("卡片的操作测试未通过，未应用这次改动。原请求已保留。", "The card failed its interaction checks. The change was not applied. Your request is saved.")
+        if field?.hasPrefix("$.app.checks") == true || field?.hasPrefix("$.appEdit.checks") == true {
+            return userText("卡片的测试步骤格式有误，未应用这次改动。原请求已保留。", "The card’s test steps were invalid. The change was not applied. Your request is saved.")
         }
         if field?.hasPrefix("$.checks") == true || error is TaskCodeError {
             return userText("卡片的计算或操作没有通过测试，未交付这版工具。", "The card’s calculation or action failed its checks. This version wasn’t delivered.")

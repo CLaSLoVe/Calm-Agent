@@ -4,8 +4,110 @@ import WebKit
 
 @MainActor
 enum CardInteractionCheck {
+    private static func checkStepContract() async throws -> String {
+        typealias Object = [String:Any]
+        let properties = CardProgram.stepSchema["properties"] as? Object ?? [:]
+        let fields = Set(Mirror(reflecting:CardProgram.Check(selector:"")).children.compactMap(\.label))
+        guard fields == Set(properties.keys), !fields.isEmpty,
+              let tool = AgentToolRegistry.definitions.first(where:{ ($0["function"] as? Object)?["name"] as? String == "present_ui" })
+        else { throw AppError.message("Card checks and their advertised fields diverged") }
+        let hostOnly:Set<String> = ["action","submitted","sampleProgress"]
+        for brief in [false,true] {
+            let definition = brief ? AgentToolRegistry.brief(tool,editing:true) : tool
+            let function = definition["function"] as? Object, parameters = function?["parameters"] as? Object
+            for key in ["app","appEdit"] {
+                let app = (parameters?["properties"] as? Object)?[key] as? Object
+                let checks = (app?["properties"] as? Object)?["checks"] as? Object
+                guard let item = checks?["items"] as? Object, let shape = item["properties"] as? Object,
+                      Set(shape.keys) == (brief ? fields.subtracting(hostOnly) : fields),
+                      item["required"] as? [String] == ["selector"] else {
+                    throw AppError.message("Missing check fields for " + key)
+                }
+                try ToolContract.validate(["selector":"#run","text":NSNull()] as Object,schema:item)
+                do {
+                    try ToolContract.validate(["selector":"#run","unknownAssertion":"ignored"],schema:item)
+                    throw AppError.message("An undeclared assertion was silently discarded")
+                } catch let issue as ToolArgumentError where issue.path == "$.unknownAssertion" {}
+                for field in shape.keys {
+                    guard let expected = properties[field] as? Object, let actual = shape[field] as? Object else { throw PipelineFailure.execution }
+                    let schema = ToolSchema.closed(["properties":[field:expected],"required":["selector"]])["properties"] as? Object
+                    guard let spec = schema?[field] as? Object, NSDictionary(dictionary:ToolSchema.structure(actual)).isEqual(to:ToolSchema.structure(spec))
+                    else { throw AppError.message("Mismatched constraint for " + key + "." + field) }
+                }
+            }
+        }
+        let app = CardProgram(html:"<button>Run</button>",script:"",checks:[
+            .init(selector:"#missing"),.init(selector:"button",key:"Enter",visibleText:"Run"),
+            .init(selector:"button",text:"Done",copiedType:.text)
+        ])
+        do {
+            try await CardAppProbe.verify(TaskSurface(title:"Batch",markup:app.markup(),fields:[],actions:[],state:[:]))
+            throw AppError.message("Inconsistent checks were ignored")
+        } catch let issue as ToolArgumentError where issue.checkStep == 2 && issue.issue.contains("Step 3") {}
+        return "All \(fields.count) check fields agree across full and compact creation and editing. Invalid combinations are reported together before any click."
+    }
+
+    // Exercise the same proof contract across different renderers and update schedules.
+    private static func checkObservations() async throws -> [String] {
+        typealias Step = CardProgram.Check
+        var failures = [String]()
+        func run(_ name:String, _ html:String, _ script:String, _ steps:[Step], rejectAt:Int? = nil) async throws {
+            let app = CardProgram(html:html,script:script,checks:steps)
+            let surface = TaskSurface(title:"Measurements",markup:try app.markup(),fields:[],actions:[],state:[:])
+            do {
+                try await CardAppProbe.verify(surface, interactions:["change"])
+                if rejectAt != nil { failures.append(name + " was accepted") }
+            } catch let issue as ToolArgumentError {
+                if rejectAt == nil || issue.checkStep != rejectAt || issue.reasonCode == nil {
+                    failures.append(name + " " + (issue.reasonCode ?? issue.issue))
+                }
+            }
+        }
+        let button = "<button id='apply'>Apply</button>"
+        let handler = "document.querySelector('#apply').onclick=()=>"
+        let result = Step(selector:"#apply",text:"South",goal:"change",resultSelector:"#result")
+        let delayed = "<output id='result'>North</output>"
+        try await run("deferred control",button+delayed, """
+            let count=0;
+            const b=document.querySelector('#apply');
+            b.disabled=true;
+            setTimeout(()=>b.disabled=false,350);
+            b.onclick=()=>document.querySelector('#result').textContent=++count===1?'South':'Repeated';
+            """,[result])
+        try await run("frame update",button+delayed,handler+"requestAnimationFrame(()=>document.querySelector('#result').textContent='South')",[result])
+        try await run("async display",button+delayed, """
+            setTimeout(()=>document.querySelector('#result').textContent='East',350);
+            \(handler)document.querySelector('#result').textContent='South';
+            """,[Step(selector:"#result",visibleText:"East"),result])
+        try await run("dropdown",button+"<select id='result'><option>North</option><option>South</option></select>",
+            handler+"document.querySelector('#result').selectedIndex=1",[result])
+        try await run("form output",button+"<input readonly value='East' id='result'>",
+            handler+"document.querySelector('#result').value='South'",[Step(selector:"#result",visibleText:"East"),result])
+        try await run("vector label",button+"<svg width='110' height='45'><text x='4' y='21' id='result'>East</text></svg>",
+            handler+"document.querySelector('#result').textContent='South'",[result])
+        var empty = result
+        empty.text = ""
+        try await run("clear",button+delayed,handler+"document.querySelector('#result').textContent=''",[empty])
+        try await run("missing is not empty",button+delayed,handler+"document.querySelector('#result').remove()",[empty],rejectAt:1)
+        try await run("hidden is not empty",button+delayed,handler+"document.querySelector('#result').hidden=true",[empty],rejectAt:1)
+        var invalid = result
+        invalid.resultSelector = "["
+        try await run("invalid result selector",button+delayed,handler+"void 0",[invalid],rejectAt:1)
+        try await run("wrong target",button+"<output>South</output>"+delayed,handler+"document.querySelector('output').textContent='East'",[result],rejectAt:1)
+        let show = handler+"document.querySelector('#result').textContent='South'"
+        try await run("unverified format",button+delayed,show,[Step(selector:"#result",copiedType:.text,visibleText:"North"),result],rejectAt:1)
+        try await run("mixed gestures",button+delayed,show,[Step(selector:"#apply",value:"North",key:"Enter"),result],rejectAt:1)
+        guard failures.isEmpty else { throw AppError.message(failures.joined(separator:" / ")) }
+        return [
+            "Controls wait for readiness and render on the next frame. Passive checks wait for async content without clicking.",
+            "Dropdowns, form fields and SVG outputs use rendered values. Clearing text requires an existing visible result.",
+            "Hidden, missing, invalid or unrelated results and contradictory checks fail at their own step with a reason."
+        ]
+    }
+
     static func run() async throws -> [String] {
-        var results: [String] = []
+        var results = try await checkObservations()
+        results.append(try await checkStepContract())
         func require(_ condition: Bool, _ message: String) throws {
             guard condition else { throw AppError.message(message) }
             results.append(message)
@@ -13,6 +115,20 @@ enum CardInteractionCheck {
 
         try await checkCapsule()
         results.append("A saved app keeps its own compact layout, styles and multiple live readings beside the glyph")
+        var reading = CardProgram(html:"<output>18 knots</output>",script:"",
+                                  checks:[.init(selector:"output",visibleText:"18 knots")])
+        func verifyReading() async throws {
+            try await CardAppProbe.verify(TaskSurface(title:"Wind",markup:reading.markup(),fields:[],actions:[],state:[:]))
+        }
+        try await verifyReading()
+        for attribute in ["tabindex='0'", "role='button'"] {
+            reading.html = "<output \(attribute)>18 knots</output>"
+            do {
+                try await verifyReading()
+                throw AppError.message("A visible label verified a local control without an interaction")
+            } catch let error as ToolArgumentError where error.checkFailure == .coverage {}
+        }
+        results.append("Only host-added transfer focus is passive. Authored keyboard targets and buttons still require a real action")
         let drag: [String:Any] = ["selector":"#track","x":0.05,"toX":0.9,"expect":["position":"9"],"visual":true]
         let key: [String:Any] = ["selector":"#track","key":"ArrowLeft","expect":["position":"8"],"text":"Level 8"]
         let copy: [String:Any] = ["selector":"#copy","copied":"8"]

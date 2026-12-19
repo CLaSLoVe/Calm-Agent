@@ -161,7 +161,32 @@ final class ModelUsage: ObservableObject {
     struct Tokens: Codable, Equatable {
         var input = 0
         var output = 0
+        // Optional so receipts saved before the breakdown remain unknown, including for mixed days.
+        var cache: Cache?
+        var estimate: Estimate?
         var total: Int { input + output }
+
+        struct Cache: Codable, Equatable {
+            var hits = 0
+            var input = 0
+            var rate: Double? { input > 0 ? Double(hits) / Double(input) : nil }
+        }
+
+        struct Estimate: Codable, Equatable {
+            var dollars = 0.0
+            var tokens = 0
+        }
+
+        mutating func add(_ other: Self) {
+            input += other.input
+            output += other.output
+            if let measured = other.cache {
+                cache = Cache(hits: (cache?.hits ?? 0) + measured.hits, input: (cache?.input ?? 0) + measured.input)
+            }
+            if let priced = other.estimate {
+                estimate = Estimate(dollars: (estimate?.dollars ?? 0) + priced.dollars, tokens: (estimate?.tokens ?? 0) + priced.tokens)
+            }
+        }
     }
 
     struct Day: Codable {
@@ -171,6 +196,18 @@ final class ModelUsage: ObservableObject {
         var missingTokens = false
         var models: [String: Tokens] = [:]
         var total: Int { models.values.reduce(0) { $0 + $1.total } }
+        var tokens: Tokens { models.values.reduce(into: Tokens()) { $0.add($1) } }
+        var estimatedCost: Double? { dollars > 0 || models.values.contains { $0.estimate != nil } ? dollars : nil }
+
+        static func combined(_ days: [Self]) -> Self {
+            days.reduce(into: Day(date: days.first?.date ?? Date())) { result, day in
+                result.dollars += day.dollars
+                result.partial = result.partial || day.partial
+                result.missingTokens = result.missingTokens || day.missingTokens
+                guard result.total <= Int.max - day.total else { result.missingTokens = true; return }
+                for (name, tokens) in day.models { result.models[name, default: Tokens()].add(tokens) }
+            }
+        }
     }
 
     init(defaults: UserDefaults?) {
@@ -196,31 +233,37 @@ final class ModelUsage: ObservableObject {
 
     func history(count: Int, ending date: Date) -> [Day] {
         let calendar = Calendar.current
-        guard let first = days.first(where: { !$0.models.isEmpty }) else { return [] }
+        guard let first = days.first(where: { !$0.models.isEmpty || $0.estimatedCost != nil }) else { return [] }
         let start = calendar.startOfDay(for: first.date)
+        let daily = Dictionary(days.map { (calendar.startOfDay(for: $0.date), $0) }, uniquingKeysWith: { first, _ in first })
         return (0..<count).reversed().compactMap { offset in
             guard let date = calendar.date(byAdding: .day, value: -offset, to: date), date >= start else { return nil }
-            return day(at: date)
+            return daily[calendar.startOfDay(for: date)] ?? Day(date: date)
         }
     }
 
     func record(model: String, tier: String, decisions: Bool, usage: [String: Any]?, openAI: Bool = true, at date: Date = Date()) {
         var next = day(at: date)
-        if openAI {
-            if let usage, let amount = Self.price(model: model, tier: tier, decisions: decisions, usage: usage, at: date) {
-                next.dollars += amount
-            } else {
-                next.partial = true
-            }
-        }
         let input = (usage?["input_tokens"] ?? usage?["prompt_tokens"]) as? Int
         let output = (usage?["output_tokens"] ?? usage?["completion_tokens"]) as? Int
+        let details = (usage?["input_tokens_details"] ?? usage?["prompt_tokens_details"]) as? [String: Any]
         if !model.isEmpty, let input, input >= 0, let output = output ?? (decisions ? 0 : nil), output >= 0,
            input <= Int.max - output, next.total <= Int.max - input - output {
-            next.models[model, default: Tokens()].input += input
-            next.models[model, default: Tokens()].output += output
+            var receipt = Tokens(input: input, output: output)
+            if let cached = details?["cached_tokens"] as? Int, (0...input).contains(cached) {
+                receipt.cache = .init(hits: cached, input: input)
+            }
+            if openAI {
+                if let amount = Self.price(model: model, tier: tier, decisions: decisions, input: input,
+                                           output: decisions ? 0 : output, details: details, at: date) {
+                    next.dollars += amount
+                    receipt.estimate = .init(dollars: amount, tokens: receipt.total)
+                } else { next.partial = true }
+            }
+            next.models[model, default: Tokens()].add(receipt)
         } else {
             next.missingTokens = true
+            if openAI { next.partial = true }
         }
         let calendar = Calendar.current
         let latest = max(date, days.last?.date ?? date)
@@ -231,10 +274,9 @@ final class ModelUsage: ObservableObject {
         defaults?.set(try? JSONEncoder().encode(days), forKey: Self.key)
     }
 
-    private static func price(model: String, tier: String, decisions: Bool, usage: [String: Any], at date: Date) -> Double? {
-        guard let input = usage["input_tokens"] as? Int, input >= 0,
-              let output = decisions ? 0 : usage["output_tokens"] as? Int, output >= 0 else { return nil }
-        let details = usage["input_tokens_details"] as? [String: Any]
+    private static func price(model: String, tier: String, decisions: Bool, input: Int, output: Int,
+                              details: [String: Any]?, at date: Date) -> Double? {
+        guard details?["cached_tokens"] == nil || details?["cached_tokens"] is Int else { return nil }
         let cached = details?["cached_tokens"] as? Int ?? 0
         let written = details?["cache_write_tokens"] as? Int ?? 0
         let lifetimes = details?["cache_write_tokens_details"] as? [String: Any]

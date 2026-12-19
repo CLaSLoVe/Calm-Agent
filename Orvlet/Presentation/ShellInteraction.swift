@@ -100,7 +100,6 @@ extension AppModel {
     func openNewTask() {
         pendingNavigation = nil
         guard !commandThinking else { resumeParkedCommand(focus:true); return }
-        taskShelfVisible = false
         selectChat(true, newTask:true)
     }
     func openLatestUnreadReply() {
@@ -136,6 +135,7 @@ extension AppModel {
 
     func resumeParkedCommand(focus: Bool = false) {
         guard commandParked else { return }
+        if focus && taskShelfVisible { taskShelfVisible = false }
         commandParked = false
         commandPanelVisible = true
         chatVisible = true
@@ -229,7 +229,11 @@ extension AppModel {
                     newTask: Bool = false, automatic: Bool = false)
     {
         let mode: BarMode = newTask ? .newTask : conversation.map(BarMode.reply) ?? .automatic
-        if value { pendingNavigation = nil }
+        if value {
+            pendingNavigation = nil
+            // Explicit navigation owns focus, including the early return for a suspended draft.
+            if restoreFocus && taskShelfVisible { taskShelfVisible = false }
+        }
         var released = false
         if value, automatic, dialogue?.deciding == true {
             if let submission = decidingSubmission, pendingCommandUnedited,

@@ -4,7 +4,7 @@ import SwiftUI
 
 @MainActor
 enum EdgeStripCheck {
-    static func run() async throws -> [String] {
+    static func run(activeWindowsOnly: Bool = false) async throws -> [String] {
         var checks: [String] = []
         let focus = BackgroundFocusCheck()
         func check(_ ok: Bool, _ label: String) throws {
@@ -15,14 +15,19 @@ enum EdgeStripCheck {
                   "Existing users retain their floating orientation")
         let suite = "orvlet.edge-strip." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
+        defaults.set(Data(#"{"edge":"top","position":0.2,"displayID":"primary"}"#.utf8), forKey: "capsule.edgeParking")
         let model = AppModel(defaults: defaults)
+        let migrated = try JSONDecoder().decode(EdgeParking.self, from: defaults.data(forKey: "capsule.edgeParking")!)
+        try check(model.edgeParking == migrated && migrated == EdgeParking(edge: .right, displayID: "primary"),
+                  "A former top dock moves to the right on the same display and stays there on reload")
         model.isLiveTest = true
         model.settings = AppSettings()
+        model.settings.capsuleMode = activeWindowsOnly ? .edge : .floating
         model.settings.appearance = .light
         model.settings.theme = .sky
         model.settings.reduceMotion = true
         model.settings.autoAdapt = false
-        model.settings.compactTaskLimit = 4
+        model.settings.compactTaskLimit = activeWindowsOnly ? 1 : 4
         model.predictionEngine.enabled = false
         model.persistHistory = false
         var music = SideTask(kind: .web, title: "Calm You")
@@ -46,6 +51,7 @@ enum EdgeStripCheck {
         let original = NSRect(origin: NSPoint(x: screen.minX + 230, y: screen.maxY - 310), size: model.fullCompactSize)
         defaults.set(NSStringFromRect(original), forKey: "capsule.parkingFrame")
         let delegate = AppDelegate(model: model)
+        let progress = UserActivityStrip(model: model)
         delegate.capsuleDisplays = { screens }
         let panel = ShellPanel(contentRect: delegate.restoredCompactFrame(), styleMask: [.borderless, .nonactivatingPanel],
                                backing: .buffered, defer: false)
@@ -69,9 +75,12 @@ enum EdgeStripCheck {
         let settings = NSPanel(contentRect: NSRect(x: -15000, y: -15500, width: 520, height: 710),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         let settingsHost = NSHostingView(rootView: SettingsView(model: model))
-        settings.contentView = settingsHost
-        settings.orderBack(nil)
+        if !activeWindowsOnly {
+            settings.contentView = settingsHost
+            settings.orderBack(nil)
+        }
         defer {
+            progress.closeDetails()
             model.onResize = nil
             model.edgeHover.reset()
             settings.orderOut(nil)
@@ -147,8 +156,70 @@ enum EdgeStripCheck {
             try await settle()
         }
         try await settle(240)
+        if activeWindowsOnly {
+            model.settings.messageSound = .silent
+            let monitor = delegate.makeLocalDismissalMonitor()
+            defer { if let monitor { NSEvent.removeMonitor(monitor) } }
+            func press(_ button: CapsuleTool) async throws {
+                let target = tool(button)
+                NSApp.sendEvent(event(.leftMouseDown, target))
+                NSApp.sendEvent(event(.leftMouseUp, target))
+                try await settle()
+            }
+            try hover(try point(music.id))
+            try await GoalProtocolCheck.waitFor { model.edgeRevealed }
+            try await settle()
+            try await press(.windows)
+            let ids = [music.id, harbor.id, forest.id, tea.id]
+            try check(model.taskShelfVisible && model.cardLibraryWindow == nil &&
+                      model.ambientTasks.map(\.id) == [music.id] &&
+                      model.quickTasks.count == ids.count &&
+                      ids.allSatisfy { DebugHarness.accessibleElement("shelf-row-" + $0.uuidString, in: host) != nil } &&
+                      model.shellLayout.content.maxX < model.shellLayout.compact.minX,
+                      "The edge button lists every active window beside the strip, even with a one-window limit")
+            guard let row = DebugHarness.accessibleElement("shelf-row-" + forest.id.uuidString, in: host),
+                  let rect = (row.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue,
+                  !rect.isEmpty else { throw AppError.message("Missing overflow window in the rendered list") }
+            click(NSPoint(x: rect.midX, y: rect.midY))
+            try await settle(180)
+            try check(!model.taskShelfVisible && !model.collapsed && model.selectedTaskID == forest.id &&
+                      model.selectedSideTask?.scratchpad == forest.scratchpad,
+                      "Clicking an overflow row opens the intended note even when two notes have the same status")
+            delegate.dismissDetails(at: display.visible.origin)
+            try await settle()
+            try await press(.add)
+            model.command = "Unfinished draft"
+            try await press(.windows)
+            try check(!model.commandPanelVisible && model.taskShelfVisible && model.suspendedBar != nil,
+                      "Opening active windows parks the unfinished draft")
+            try await press(.add)
+            try check(model.commandPanelVisible && !model.taskShelfVisible && model.command == "Unfinished draft",
+                      "Resuming a draft closes the window list and restores the text")
+            model.command = ""
+            try await press(.windows)
+            model.deliverReply("Updated", kind: .information, taskID: harbor.id)
+            try await settle()
+            try check(model.messages.last?.taskID == harbor.id && model.taskShelfVisible && !model.commandPanelVisible,
+                      "A background reply leaves the active window list in place")
+            delegate.shortcut.receive(pressed: true)
+            delegate.shortcut.receive(pressed: false)
+            try await settle()
+            try check(model.commandPanelVisible && !model.taskShelfVisible && model.barMode == .automatic,
+                      "The keyboard shortcut switches from the list to the command bar")
+            try check(!focus.tookFocus, "Active window checks do not take desktop focus")
+            return checks
+        }
         try check(panel.frame == original, "Floating capsule starts at its original manual drop")
         try await capture("floating")
+        model.pointerChanged(false)
+        try await settle(640)
+        let handle = model.shellLayout.compact.stripRect(model.floatingStrip.grip)
+        try check(model.stackDimmed && model.compactSourceFrames[nil] == nil &&
+                  panel.frame.contains(NSPoint(x: handle.midX, y: handle.midY)),
+                  "The floating grip stays on screen when the toolbar fades")
+        try await capture("floating-idle")
+        model.pointerChanged(true)
+        try await settle()
         let initialTasks = model.sideTasks
         let sky = SideTask(kind: .workspace, title: "星图")
         model.sideTasks = [harbor, sky, music]
@@ -190,15 +261,15 @@ enum EdgeStripCheck {
         repeatClick(.chat)
         try await settle()
         try check(!model.commandPanelVisible, "Chat toggles closed through the local dismissal monitor")
-        click(tool(.library))
+        click(tool(.windows))
         try await settle()
-        guard let library = model.cardLibraryWindow else { throw AppError.message("Missing All Cards window") }
-        library.setFrameOrigin(NSPoint(x: -16200, y: -16600))
-        library.orderBack(nil)
-        defer { library.close() }
-        repeatClick(.library)
+        try check(model.taskShelfVisible && model.cardLibraryWindow == nil &&
+                  model.shellLayout.content.width == 248 && panel.frame.contains(model.shellLayout.content),
+                  "The floating stack opens a compact window list in the same panel")
+        try await capture("windows-floating")
+        repeatClick(.windows)
         try await settle()
-        try check(!library.isVisible && model.collapsed, "A rapid second click on All Cards puts the library away")
+        try check(!model.taskShelfVisible && model.collapsed, "A rapid second click puts the window list away")
         try await SideScreenCheck.snapshot(settings, path: "/tmp/orvlet-edge-settings.png")
         try segment("Screen edge")
         try await settle(180)
@@ -211,6 +282,22 @@ enum EdgeStripCheck {
         try check(!panel.hasShadow && panel.frame.minX == display.visible.minX && panel.frame.width == 120 &&
             panel.contentView?.layer?.cornerRadius == 0, "An idle dock is flush and has no window rim or shadow")
         try await capture("idle")
+        let idleFrame = panel.frame
+        let gripPoint = tool(nil)
+        model.commandActivity = UserActivity(id: UUID(), title: "Review", detail: "Running")
+        try await settle(330)
+        guard let dots = progress.anchor, dots.window === panel else { throw AppError.message("Missing docked progress") }
+        let lights = panel.convertToScreen(dots.convert(dots.bounds, to: nil))
+        try check(!model.edgeRevealed && panel.frame == idleFrame && panel.frame.contains(lights) && lights.contains(gripPoint),
+                  "Running dots stay on the idle grip without revealing the toolbar or moving the tasks")
+        try await capture("idle-running")
+        click(gripPoint)
+        try await settle()
+        try check(progress.details?.isVisible == true, "The idle grip opens running requests")
+        model.commandActivity = nil
+        try await settle(230)
+        try check(!model.showsRequestProgress && progress.details == nil && panel.frame.contains(gripPoint) &&
+                  tool(nil) == gripPoint, "The idle grip remains at the same point when the request ends")
         let marks = EdgeStrip.monograms(model.ambientTasks)
         try check(marks[harbor.id] != marks[forest.id] && marks[harbor.id] != nil && marks[forest.id] != nil,
                   "Two equal readings are distinguishable in icon-only mode")
@@ -268,11 +355,13 @@ enum EdgeStripCheck {
             model.collapsed, "A reorder drifting outside the strip never opens or detaches a card")
         try await settle(200)
         let home = model.edgeParking
-        let top = NSPoint(x: display.visible.midX, y: display.visible.maxY - 2)
+        let top = NSPoint(x: display.visible.midX - 30, y: display.visible.maxY - 2)
         try await drag(tool(nil), via: top, to: top, cancel: true)
         try check(model.edgeParking == home && EdgeParking.restore(defaults) == home, "Escape rolls back docking without saving a move")
-        for (side, destination) in [(CapsuleEdge.top, top),
-            (.right, NSPoint(x: display.visible.maxX - 1, y: display.visible.midY)),
+        try await drag(tool(nil), via: top, to: top)
+        try check(model.edgeParking.edge == .left && panel.frame.minX == display.visible.minX &&
+                  EdgeParking.restore(defaults) == model.edgeParking, "Dragging near the menu bar docks on the nearest side")
+        for (side, destination) in [(CapsuleEdge.right, NSPoint(x: display.visible.maxX - 1, y: display.visible.midY)),
             (.bottom, NSPoint(x: display.visible.midX, y: display.visible.minY + 1)),
             (.left, NSPoint(x: other.visible.minX + 1, y: other.visible.midY))] {
             try hover(nil)
@@ -285,7 +374,7 @@ enum EdgeStripCheck {
             let bounds = side == .left ? other.visible : display.visible
             try check(model.edgeParking.edge == side && panel.frame.contains(try point(forest.id)) &&
                 bounds.contains(panel.frame) &&
-                (side == .top ? panel.frame.maxY == bounds.maxY : side == .bottom ? panel.frame.minY == bounds.minY :
+                (side == .bottom ? panel.frame.minY == bounds.minY :
                     side == .left ? panel.frame.minX == bounds.minX : panel.frame.maxX == bounds.maxX),
                 "Dragging the real grip docks flush at " + side.rawValue)
             try await capture(side.rawValue)
@@ -294,13 +383,31 @@ enum EdgeStripCheck {
             try await settle(550)
             try check(model.edgeRevealed && !model.stackDimmed && panel.frame.contains(tool(nil)),
                       "Releasing over the moved strip keeps the grip visible and undimmed at " + side.rawValue)
-            if side == .top {
+            if side == .right {
+                let stack = tool(.windows)
+                click(stack)
+                try await settle()
+                try hover(nil)
+                try await settle(320)
+                let content = model.shellLayout.content
+                try check(model.taskShelfVisible && model.cardLibraryWindow == nil && model.edgeStrip.expanded &&
+                          tool(.windows) == stack && content.maxX < model.shellLayout.compact.minX &&
+                          bounds.contains(content) && content.width == 248,
+                          "Moving into the list keeps the right toolbar and attached list in place")
+                try await capture("windows-right")
+                try hover(stack)
+                try await settle(160)
+                click(stack)
+                try await settle()
+                try check(!model.taskShelfVisible && model.collapsed, "Clicking the edge stack again closes only the list")
+            }
+            if side == .bottom {
                 // A tracking-area exit from the old frame is not a departure from the new one.
                 guard let tracker = views(host, EdgeStripTracking.Area.self).first else { throw AppError.message("Missing edge tracking") }
                 tracker.mouseExited(with: event(.mouseMoved, destination))
                 try await settle(310)
                 try check(model.edgeRevealed, "A geometry change cannot end the new hover visit")
-                let arrow = try point(forest.id, 31, 17)
+                let arrow = try point(forest.id, 31, -17)
                 try hover(arrow)
                 try await settle(65)
                 click(arrow)
@@ -315,7 +422,16 @@ enum EdgeStripCheck {
                 try hover(try point(forest.id))
                 try await settle(205)
                 try check(model.edgeRevealed, "Reentering after the preference change opens the entire strip")
-                try await capture("top-hover")
+                try await capture("bottom-hover")
+                click(tool(.windows))
+                try await settle(140)
+                try check(model.taskShelfVisible && model.shellLayout.content.minY > model.shellLayout.compact.maxY &&
+                          bounds.contains(model.shellLayout.content),
+                          "The bottom strip opens the list above its buttons")
+                try await capture("windows-bottom")
+                delegate.dismissDetails(at: NSPoint(x: bounds.minX, y: bounds.maxY))
+                try await settle()
+                try check(!model.taskShelfVisible, "An outside click dismisses the list")
             }
         }
         let grip = tool(nil)
@@ -354,6 +470,29 @@ enum EdgeStripCheck {
                        to: NSPoint(x: source.x + 230, y: source.y + 40))
         try check(model.detachedIDs == [harbor.id] && model.floatingWindows.panel(for: harbor.id)?.isVisible == true,
                   "Pulling toward the desktop opens only that note in its own offscreen test window")
+        let detached = model.floatingWindows.panel(for: harbor.id)
+        model.settings.compactTaskLimit = 1
+        model.reconcileTasks()
+        try await settle()
+        try hover(try point(music.id))
+        try await settle(200)
+        click(tool(.windows))
+        try await settle(160)
+        let openIDs = model.quickTasks.map(\.id)
+        guard let index = openIDs.firstIndex(of: harbor.id) else { throw AppError.message("Missing detached window") }
+        try check(model.taskShelfVisible && model.ambientTasks.count == 1 && openIDs.count == 4 &&
+                  Set(openIDs) == Set(initialTasks.map(\.id)) && model.cardLibraryWindow == nil,
+                  "The list includes detached and overflow windows once each, independent of the strip limit")
+        try await capture("windows-detached")
+        let list = model.shellLayout.content
+        click(NSPoint(x: list.minX + 82, y: list.maxY - 33 - CGFloat(index) * 46))
+        try await settle(180)
+        try check(!model.taskShelfVisible && detached === model.floatingWindows.panel(for: harbor.id) &&
+                  detached?.isVisible == true && model.detachedIDs == [harbor.id],
+                  "Selecting a detached window returns to the same panel without duplicating it")
+        model.settings.compactTaskLimit = 4
+        try hover(nil)
+        try await settle(315)
         model.returnToCapsule(harbor.id)
         try await settle()
         model.settings.appearance = .dark
@@ -381,21 +520,38 @@ enum EdgeStripCheck {
         model.reconcileTasks()
         try await settle()
         let add = tool(.add)
-        try check(panel.frame.size == NSSize(width: 30, height: 30) && panel.frame.contains(add),
-                  "An empty edge keeps a single small New Task target")
+        try check(panel.frame.size == NSSize(width: 58, height: 30) && panel.frame.contains(add) && panel.frame.contains(tool(nil)),
+                  "An empty edge keeps New Task and the grip side by side")
         try await capture("empty")
         try hover(add)
         try await settle(200)
         try check(model.edgeRevealed, "A screen change clears the previous drag's hover hold")
         try check(tool(.add) == add, "The empty state's plus stays under the pointer")
         try await capture("empty-revealed")
+        click(tool(.windows))
+        try await settle(150)
+        try check(model.taskShelfVisible && model.cardLibraryWindow == nil &&
+                  DebugHarness.accessibleElement("shelf-empty", in: host) != nil,
+                  "An empty window list stays small and does not open the library")
+        try await capture("windows-empty")
+        model.sideTasks = (1...9).map { SideTask(kind: .result, title: "Window \($0)") }
+        model.reconcileTasks()
+        try await settle(180)
+        try check(model.quickTasks.count == 9 && model.shellLayout.content.height <= 310 &&
+                  views(host, NSScrollView.self).contains { ($0.documentView?.bounds.height ?? 0) > $0.contentSize.height },
+                  "New windows appear in a bounded, scrollable list without reopening it")
+        try await capture("windows-many")
+        model.sideTasks = []
+        model.reconcileTasks()
+        try await settle(160)
         var openedSettings = 0
         settings.orderOut(nil)
         model.settingsWindow = settings
         model.onSettings = { openedSettings += 1; settings.orderBack(nil) }
         click(tool(.settings))
         try await settle()
-        try check(openedSettings == 1 && settings.isVisible, "Clicking the edge toolbar opens settings once")
+        try check(openedSettings == 1 && settings.isVisible && !model.taskShelfVisible,
+                  "Clicking the settings button dismisses the list and opens settings once")
         repeatClick(.settings)
         try await settle()
         try check(!settings.isVisible && openedSettings == 1 && model.edgeRevealed,

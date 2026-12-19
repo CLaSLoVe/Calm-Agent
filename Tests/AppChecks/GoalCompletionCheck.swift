@@ -740,6 +740,86 @@ enum GoalCompletionCheck {
         checks.append("Repair present_ui schema bytes \(declarations) versus full declarations \(fullDeclarations). Diagnostics identify the failing index without source.")
     }
 
+    private static func repairInheritedCheck(_ checks: inout [String]) async throws {
+        let trial = FreshExperiment(), model = trial.model
+        model.settings.main = Endpoint(baseURL:"https://example.invalid/v1",model:"fixture")
+        model.settings.useFast = false
+        let launcher = GoalProtocolCheck.launcher(model)
+        defer {
+            launcher.commandPanel?.orderOut(nil)
+            launcher.panel.orderOut(nil)
+            for id in model.detachedIDs { model.removePresentation(id) }
+            trial.finish()
+        }
+        let id = UUID()
+        let initial = CardProgram(html:"<select><option>Ink</option><option>Erase</option></select><output>Ink</output><button id='reset'>Reset</button>",
+            script:"""
+                const out=document.querySelector('output');
+                document.querySelector('select').onchange=e=>out.textContent=e.target.value;
+                document.querySelector('#reset').onclick=()=>out.textContent='Ink';
+                """, checks:[.init(selector:"select",value:"Erase",text:"Erase",resultSelector:"output"),
+                            .init(selector:"#reset",text:"Ink",resultSelector:"output")])
+        try model.commitTaskSurface(TaskSurface(title:"Mode",markup:try initial.markup(),fields:[],actions:[],state:["size":"5"]),id:id,ticket:nil)
+        guard let key = model.work.view(id)?.selected, let version = model.work.artifact(key)?.revision else { throw PipelineFailure.presentation }
+        try await model.revealProject(id)
+        model.openTaskConversation(id)
+        model.commandUnderstandingCheck = { _ in
+            #"{"action":"task","location":"attached","target":"t0","deliveries":[{"result":"Direct tools","evidence":"project","target":"t0"}]}"#
+        }
+        let html = "<button id='ink'>Ink</button><button id='erase'>Erase</button><output>Ink</output><button id='reset'>Reset</button>"
+        let script = """
+            const out=document.querySelector('output');
+            for(const b of document.querySelectorAll('button')) b.onclick=()=>out.textContent=b.id==='erase'?'Erase':'Ink';
+            """
+        var calls = 0
+        model.agent.completionOverride = { turns in
+            calls += 1
+            if calls == 1 {
+                let args:[String:Any] = ["appEdit":["html":html,"script":script],"complete":true]
+                return ["tool_calls":[RequestStep(tool:"present_ui",arguments:JSONText.encode(args)).call]]
+            }
+            guard calls == 2, JSONText.encode(turns).contains("$.appEdit.checks[0]"),
+                  let failed = RequestRun.current?.agent.failedStep,
+                  let draft = failed.cardDraft, draft.applied,
+                  let detail = draft.repairContext(agent:model.agent)["failedCheck"] as? [String:Any],
+                  detail["reason"] as? String == "missing_selector",
+                  detail["fields"] as? [String] == ["resultSelector","selector","text","value"],
+                  detail["value"] == nil, detail["text"] == nil,
+                  model.work.artifact(key)?.revision == version else { throw PipelineFailure.execution }
+            let first = ["selector":"#erase","text":"Erase","resultSelector":"output"]
+            let canonical = try failed.repaired(["changes":["$.appEdit.checks[0]":first]])
+            let edit = canonical["appEdit"] as? [String:Any]
+            guard (edit?["checks"] as? [[String:Any]])?.count == 2 else { throw PipelineFailure.execution }
+            do {
+                _ = try failed.repaired(["changes":["$.app.checks[2]":first]])
+                throw PipelineFailure.execution
+            } catch let error as ToolArgumentError where error.path == "$.appEdit.checks[2]" {}
+            let changes:[String:Any] = ["$.app.checks[0]":first,"$.app.css":"button{font-weight:600}"]
+            let patch = ["changes":changes]
+            return ["tool_calls":[RequestStep(tool:"repair_step",arguments:JSONText.encode(patch)).call]]
+        }
+        try await GoalProtocolCheck.enter("把工具下拉框改成两个可以直接点的按钮，保留重置。",model:model,launcher:launcher)
+        await model.commandRuns.first?.job?.value
+        let disk = WorkRepository(defaults:model.preferences)
+        let events = model.preferences.array(forKey:"diagnostics.v1") as? [[String:Any]] ?? []
+        let failure = events.first { $0["event"] as? String == "tool_error" && $0["reasonCode"] as? String == "missing_selector" }
+        guard failure?["fieldPath"] as? String == "$.appEdit.checks[0]", failure?["arguments"] == nil,
+              calls == 2, disk.view(id)?.selected == key, disk.artifact(key)?.revision == version + 1,
+              disk.artifact(key)?.values["size"] == "5", let saved = disk.design(key)?.markup?.program,
+              saved.html == html, saved.css == "button{font-weight:600}",
+              saved.checks.count == 2, saved.checks[0].selector == "#erase",
+              saved.checks[1] == initial.checks[1] else {
+            throw AppError.message("Indexed check repair, \(calls) proposals. \(model.messages.last?.text ?? "-")")
+        }
+        model.hideCommandPanel(restoreFocus:false)
+        let web = try await GoalProtocolCheck.deliveredWeb(id,model:model,launcher:launcher,containing:["Erase"])
+        for (selector, expected) in [("#erase","Erase"),("#ink","Ink")] {
+            try await CardAppProbe.click(web,selector)
+            try await GoalProtocolCheck.waitFor { try await web.evaluateJavaScript("document.querySelector('output').textContent") as? String == expected }
+        }
+        checks.append("A reply replaces a selector with direct controls, repairs one inherited check and commits once to the same project")
+    }
+
     private static func literalEdits(_ checks: inout [String]) throws {
         let parts = ["html":"<p>🌿</p>","script":"aaaa","compactHTML":"<b>On</b>"]
         func change(_ part:String, _ text:String, _ replacement:String = "X") -> [String:String] {
@@ -766,6 +846,27 @@ enum GoalCompletionCheck {
             throw PipelineFailure.execution
         }
         checks.append("Literal edits handle Unicode, ordered changes, independent sections, missing text, overlaps, absent sections and conflicting replacements")
+
+        let weather = CardProgram(html:"<output>6</output>",script:"",checks:[.init(selector:"output",visibleText:"6")],
+            testState:["unit":"m/s","speed":"6"], sources:[.init(name:"wind",result:UUID(),key:"reading"),
+                                                          .init(name:"station",result:UUID(),key:"label")])
+        var draft = ProgramWorkspace.CardDraft(request:UUID(),view:UUID(),target:.init(artifact:UUID(),revision:1),program:weather)
+        draft.accept(weather.sections)
+        let failed = FailedStep(name:"present_ui",arguments:["appEdit":["height":150]],cardDraft:draft)
+        let path = ToolArgumentError(path:"$.app.sources[0].key",issue:"",cardDraft:draft).repairPath
+        let fixed = try failed.repaired(["changes":[path:"velocity","$.app.testState.unit":"knots","$.app.valueKey":"speed"]])
+        guard path == "$.appEdit.sources[0].key", fixed["app"] == nil, let edit = fixed["appEdit"] as? [String:Any],
+              edit["valueKey"] as? String == "speed", edit["height"] as? Int == 150,
+              edit["testState"] as? [String:String] == ["unit":"knots","speed":"6"],
+              let sources = edit["sources"] as? [[String:Any]], sources.count == 2,
+              sources[0]["key"] as? String == "velocity", sources[1]["key"] as? String == "label" else {
+            throw AppError.message("A field repair lost a sibling or targeted the wrong definition")
+        }
+        do {
+            _ = try failed.repaired(["changes":[path:"velocity","$.app.sources[0].key":"direction"]])
+            throw PipelineFailure.execution
+        } catch let issue as ToolArgumentError where issue.reasonCode == "duplicate_binding" {}
+        checks.append("Reported paths address inherited sources, test data and display fields without conflicting or losing siblings")
     }
 
     private static func reviseVocabulary(_ checks: inout [String]) async throws {
@@ -850,8 +951,130 @@ enum GoalCompletionCheck {
         checks.append("Vocabulary preserves its stylesheet and checks across a conflict, a bounded read, a stale base and an indexed amendment. Five proposals share one budget. Sun reveals Soleil without resending the large stylesheet.")
     }
 
+    private static func checkEditedControls(_ checks: inout [String]) async throws {
+        var failures = [String]()
+        for copying in [true,false] {
+            let trial = FreshExperiment(), model = trial.model
+            let launcher = GoalProtocolCheck.launcher(model)
+            defer {
+                launcher.commandPanel?.orderOut(nil)
+                launcher.panel.orderOut(nil)
+                for id in model.detachedIDs { model.removePresentation(id) }
+                trial.finish()
+            }
+            model.settings.main = Endpoint(baseURL:"https://example.invalid/v1",model:"fixture")
+            model.settings.useFast = false
+            let id = UUID()
+            let initial = CardProgram(html:"<output>Ready</output>",script:"",checks:[.init(selector:"output",visibleText:"Ready")])
+            let key = try model.commitTaskSurface(TaskSurface(title:"Panel",markup:try initial.markup(),fields:[],actions:[],state:["note":"keep"]),id:id,ticket:nil)
+            guard let revision = model.work.artifact(key)?.revision else { throw PipelineFailure.execution }
+            try await model.revealProject(id)
+            model.openTaskConversation(id)
+            model.commandUnderstandingCheck = { _ in
+                #"{"action":"task","location":"attached","target":"t0","deliveries":[{"result":"Extend controls","evidence":"project","target":"t0"}]}"#
+            }
+            let control = "<button id='enable'>Enable</button><output id='status'>Off</output>"
+            let html = (copying
+                ? "<button data-copy='#243B53' id='code'><span>#243B53</span></button><button data-copy='#81A6A0'>#81A6A0</button><button id='next'>Next</button>"
+                : "<section>Light</section><output>Enabled</output><section>Auto water</section><meter max='9' value='0'></meter>") + control
+            let script = """
+                let on=false;
+                document.querySelector('#enable').onclick=()=>{
+                  on=!on;document.querySelector('#status').textContent=on?'Enabled':'Off';
+                };
+                """ + (copying ? """
+                document.querySelector('#next').onclick=()=>{
+                  for(const b of document.querySelectorAll('[data-copy]')) if(!on || b.id!=='code') b.textContent=b.dataset.copy='#123456';
+                };
+                """ : "setInterval(()=>{if(on)document.querySelector('meter').value++},100)")
+            var steps = copying ? [["selector":"#code","copiedFrom":"#code span"]] : []
+            steps.append(["selector":"#enable","text":"Enabled"])
+            let args:[String:Any] = ["appEdit":["html":html,"script":script,"checks":steps] as [String:Any],"complete":true]
+            var calls = 0
+            model.agent.completionOverride = { _ in
+                calls += 1
+                guard calls == 1 else { throw PipelineFailure.execution }
+                return ["tool_calls":[RequestStep(tool:"present_ui",arguments:JSONText.encode(args)).call]]
+            }
+            try await GoalProtocolCheck.enter(copying ? "支持锁定喜欢的颜色。" : "加个自动浇水功能。",model:model,launcher:launcher)
+            for run in model.commandRuns { await run.job?.value }
+            guard calls == 1, model.work.view(id)?.selected == key, model.work.artifact(key)?.revision == revision+1,
+                  model.work.artifact(key)?.values["note"] == "keep" else {
+                let logs = model.preferences.array(forKey:"diagnostics.v1") as? [[String:Any]] ?? []
+                let code = logs.first { $0["event"] as? String == "tool_error" }?["reasonCode"] as? String
+                failures.append((copying ? "visible copy" : "repeated text") + " " + (code ?? "missing edit"))
+                continue
+            }
+            model.hideCommandPanel(restoreFocus:false)
+            let page = try await GoalProtocolCheck.deliveredWeb(id,model:model,launcher:launcher,containing:["Enable"])
+            if copying {
+                guard let session = page.uiDelegate as? CardAppSession else { throw PipelineFailure.presentation }
+                let board = NSPasteboard.withUniqueName()
+                defer { board.releaseGlobally() }
+                session.testClipboard = board
+                try await CardAppProbe.click(page,"#code")
+                try await GoalProtocolCheck.waitFor { board.string(forType:.string) == "#243B53" }
+            }
+            try await CardAppProbe.click(page,"#enable")
+            try await GoalProtocolCheck.waitFor { try await page.evaluateJavaScript("document.querySelector('#status').innerText") as? String == "Enabled" }
+            if copying {
+                try await CardAppProbe.click(page,"#next")
+                try await GoalProtocolCheck.waitFor { try await page.evaluateJavaScript("Array.from(document.querySelectorAll('[data-copy]'),b=>b.innerText)") as? [String] == ["#243B53","#123456"] }
+            } else {
+                try await GoalProtocolCheck.waitFor { try await page.evaluateJavaScript("document.querySelector('meter').value>0") as? Bool == true }
+            }
+        }
+        guard failures.isEmpty else { throw AppError.message(failures.joined(separator:" / ")) }
+        checks.append("Replies with visible copy values or repeated status labels work on the same saved project in one proposal")
+    }
+
+    private static func checkEvidence(_ checks: inout [String]) async throws {
+        func verify(_ program:CardProgram) async throws {
+            _ = try await CardAppProbe.verify(TaskSurface(title:"Dispatch",markup:try program.markup(),fields:[],actions:[],state:[:]))
+        }
+        func reject(_ program:CardProgram, _ reason:String) async throws {
+            do {
+                try await verify(program)
+                throw AppError.message("Missing negative control for " + reason)
+            } catch let error as ToolArgumentError where error.reasonCode == reason {}
+        }
+        var schedule = CardProgram(html:"<button id='first' data-copy='K4'>K4</button><button data-copy='N7'>N7</button>",
+            script:"",checks:[.init(selector:"#first",copiedFrom:"#first")])
+        try await verify(schedule)
+        schedule.html = "<button id='first' data-copy='K4'>K4</button><button data-copy='old'>N7</button>"
+        try await reject(schedule,"copy_unverified")
+        schedule.html = "<button id='first' data-copy='old'>K4</button>"
+        schedule.script = "document.querySelector('button').onclick=e=>e.target.innerText='old'"
+        try await reject(schedule,"copy_mismatch")
+        schedule.checks[0].copiedAs = .markup
+        try await reject(schedule,"copy_reference")
+        checks.append("Each station code is checked against real clipboard bytes before feedback can change its label. Stale siblings and circular markup fail")
+
+        var queue = CardProgram(html:"<output>Sent</output><button>Send</button><output id='next'>Ready</output>",
+            script:"let clicks=0;document.querySelector('button').onclick=()=>{clicks++;setTimeout(()=>document.querySelector('#next').textContent=clicks===1?'Sent':'Repeated',180)}",
+            checks:[.init(selector:"button",text:"Sent")])
+        try await verify(queue)
+        queue.checks[0].resultSelector = "#next"
+        try await verify(queue)
+        queue.script = "document.querySelector('button').onclick=e=>e.target.textContent='Waiting'"
+        queue.checks[0].resultSelector = nil
+        try await reject(queue,"unchanged_result")
+        checks.append("A delayed duplicate result is observed without replaying the click. An unrelated label change cannot prove success")
+
+        queue.checks = [.init(selector:"button"),.init(selector:"#next",text:"Sent",waitForChange:1)]
+        queue.script = "document.querySelector('button').onclick=()=>setTimeout(()=>document.querySelector('#next').textContent='Sent',350)"
+        try await verify(queue)
+        queue.script = "document.querySelector('button').onclick=()=>document.querySelector('#next').textContent='Sent'"
+        queue.checks[1].waitForChange = 0.2
+        try await reject(queue,"transition_missing")
+        checks.append("Timed checks can wait for an exact transition, but a value present before the observation is insufficient")
+    }
+
     static func editingWhileInUse(_ checks: inout [String]) async throws {
+        try await checkEditedControls(&checks)
+        try await checkEvidence(&checks)
         try literalEdits(&checks)
+        try await repairInheritedCheck(&checks)
         try await continuingEdits(&checks)
         try await reviseVocabulary(&checks)
         try await animatedEdit(&checks,succeedsOn:1)

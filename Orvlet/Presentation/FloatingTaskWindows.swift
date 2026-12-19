@@ -112,6 +112,7 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
     func foldForTrash(_ id: UUID, completion: @escaping () -> Void) {
         guard let panel = panels[id] else { completion(); return }
         let origin = panel.frame
+        let opacity = panel.alphaValue
         panel.pendingFit?.cancel()
         panel.pendingSave?.cancel()
         panel.initialLayout?.cancel()
@@ -128,7 +129,7 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
             let row = model.capsuleTarget(for: id)
             guard !row.isEmpty, !panel.isProbe || Self.probeBounds.contains(row) else { return }
             panel.setFrame(CalmMotion.blend(origin, row, t), display: true)
-            panel.alphaValue = 1 - t * t * t * t
+            panel.alphaValue = opacity * (1 - t * t * t * t)
         }, completion: { [weak panel] in
             // Leave the same WebKit document mounted until Undo or expiry.
             panel?.orderOut(nil)
@@ -333,8 +334,10 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
         panel.initialLayout?.cancel()
         panel.initialLayout = nil
         panel.ignoresMouseEvents = false
-        if model.motionReduced { panel.alphaValue = 1 }
-        else { panel.motion.run(duration: 0.14, window: panel) { [weak panel] t in panel?.alphaValue = t } }
+        let opacity = panel.alphaValue
+        panel.motion.run(duration: model.motionReduced ? 0 : 0.14, window: panel) { [weak panel] t in
+            panel?.alphaValue = opacity + (1 - opacity) * t
+        }
     }
 
     // Fit the window, never write its measurements back into the saved project.
@@ -510,11 +513,12 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
         host.sizingOptions = []
         panel.contentView = host
         returning[id] = panel
+        let opacity = panel.alphaValue
         let target = model.capsuleTarget(for: id)
         let sameScreen = !target.isEmpty && panel.screen?.frame.intersects(target) == true
         panel.motion.run(duration: sameScreen ? CalmMotion.collapse : 0.14, window: panel, update: { [weak panel] t in
             if sameScreen { panel?.setFrame(CalmMotion.blend(origin, target, t), display: true) }
-            panel?.alphaValue = 1 - t * t
+            panel?.alphaValue = opacity * (1 - t * t)
         }, completion: { [weak self, weak panel] in
             panel?.retire()
             self?.returning[id] = nil

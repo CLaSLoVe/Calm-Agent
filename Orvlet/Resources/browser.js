@@ -1,6 +1,14 @@
 (() => {
   if (window.__orvlet) return;
+  // Observations may outlive a page section. Keep its identity without pinning
+  // a removed subtree, its event handlers and any attached media buffers.
   const refs = new Map();
+  const handles = new WeakMap();
+  const handle = element => {
+    let ref = handles.get(element);
+    if (!ref) handles.set(element, ref = new WeakRef(element));
+    return ref;
+  };
   let revision = 0;
   let held = null;
   const releasePointer = owner => {
@@ -135,6 +143,10 @@
     const value=e.matches('select') ? e.selectedOptions?.[0]?.textContent : e.matches('input') ? e.value : e.innerText || e.textContent;
     return (value || '').trim().replace(/\s+/g,' ').slice(0,240);
   };
+  const shortReading = e => {
+    const text = readText(e);
+    return text.length > 0 && text.length < 220;
+  };
   const selectorFor = e => {
     if(e.id && document.querySelectorAll('#'+CSS.escape(e.id)).length===1)return '#'+CSS.escape(e.id);
     const parts=[];let n=e;
@@ -217,22 +229,23 @@
       const controls = candidates.filter(e => e.matches('button,input,textarea,select,[role="button"],[role="textbox"],[role="slider"]') || e.closest('nav,[role="navigation"]'));
       const ranked = [...new Set([...controls.slice(0,24), ...candidates.filter(onscreen).slice(0,40), ...candidates.slice(-16), ...candidates])];
       const items = ranked.slice(0, 80).map((e,i) => {
-        const id = `${revision}:${i}`; refs.set(id,e);
+        const id = `${revision}:${i}`; refs.set(id,handle(e));
         const r = e.getBoundingClientRect();
         return {id, role:e.getAttribute('role') || e.tagName.toLowerCase(), label:label(e),
           editable:e.type !== 'password' && (e.matches('input:not([type=button]):not([type=submit]):not([type=checkbox]):not([type=radio]),textarea') || e.isContentEditable), value:e.type === 'password' ? undefined : e.value?.slice?.(0,120), href:e.getAttribute('href'),
           disabled:!!e.disabled, x:Math.round(r.x), y:Math.round(r.y), width:Math.round(r.width), height:Math.round(r.height)};
       });
-      let candidatesText=[...document.querySelectorAll('time,output,input,select,[role="combobox"],button[aria-haspopup="listbox"],[role="heading"],[role="timer"],[role="status"],h1,h2,h3,[id],main p,main strong,main span')].filter(e=>readable(e)&&readText(e)&&readText(e).length<220 && (!e.matches('a,button') || dataControl(e)) && !e.querySelector('input[type="password"]'));
+      let candidatesText=[...document.querySelectorAll('time,output,input,select,[role="combobox"],button[aria-haspopup="listbox"],[role="heading"],[role="timer"],[role="status"],h1,h2,h3,[id],main p,main strong,main span')].filter(e=>shortReading(e) && (!e.matches('a,button') || dataControl(e)) && !e.querySelector('input[type="password"]'));
       if(needle){
         const nearby=e=>[readText(e),label(e),e.parentElement?.innerText?.slice(0,300),e.closest('a,button')?.innerText?.slice(0,300)].filter(Boolean).join(' ').toLocaleLowerCase();
-        const extra=[...document.querySelectorAll('a[href],button,span')].filter(e=>readable(e)&&readText(e)&&readText(e).length<220);
+        const extra=[...document.querySelectorAll('a[href],button,span')].filter(shortReading);
         candidatesText=[...new Set([...candidatesText,...extra])].filter(e=>nearby(e).includes(needle));
-        focusedReadables=candidatesText.slice(0,70);
+        focusedReadables=candidatesText.slice(0,70).map(handle);
       } else if(query==='') focusedReadables=[];
       const prominent=e=>parseFloat(getComputedStyle(e).fontSize)||0;
       const rankedText=candidatesText.sort((a,b)=>prominent(b)-prominent(a));
-      const readables=[...new Set([...(needle?[]:focusedReadables.filter(readable)),...rankedText])].slice(0,70).map(e=>{
+      const focused = needle ? [] : focusedReadables.map(ref => ref.deref()).filter(readable);
+      const readables=[...new Set([...focused,...rankedText])].slice(0,70).map(e=>{
         const navigation=!!e.closest('a,nav,aside,[role="navigation"],[role="listbox"],[role="menu"]') || (!!e.closest('button') && !dataControl(e));
         const selected=dataControl(e) || e.matches('[aria-selected="true"],[aria-current="true"],[aria-current="page"],option:checked');
         const primary=e.matches('h1,[role="heading"][aria-level="1"],output,time,[role="timer"],[role="status"]');
@@ -248,8 +261,9 @@
       const signedInContentVisible = !!document.querySelector('main,article,[role=main]') &&
         [...document.querySelectorAll('a[href],form[action]')].some(e => visible(e) &&
           /\/(?:sign[-_]?out|log[-_]?out)(?:[/?#]|$)/i.test(e.getAttribute('href') || e.getAttribute('action') || ''));
+      const text = document.body?.innerText || '';
       return {...state(), readables, loginFormVisible, browserLoginRejected, signedInContentVisible, viewport:{width:innerWidth,height:innerHeight}, elements:items,
-        text:(document.body?.innerText || '').slice(0,2800) + ((document.body?.innerText || '').length > 2800 ? '\n…\n' + document.body.innerText.slice(-700) : ''), frames: [...document.querySelectorAll('iframe')].map(f=>({title:f.title,src:f.src})).slice(0,8)};
+        text:text.slice(0,2800) + (text.length > 2800 ? '\n…\n' + text.slice(-700) : ''), frames: [...document.querySelectorAll('iframe')].slice(0,8).map(f=>({title:f.title,src:f.src}))};
     },
     async act(a) {
       if (a.expectedPage && a.expectedPage !== location.href) throw Error('The source page has changed.');
@@ -314,7 +328,12 @@
         else await m.requestPictureInPicture(); return {ok:true};
       }
       if (a.action === 'scroll') { window.scrollBy({top:Number(a.y)||innerHeight*0.7,left:Number(a.x)||0,behavior:'smooth'}); return {ok:true}; }
-      let e = refs.get(a.id);
+      const ref = refs.get(a.id);
+      let e = ref?.deref();
+      if (ref && !e?.isConnected) {
+        if (a.action === 'pointer') releasePointer(a.gestureOwner);
+        throw Error('Page changed. Inspect before acting.');
+      }
       if (!e && a.name) {
         const matches = elements().filter(el => label(el) === a.name && (el.getAttribute('role') || el.tagName.toLowerCase()) === a.role);
         if(matches.length !== 1) throw Error('Binding changed. Inspect the page again.');

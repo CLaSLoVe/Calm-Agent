@@ -18,6 +18,21 @@ enum CardCheckFailure: String {
         case .coverage: "The card’s tests didn’t demonstrate the requested interaction."
         }
     }
+
+    var chineseMessage: String {
+        switch self {
+        case .timeout: "卡片加载或响应超时。"
+        case .script: "卡片脚本未能运行。"
+        case .library: "卡片需要的程序库未能加载。"
+        case .interaction: "控件未按预期响应。"
+        case .noVisualChange: "预览时指定区域没有变化。"
+        case .clipboard: "无法确认复制的内容。"
+        case .result: "卡片结果与预期不符。"
+        case .layout: "找不到或无法操作指定的控件。"
+        case .download: "卡片未能生成预期文件。"
+        case .coverage: "测试未能验证要求的操作。"
+        }
+    }
 }
 
 struct ToolArgumentError: LocalizedError {
@@ -29,8 +44,13 @@ struct ToolArgumentError: LocalizedError {
     var rejectedDraft: DraftScope?
     var cardDraft: ProgramWorkspace.CardDraft?
     var reasonCode:String? = nil
+    var repairPath: String {
+        let field = cardDraft == nil ? path : CardProgram.editPath(path)
+        guard path == "$.app.checks", let checkStep else { return field }
+        return "\(field)[\(checkStep - 1)]"
+    }
     var errorDescription: String? {
-        "Invalid tool arguments at \(path): \(issue). Correct the arguments using the tool schema."
+        "Invalid tool arguments at \(repairPath): \(issue). Correct the arguments using the tool schema."
     }
 
     static func decoding(_ error: Error) -> ToolArgumentError? {

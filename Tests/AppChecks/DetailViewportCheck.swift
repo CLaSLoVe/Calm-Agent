@@ -12,6 +12,7 @@ enum DetailViewportCheck {
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(["width": 480, "height": 300], forKey: "webWindowSize")
         let model = AppModel(defaults: defaults)
+        model.settings.capsuleMode = .floating
         model.isLiveTest = true
         model.persistHistory = false
         model.settings.autoAdapt = false

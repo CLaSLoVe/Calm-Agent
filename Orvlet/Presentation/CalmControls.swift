@@ -296,17 +296,22 @@ struct CalmTaskControl: View {
             } else if let activity = model.projectActivities[task.id] {
                 ProjectActivityControl(model:model, task:task, signal:activity)
             } else if task.customCompact == true || shortcut != nil {
+                let contentWidth = task.isMediaTask ? 78 : shortcut?.textWidth ?? 108
+                // Reserve the usual 52 pt for the name before adding a decorative glyph.
+                let showGlyph = contentWidth >= 52 + 26 || model.taskActivity(task)?.statusSymbol != nil
                 HStack(spacing: 6) {
                     HTMLCardView(
                         markup: task.presentation, compact: true, state: task.state,
                         allowedActions: task.allowedActions,
                         appearance: model.settings.appearance, accent: model.settings.theme.hex,
-                        reduceMotion: model.motionReduced, action: { _, _ in }
+                        reduceMotion: model.motionReduced, compactHasGlyph: showGlyph, action: { _, _ in }
                     )
-                    .frame(width: task.isMediaTask ? 78 : shortcut?.textWidth ?? 108, height: 28)
+                    .frame(width: contentWidth, height: 28)
                     .overlay(alignment: .leading) {
-                        TaskActivityGlyph(model: model, task: task, symbol: task.isMediaTask ? "waveform" : nil)
-                            .allowsHitTesting(false)
+                        if showGlyph {
+                            TaskActivityGlyph(model: model, task: task, symbol: task.isMediaTask ? "waveform" : nil)
+                                .allowsHitTesting(false)
+                        }
                     }
                     .overlay {
                         WindowDragArea(
@@ -407,16 +412,15 @@ struct CalmTaskControl: View {
 
 struct CalmStrip: View {
     @ObservedObject var model: AppModel
-    @State private var gripHovered = false
 
     var body: some View {
         let layout = model.floatingStrip
         let tasks = model.ambientTasks
+        let handle = model.stackDimmed && tasks.isEmpty ? layout.idle : layout.grip
         ZStack(alignment: .topLeading) {
-            grip(vertical: layout.vertical)
-                .frame(width: layout.grip.width, height: layout.grip.height)
-                .calmOpacity(model.stackDimmed ? 0 : 1, reduced: model.motionReduced)
-                .allowsHitTesting(!model.stackDimmed)
+            CapsuleGrip(model: model)
+                .frame(width: handle.width, height: handle.height)
+                .offset(x: handle.minX, y: handle.minY)
             ForEach(Array(tasks.enumerated()), id: \.element.id) { index, task in
                 let slot = layout.row(index)
                 CalmTaskControl(model: model, task: task)
@@ -439,7 +443,6 @@ struct CalmStrip: View {
         .onPreferenceChange(StripSourceBounds.Frames.self) { model.compactSourceFrames = $0 }
         .background { WindowDragArea() }
         .contextMenu {
-            Button(model.userText("任务", "Tasks")) { model.taskShelfVisible.toggle() }
             Button(model.userText("隐藏胶囊", "Hide strip")) { model.hide() }
         }
     }
@@ -447,20 +450,9 @@ struct CalmStrip: View {
     var toolbar: some View {
         HStack(spacing: 0) {
             ForEach(CapsuleTool.allCases, id: \.self) { tool in
-                if tool != .library { Spacer(minLength: 0) }
+                if tool != .windows { Spacer(minLength: 0) }
                 CapsuleToolbarButton(model: model, tool: tool)
             }
-        }
-    }
-
-    private func grip(vertical: Bool) -> some View {
-        ZStack {
-            Capsule().fill(.secondary.opacity(gripHovered ? 0.85 : 0.45))
-                .frame(width: vertical ? 26 : 3, height: vertical ? 3 : 22)
-                .animation(CalmMotion.response(reduced: model.motionReduced), value: gripHovered)
-                .opacity(model.showsRequestProgress ? 0 : 1)
-            WindowDragArea().onHover { gripHovered = $0 }
-            if !model.compactRailTucked { RequestProgress(model: model, compact: true) }
         }
     }
 }
@@ -478,8 +470,8 @@ struct PinnedTasksButton: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(WindowDragButtonStyle()).foregroundStyle(.secondary)
-            .help(model.userText("任务", "Tasks"))
-            .accessibilityLabel(model.userText("任务", "Tasks"))
+            .help(model.userText("活动窗口", "Active Windows"))
+            .accessibilityLabel(model.userText("活动窗口", "Active Windows"))
             .accessibilityIdentifier("capsule-tasks")
         }
     }
@@ -668,11 +660,17 @@ extension AppModel {
         taskRanking.schedule()
         onResize?(windowSize)
     }
+    func setCapsuleMode(_ value: CapsuleMode) {
+        guard settings.capsuleMode != value else { return }
+        settings.capsuleMode = value
+        savePreferences()
+        refreshHover()
+    }
     func setCompactTaskLimit(_ value: Int) {
         let limit = min(6, max(1, value))
         guard settings.compactTaskLimit != limit else { return }
         settings.compactTaskLimit = limit
-        if !isLiveTest { settings.save() }
+        savePreferences()
         onResize?(windowSize)
     }
     var overflowTaskCount: Int { listedToolCount - ambientTasks.count }
@@ -683,7 +681,7 @@ extension AppModel {
     func setCompactLayout(_ layout: CompactLayout) {
         guard settings.compactLayout != layout else { return }
         settings.compactLayout = layout
-        if !isLiveTest { settings.save() }
+        savePreferences()
         onResize?(windowSize)
     }
 }

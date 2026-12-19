@@ -98,6 +98,8 @@ struct CardUsageOverlay: View {
     let text: String
     @Binding var visible: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.calmReducedMotion) private var reduced
+    @State private var appeared = false
 
     var body: some View {
         let copy = Text(verbatim: text).font(.system(size: 13)).lineSpacing(4)
@@ -108,14 +110,18 @@ struct CardUsageOverlay: View {
             copy
             ScrollView { copy }
         }
+        .opacity(appeared || reduced ? 1 : 0)
+        .offset(y: appeared || reduced ? 0 : 3)
+        .animation(CalmMotion.response(reduced: reduced), value: appeared)
         .padding(.horizontal, 18).padding(.vertical, 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(CalmVisualStyle.windowFill(scheme))
         .contentShape(Rectangle())
         .onTapGesture { visible = false }
         .accessibilityAction(.escape) { visible = false }
+        .onAppear { appeared = true }
         .onDisappear { visible = false }
-        .transition(.opacity)
+        .transition(.identity)
     }
 }
 
@@ -171,16 +177,16 @@ struct FloatingTaskCard: View {
                                 model.setContentPreference(id, source: false, learn: false)
                             }
                         }
+                        .overlay {
+                            if usageVisible, !task.opensSourceByDefault, let usage = task.taskSurface?.markup.usage {
+                                CardUsageOverlay(text: usage, visible: $usageVisible)
+                                    .onExitCommand { usageVisible = false }
+                            }
+                        }
                     }
                 }
                 .frame(width: size.width, height: size.height, alignment: .top)
                 .overlay { CardUpdatePulse(model: model, id: id, outline: outline) }
-                .overlay {
-                    if usageVisible, handoff == nil, !task.opensSourceByDefault, let usage = task.taskSurface?.markup.usage {
-                        CardUsageOverlay(text: usage, visible: $usageVisible)
-                            .padding(.top, 34).onExitCommand { usageVisible = false }
-                    }
-                }
                 .background {
                     if handoff == nil { ProjectSurface(model:model, id:id) }
                 }

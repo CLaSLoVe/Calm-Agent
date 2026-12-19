@@ -199,6 +199,35 @@ enum TaskDismissalCheck {
             && !model.messages.contains { $0.id == message }
             && model.trashedTasks.first { $0.id == project }?.messages.first?.id == message,
             "Explicit removal moves the project and conversation to Trash")
+
+        model.settings.capsuleMode = .edge
+        model.edgeParking = EdgeParking(edge: .right)
+        model.edgeRevealed = true
+        panel.setContentSize(model.edgeStrip.size)
+        host.rootView = AnyView(EdgeStrip(model: model, layout: model.edgeStrip))
+        try await settle()
+        let row = try target(calendar.id)
+        let start = row.convert(NSPoint(x: row.bounds.midX, y: row.bounds.midY), to: nil)
+        let short = NSPoint(x: start.x - 36, y: start.y)
+        send(.leftMouseDown, start)
+        send(.leftMouseDragged, short)
+        key(.flagsChanged, 56, trashKeys)
+        try await settle()
+        guard let hint = row.dragPreviewPanel else { throw AppError.message("Missing edge drag preview") }
+        try check(!row.outsideDropArmed, "A short pull cannot trash a docked card")
+        try await SideScreenCheck.snapshot(hint, path: folder.appendingPathComponent("edge-short.png").path)
+        send(.leftMouseDragged, NSPoint(x: -65, y: start.y))
+        key(.flagsChanged, 55, .command)
+        try check(row.closeArmed, "Command changes the stationary edge preview to close")
+        key(.flagsChanged, 56, trashKeys)
+        try await settle()
+        try check(row.outsideDropArmed && !row.closeArmed && hint.isVisible && model.pendingCardTrash.isEmpty,
+                  "Adding Shift keeps the trash preview active without moving the pointer")
+        try await SideScreenCheck.snapshot(hint, path: folder.appendingPathComponent("edge-trash.png").path)
+        send(.leftMouseUp, start, trashKeys)
+        try await settle()
+        try check(row.dragPreviewPanel == nil && model.pendingCardTrash.isEmpty && model.detachedIDs.isEmpty,
+                  "Releasing back inside uses the actual release point and cancels trash")
         return checks
     }
 

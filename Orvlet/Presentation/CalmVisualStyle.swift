@@ -127,23 +127,29 @@ enum CalmVisualStyle {
         :where([data-ferrila-selected],[data-ferrila-related]){background:color-mix(in srgb,var(--tint) 14%,transparent)}
         :where([data-ferrila-related]){box-shadow:inset 2px 0 var(--tint)}
         :where(table[data-export]){user-select:none;-webkit-user-select:none}
+        :where(label:has(> input[type=file]:not([hidden]))){
+          flex:1 1 184px;flex-wrap:wrap;overflow-wrap:normal;word-break:keep-all
+        }
         :where(input[type=file]){
-          width:100%;min-height:44px;line-height:1.3;text-align:center;
+          width:100%;flex:1 1 124px;min-inline-size:min(100%,116px);min-height:44px;line-height:1.3;text-align:center;
           border:1px dashed color-mix(in srgb,var(--tint) 45%,transparent);border-radius:var(--radius);
           cursor:pointer;background:color-mix(in srgb,var(--accent) 7%,transparent)
         }
         :where(input[type=file]:enabled:hover){background:var(--soft);border-color:var(--tint)}
+        :where(label > input[type=file]){width:124px;min-height:32px}
         input[type=file]::file-selector-button{display:none}
         input[type=file]::before{
           content:"＋  Choose files";display:inline-block;box-sizing:border-box;width:100%;text-align:center;
-          font:500 13px/42px -apple-system;color:var(--tint);vertical-align:middle
+          font:500 13px/42px -apple-system;color:var(--tint);vertical-align:middle;
+          white-space:nowrap;overflow:hidden;text-overflow:ellipsis
         }
         input[type=file]:lang(zh)::before{content:"＋  选择文件"}
+        label > input[type=file]::before{line-height:30px}
         input[type=file]{font-size:0;color:transparent}
         input[type=file][data-ferrila-picked]::before{content:attr(data-ferrila-picked) " selected"}
         input[type=file][data-ferrila-picked]:lang(zh)::before{content:"已选择 " attr(data-ferrila-picked) " 项"}
         input[type=file][data-ferrila-filename]::before{
-          content:attr(data-ferrila-filename);white-space:nowrap;text-overflow:ellipsis;overflow:hidden;padding:0 10px
+          content:attr(data-ferrila-filename);padding:0 10px
         }
         """
     static let controlCSS = """

@@ -21,7 +21,7 @@ struct SettingsTabBar: View {
                     .shadow(color: .black.opacity(scheme == .dark ? 0.12 : 0.06), radius: 2, y: 1)
                     .frame(width: width, height: 30)
                     .offset(x: CGFloat(selection) * width)
-                    .animation(CalmMotion.animation(reduced: reducedMotion), value: selection)
+                    .animation(CalmMotion.layout(reduced: reducedMotion), value: selection)
                     .allowsHitTesting(false).accessibilityHidden(true)
                 HStack(spacing: 0) {
                     ForEach(Self.titles.indices, id: \.self) { index in
@@ -37,7 +37,8 @@ struct SettingsTabBar: View {
                                 .frame(width: width, height: 30)
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(CalmButtonStyle())
+                        .animation(CalmMotion.response(reduced: reducedMotion), value: selection)
                         .focused($focusedTab, equals: index)
                         .accessibilityIdentifier("settings-tab-\(index)")
                         .accessibilityAddTraits(selection == index ? [.isSelected] : [])

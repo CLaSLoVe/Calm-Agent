@@ -114,12 +114,15 @@
     el.selectionStart!=null && !el.matches('[autocomplete*=password],[autocomplete=one-time-code]'));
   const disabled=el=>el.closest(':disabled,[inert],[aria-disabled=true],[data-private],[data-ferrila-linked],[data-action],[data-download],[data-copy],[data-device-preview],[data-paste]');
   const formats=el=>el.matches(portSelector) ? el.dataset.accept : editor(el) ?
-    (el.type==='url'?'text/uri-list,text/plain':'text/plain,text/uri-list,text/csv,text/tab-separated-values,application/json') : el.accept;
+    (el.type==='url'?'text/uri-list,text/plain':'text/*,application/json,application/xml') : el.accept;
   function chooseFormat(input,file) {
-    if (editor(input) && input.type!=='url' && file.alternatives?.some(f=>f.type==='text/plain'))
-      return 1+file.alternatives.findIndex(f=>f.type==='text/plain');
+    const variants=[file,...(file.alternatives||[])];
+    if (!input.matches(portSelector) && editor(input) && input.type!=='url') {
+      const plain=variants.findIndex(f=>f.type==='text/plain');
+      if (plain>=0) return plain;
+    }
     const types=(formats(input)||'').toLowerCase().split(',').map(t=>t.trim()).filter(Boolean);
-    return [file,...(file.alternatives||[])].findIndex(f=>!types.length || types.some(t=>t==='*/*' || (t.startsWith('.') ?
+    return variants.findIndex(f=>!types.length || types.some(t=>t==='*/*' || (t.startsWith('.') ?
       f.name.toLowerCase().endsWith(t) : t.endsWith('/*') ? f.type.startsWith(t.slice(0,-1)) : t===f.type)));
   }
   const accepts=(input,files)=>!!input && input.isConnected && !disabled(input) && files.length>0 &&
@@ -171,7 +174,9 @@
   }
   async function insertText(input,file) {
     const before=textState(input).version;
-    const value=new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer());
+    let value;
+    try { value=new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer()) }
+    catch { return false }
     if (!input.isConnected || !visible(input) || disabled(input) || !editor(input) ||
         (input.localName==='input' && /[\r\n]/.test(value))) return false;
     input.focus({preventScroll:true});
@@ -985,9 +990,13 @@
       rows[i].scrollIntoView({block:'nearest'});
     }
   },true);
+  // Keyboard access to a transferable result doesn't make it a local action.
+  const portTabStops=new WeakSet();
   function preparePorts() {
     for (const el of all(portSelector+',table[data-export],[data-export],output')) {
-      if (!el.hasAttribute('tabindex') && !el.matches('input,button,textarea,a')) el.tabIndex=0;
+      if (el.hasAttribute('tabindex') || el.matches('input,button,textarea,a')) continue;
+      el.tabIndex=0;
+      portTabStops.add(el);
     }
   }
   function arm(id,files,link) {
@@ -1248,6 +1257,7 @@
     change(r,e.altKey?resize(r,r.box,x?'e':'s',x,y):move(r,r.box,x,y));
   },true);
   window.cardObjects={authored:e=>edits.has(e),refresh(){ installed=true; refresh();preparePorts() },arm,follow,markLink,reflect,menuAction,watch,published,reserve,importFiles,freeze,preview,inspect,selection,apply,current,
+    hasPortTabStop:el=>portTabStops.has(el) && el.getAttribute('tabindex')==='0',
     pickers:()=>Array.from(testedPickers)};
   refresh();preparePorts();
 })();

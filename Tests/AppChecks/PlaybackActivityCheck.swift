@@ -1,6 +1,7 @@
 #if DEBUG
     import AppKit
     import SwiftUI
+    import WebKit
 
     @MainActor
     enum PlaybackActivityCheck {
@@ -207,7 +208,13 @@
                 model.taskActivity(model.sideTasks[0]) == .needsInput, "An unanswered clarification remains available")
 
             // Exercise the real direct-control path against a held local player; no sound or external source is opened.
-            _ = try await browser.action(["action": "navigate", "url": "http://127.0.0.1:19244/fixture"])
+            do {
+                _ = try await browser.action(["action": "navigate", "url": "http://127.0.0.1:19244/fixture"])
+            } catch is PageReadUnavailable {
+                let state = try? await browser.evaluate(
+                    "document.readyState + '/' + typeof window.__orvlet + '/audio=' + !!document.querySelector('audio')")
+                throw AppError.message("Local player unavailable, loading=\(browser.webView.isLoading), reached=\(browser.currentURL?.path == "/fixture"), state=\(state ?? "no page")")
+            }
             let fixture = try await browser.evaluate("""
                 (() => {
                     const recording = document.querySelector('audio');

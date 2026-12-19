@@ -106,7 +106,8 @@ extension AgentController {
                     try current.verify(version,agent:self)
                     throw previous
                 }
-                throw ToolArgumentError(path: previous.path, issue: "these unchanged arguments already failed: " + previous.issue)
+                throw ToolArgumentError(path: previous.repairPath, issue: "these unchanged arguments already failed: " + previous.issue,
+                                        checkFailure:previous.checkFailure, checkStep:previous.checkStep, reasonCode:previous.reasonCode)
             }
             var action: PreparedAction
             do {

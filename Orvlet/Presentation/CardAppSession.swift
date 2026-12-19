@@ -656,9 +656,12 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKScriptMessageHan
         guard isolated else { throw PipelineFailure.execution }
         let bytes:Data
         if value.hasPrefix("data:") {
-            guard let comma = value.firstIndex(of:","), value[..<comma].hasSuffix(";base64"),
-                  let data = Data(base64Encoded:String(value[value.index(after:comma)...])) else {
-                throw ToolArgumentError(path:"$.app.checks",issue:"Supply plain text or a valid base64 data URL.")
+            guard let comma = value.firstIndex(of:","), value[..<comma].lowercased().hasSuffix(";base64"),
+                  let data = Data(base64Encoded:Data(value[value.index(after:comma)...].utf8.filter {
+                      ![9, 10, 12, 13, 32].contains($0)
+                  })) else {
+                throw ToolArgumentError(path:"$.app.checks",issue:"Supply plain text or a valid base64 data URL.",
+                                        checkFailure:.interaction,reasonCode:"sample_encoding")
             }
             bytes = data
         } else { bytes = Data(value.utf8) }

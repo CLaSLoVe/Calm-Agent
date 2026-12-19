@@ -445,7 +445,7 @@ extension AgentController {
             // already has the renderer and needs only the delta on follow-ups.
             return compactMenu(available).map { tool in
                 guard let function = tool["function"] as? [String:Any], function["name"] as? String == "present_ui" else { return tool }
-                return ToolSchema.function("present_ui","New proposal from saved card. Prefer repair_step to keep the draft.",[
+                return ToolSchema.function("present_ui","New proposal from saved card. Prefer repair_step to keep the draft. " + CardProgram.checkGuidance,[
                     "appEdit":ToolSchema.structure(CardProgram.editSchema),"patch":["type":"boolean"],
                     "complete":["type":"boolean"],"title":["type":"string"]
                 ])

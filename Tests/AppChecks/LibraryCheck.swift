@@ -18,6 +18,7 @@ enum LibraryCheck {
         model.isLiveTest = true
         model.settings.autoAdapt = false
         model.settings.reduceMotion = true
+        model.settings.capsuleMode = .floating
         model.settings.appearance = .light
         defer {
             model.cardLibraryWindow?.close()
@@ -46,6 +47,8 @@ enum LibraryCheck {
         model.closeLibraryCard(tea)
         try check(model.timerEntries.map(\.id) == [focus] && model.timerEntries.first?.deadline != nil,
                   "Closing a single project preserves an unrelated same-duration countdown")
+        model.pointerInside = true
+        model.refreshStackAttention()
         let shell = ShellPanel(contentRect: NSRect(origin: NSPoint(x: -16000, y: -16000), size: model.fullCompactSize),
                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         let strip = NSHostingView(rootView: AnyView(CalmStrip(model: model)))
@@ -60,11 +63,13 @@ enum LibraryCheck {
             _ = item.perform(action)
         }
         try await Task.sleep(for: .milliseconds(200))
-        try pressControl("capsule-all-cards", in: strip)
+        try pressControl("capsule-active-windows", in: strip)
         try await Task.sleep(for: .milliseconds(120))
-        try check(model.cardLibraryWindow != nil && !model.taskShelfVisible,
-                  "The four-button floating toolbar opens All Cards directly")
-        model.cardLibraryWindow?.close()
+        try check(model.cardLibraryWindow == nil && model.taskShelfVisible && Set(model.quickTasks.map(\.id)) == [calendar.id, focus],
+                  "The floating toolbar lists open windows and excludes closed projects and timers")
+        try pressControl("capsule-active-windows", in: strip)
+        model.pointerInside = false
+        try check(!model.taskShelfVisible, "A second press closes the list")
         strip.rootView = AnyView(PinnedTasksButton(model: model))
         try await Task.sleep(for: .milliseconds(120))
         try pressControl("capsule-tasks", in: strip)
@@ -269,6 +274,8 @@ enum LibraryCheck {
         window.orderOut(nil)
         model.collapse()
         model.settings.compactLayout = .vertical
+        // Keep one of the four rows in overflow, independent of new-user defaults.
+        model.settings.compactTaskLimit = 3
         model.pointerInside = true
         model.refreshStackAttention()
         shell.setContentSize(model.fullCompactSize)
@@ -278,6 +285,9 @@ enum LibraryCheck {
         let originalSize = model.fullCompactSize
         let timerDeadline = model.timerEntries.first?.deadline
         try check(frames[focus] != nil && frames[loom] != nil, "Timer and project have distinct rendered capsule rows")
+        try check(model.requestCardID != nil && model.ambientTasks.count == 3
+            && !model.ambientTasks.contains { $0.id == model.requestCardID },
+            "The pending request starts in overflow before the countdown")
         let refresh = try await model.agent.execute("card_library",["operation":"inspect","authorization":"requested"])
         let targets = (refresh["cards"] as? [[String:Any]] ?? []).compactMap { row -> String? in
             guard let name = row["title"] as? String, ["Focus","Fabric samples"].contains(name) else { return nil }

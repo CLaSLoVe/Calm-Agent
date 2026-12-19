@@ -165,11 +165,22 @@ enum AgentToolRegistry {
             keys = Set(fields.keys)
             if let steps = fields["steps"] as? [String:Any], let item = steps["items"] as? [String:Any] {
                 var compact = steps
-                compact["items"] = ToolSchema.structure(item)
+                var gesture = ToolSchema.structure(item)
+                if var props = gesture["properties"] as? [String:Any] {
+                    // Model-facing local operations use the same gesture fields
+                    // as checks, without offering isolated test-only effects.
+                    for key in ["copied","copiedFrom","copiedAs","copiedType","download","sampleFile",
+                                "visibleText","visibleResource","waitForChange","action","submitted","goal"] {
+                        props[key] = nil
+                    }
+                    gesture["properties"] = props
+                }
+                gesture["description"] = "Use one local gesture per step. sampleProgress is only for fictional preview. Put host and permission checks in present_ui."
+                compact["items"] = gesture
                 fields["steps"] = compact
             }
         case "present_ui":
-            function["description"] = "Build interactive software. Prefer appEdit for changes. Load present_ui for host actions, workflows, live data or combined components.\n" + CalmVisualStyle.toolDesign
+            function["description"] = "Build interactive software. Prefer appEdit for changes. Load present_ui for host actions, model workflows (including user-configured connections), live data or combined components.\n" + CalmVisualStyle.toolDesign
             keys = editing ? ["title","usage","state","app","fileView","appEdit","patch","restorePrevious","preview","run_id","editReply"] : ["title","usage","state","app","fileView","preview","run_id","editReply"]
             if let view = fields["fileView"] as? [String:Any] {
                 var compact = ToolSchema.structure(view)
@@ -184,7 +195,7 @@ enum AgentToolRegistry {
                 }
                 if var checks = parts["checks"] as? [String:Any], var step = checks["items"] as? [String:Any] {
                     step["description"] = field == "appEdit" ? "Same checks as app. Omit to keep existing checks." :
-                        "Target a visible CSS selector. Use visibleResource (binding) or visibleText (exact) for initial content. For autonomous changes use waitForChange in seconds alone on the region that changes. For interaction click, drag (normalized x,y to toX,toY), set value or press key. Assert changed state in expect, new text in text or changed pixels via visual. For a picker or paste button target its trigger with sampleFile (fictional name) and value (text or base64 data URL). Check download filename or copiedType (default text/plain) with copied literal or copiedFrom separate visible selector. copiedAs source for image URLs."
+                        CardProgram.checkGuidance + " Target a visible CSS selector. Click, drag (normalized x,y to toX,toY), set value or press key. For a picker or paste button target its trigger with sampleFile (fictional name) and value (text or base64 data URL). Check downloads by filename."
                     if var props = step["properties"] as? [String:Any] {
                         for key in ["action","submitted","sampleProgress"] { props[key] = nil }
                         var compact = props.mapValues { field in

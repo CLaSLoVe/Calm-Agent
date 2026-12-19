@@ -81,7 +81,7 @@ enum ModelProfileRecoveryCheck {
         model.isLiveTest = true
         model.settings = result.settings
         model.settings.autoAdapt = false
-        let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let focus = BackgroundFocusCheck()
         let panel = NSPanel(contentRect: NSRect(x: -16000, y: -16000, width: 520, height: 710),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         defer { panel.orderOut(nil); model.browser.dispose(); model.taskRuntime.stopAll() }
@@ -104,7 +104,7 @@ enum ModelProfileRecoveryCheck {
             }
         }
         panel.orderOut(nil)
-        try require(NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground && !panel.isVisible,
+        try require(!focus.tookFocus && !NSApp.isActive && !panel.isVisible,
             "Recovery settings render offscreen without opening a picker or changing desktop focus")
         return checks
     }

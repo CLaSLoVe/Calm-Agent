@@ -158,16 +158,23 @@
             panel.contentView = host
             panel.orderBack(nil)
             let names = try await capsuleNames(host,titles:titles,value:14)
+            try await SideScreenCheck.snapshot(panel, path:"/tmp/orvlet-saved-actions.png")
             try StateMachineCheck.require(names == Set(titles), "Two saved interactive capsules show distinct unclipped names beside identical values", &checks)
-            func primaryButtons(_ node: NSView) -> [WindowDragArea.DragView] {
-                if let button = node as? WindowDragArea.DragView, button.onDoubleClick == nil, button.onClick != nil {
+            func hitTargets(_ node: NSView) -> [WindowDragArea.DragView] {
+                if let button = node as? WindowDragArea.DragView, button.onClick != nil {
                     return [button]
                 }
-                return node.subviews.flatMap(primaryButtons)
+                return node.subviews.flatMap(hitTargets)
             }
             let requiredWidth = ("记一行" as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10, weight: .semibold)]).width
-            let controls = primaryButtons(host)
-            try StateMachineCheck.require(controls.count == 2 && controls.allSatisfy { $0.bounds.width >= requiredWidth },
+            let controls = hitTargets(host)
+            // Both the title and the direct action can be single-click targets.
+            let fit = samples.allSatisfy { sample in
+                let targets = controls.filter { $0.identifier?.rawValue == sample.id.uuidString }
+                    .map { $0.convert($0.bounds, to:host) }.sorted { $0.minX < $1.minX }
+                return targets.count == 2 && targets[0].maxX <= targets[1].minX && targets[1].width >= requiredWidth
+            }
+            try StateMachineCheck.require(fit,
                 "The complete three-character capsule action fits beside each name", &checks)
             try StateMachineCheck.require(!focus.tookFocus, "Rendering and operating presets keeps desktop focus", &checks)
             return checks

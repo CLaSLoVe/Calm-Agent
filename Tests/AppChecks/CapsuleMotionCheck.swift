@@ -14,6 +14,7 @@ enum CapsuleMotionCheck {
         let defaults = UserDefaults(suiteName: suite)!
         let model = AppModel(defaults: defaults)
         model.isLiveTest = true
+        model.settings.capsuleMode = .floating
         model.persistHistory = false
         model.settings.autoAdapt = false
         model.settings.compactLayout = .vertical
@@ -177,6 +178,7 @@ enum CapsuleMotionCheck {
         let focus = BackgroundFocusCheck()
         let model = AppModel(defaults: defaults)
         model.isLiveTest = true
+        model.settings.capsuleMode = .floating
         model.persistHistory = false
         model.settings.reduceMotion = true
         model.settings.compactLayout = .vertical
@@ -268,6 +270,7 @@ enum CapsuleMotionCheck {
         delegate.refreshCapsuleDisplay()
         let temporary = panel.frame
         let unplugged = AppDelegate(model: AppModel(defaults: defaults))
+        unplugged.model.settings.capsuleMode = .floating
         unplugged.capsuleDisplays = { screens }
         try check(laptop.visible.contains(unplugged.restoredCompactFrame()) &&
                   defaults.data(forKey: "capsule.parkingDisplay") == saved,
@@ -285,6 +288,7 @@ enum CapsuleMotionCheck {
         try check(panel.frame == expected && model.shellLayout.compact == expected,
                   "Reconnection tracks the same physical display after rearrangement and resolution changes")
         let restarted = AppDelegate(model: AppModel(defaults: defaults))
+        restarted.model.settings.capsuleMode = .floating
         restarted.model.sideTasks = model.sideTasks
         restarted.model.settings.compactLayout = .vertical
         restarted.capsuleDisplays = { screens }
@@ -309,6 +313,7 @@ enum CapsuleMotionCheck {
         defer { defaults.removePersistentDomain(forName: suite) }
         let model = AppModel(defaults: defaults)
         model.isLiveTest = true
+        model.settings.capsuleMode = .floating
         model.settings.reduceMotion = true
         model.settings.appearance = .light
         model.settings.autoAdapt = false
@@ -375,9 +380,12 @@ enum CapsuleMotionCheck {
             try await Task.sleep(for: .milliseconds(200))
             try StateMachineCheck.require(!model.stackDimmed, "Brief pointer exits keep the toolbar visible", &checks)
             try await Task.sleep(for: .milliseconds(440))
+            let grip = fullLayout.compact.stripRect(model.floatingStrip.grip)
             try StateMachineCheck.require(model.stackDimmed && model.compactSourceFrames[nil] == nil
-                                          && panel.frame == taskFrame,
-                                          "The idle \(orientation) window fits its task at the original screen coordinates", &checks)
+                                          && panel.frame == fullLayout.compact.stripRect(model.floatingStrip.idle)
+                                          && panel.frame.contains(taskFrame)
+                                          && panel.frame.contains(NSPoint(x: grip.midX, y: grip.midY)),
+                                          "The idle \(orientation) window keeps the task and grip at their original positions", &checks)
             if orientation == .vertical {
                 try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-idle-capsule.png")
             }
@@ -417,6 +425,7 @@ enum CapsuleMotionCheck {
         model.selectTask(note.id, expanded: true)
         try await Task.sleep(for: .milliseconds(80))
         let restored = AppDelegate(model: AppModel(defaults: defaults))
+        restored.model.settings.capsuleMode = .floating
         restored.model.settings.compactLayout = .horizontal
         restored.model.sideTasks = [note]
         restored.capsuleDisplays = { [display] }

@@ -3,24 +3,25 @@ import Foundation
 @MainActor
 final class ProgramWorkspace {
     typealias Object = [String:Any]
-    // Held by a failed step, never by the library or continued(). Only source
-    // sections are versioned here. Live state, resources and undo stay on disk.
+    // The saved definition is the baseline for partial edits. Live state,
+    // resources and undo stay out of the draft and its repair context.
     struct CardDraft {
         let request: UUID
         let view: UUID
         let target: DeliveryGoal.Binding
-        let published: [String:String]
+        let baseline: CardProgram
         private(set) var version = String(UUID().uuidString.prefix(12))
         private(set) var sections: [String:String]
         private(set) var parent: [String:String]?
         private(set) var applied = false
+        private var failedCheck: (index: Int, step: CardProgram.Check, reason: String?)?
 
         init(request: UUID, view: UUID, target: DeliveryGoal.Binding, program: CardProgram) {
             self.request = request
             self.view = view
             self.target = target
-            self.published = program.sections
-            self.sections = published
+            self.baseline = program.editBase
+            self.sections = program.sections
         }
 
         @MainActor func verifyTarget(agent: AgentController) throws {
@@ -43,6 +44,7 @@ final class ProgramWorkspace {
 
         mutating func begin(amending: Bool) -> [String:String] {
             applied = false
+            failedCheck = nil
             let basis = amending ? parent ?? sections : sections
             parent = basis
             return basis
@@ -54,10 +56,15 @@ final class ProgramWorkspace {
             applied = true
         }
 
+        mutating func recordFailure(at index: Int, step: CardProgram.Check, reason: String?) {
+            if applied { failedCheck = (index, step, reason) }
+        }
+
         // Offsets refer to characters. Provide a small, inspectable diff even
         // when a change replaces most of a long, single-line script.
         @MainActor var summary: Object {
             var diff = [Object]()
+            let published = baseline.sections
             for part in CardProgram.editableParts {
                 guard let body = sections[part], body != published[part] else { continue }
                 let old = published[part] ?? ""
@@ -89,8 +96,23 @@ final class ProgramWorkspace {
 
         @MainActor func repairContext(agent: AgentController) -> Object {
             var result = summary
-            guard (try? verifyTarget(agent: agent)) != nil, Self.canInline(sections) else { return result }
-            result["sections"] = sections
+            guard (try? verifyTarget(agent: agent)) != nil else { return result }
+            if Self.canInline(sections) { result["sections"] = sections }
+            if let (index, step, reason) = failedCheck {
+                var info: Object = ["path":CardProgram.editPath("$.app.checks[\(index)]")]
+                info["reason"] = reason
+                // Large calls are compacted out of history. Retain the shape
+                // of this step without its fixture, copied bytes or live data.
+                if let data = try? JSONEncoder().encode(step),
+                   let fields = try? JSONSerialization.jsonObject(with:data) as? Object {
+                    info["fields"] = fields.keys.sorted()
+                }
+                for (key, value) in [("selector",step.selector), ("resultSelector",step.resultSelector),
+                                     ("copiedFrom",step.copiedFrom), ("goal",step.goal)] {
+                    if let value, value.utf8.count <= 160, Self.canRead(value) { info[key] = value }
+                }
+                result["failedCheck"] = info
+            }
             return result
         }
 

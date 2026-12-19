@@ -79,9 +79,12 @@ enum ProjectAssetChecks {
             try { await navigator.clipboard.writeText('unsolicited');return true } catch { return false }
             """, arguments:[:],in:nil,contentWorld:.page) as? Bool
         try verify(unsolicited == false && session.clipboardReceipt == nil,"A card cannot write without a live gesture")
-        session.testSelection = [file]
+        var selections = 0
+        session.chooseTestFiles = { selections += 1; return [file] }
+        defer { session.chooseTestFiles = nil }
         try await CardAppProbe.click(web,"#pick")
         try await GoalProtocolCheck.waitFor { (model.work.view(task.id)?.selected).flatMap { model.work.artifact($0)?.values["total"] } == "16" }
+        try verify(selections == 1,"The delivered project reads the chosen file exactly once")
         try await CardAppProbe.click(web,"#words")
         try await GoalProtocolCheck.waitFor { session.copied == "16" }
         try await CardAppProbe.click(web,"#picture")

@@ -177,7 +177,7 @@ extension AppModel {
         let expectedMute: Bool?
         switch op {
         case "toggleMute":
-            let before = try await controller.observe()
+            let before = try await controller.playbackState()
             try checkSource()
             guard let muted = before["muted"] as? Bool else {
                 throw AppError.message(userText("无法读取播放器的静音状态。", "The player did not report its mute state."))
@@ -198,7 +198,7 @@ extension AppModel {
             }
             throw error
         }
-        var page = try await controller.observe()
+        var page = try await controller.playbackState()
         try checkSource()
         if op == "play" {
             page = try await verifyPlaybackProgress(controller, from: page)
@@ -361,7 +361,7 @@ extension AppModel {
                 !(acquiredFocus && controller.audioFocusHeld),
                 sideTasks.contains(where: { $0.id == id })
             else { throw CancellationError() }
-            let page = try await controller.observe()
+            let page = try await controller.playbackState()
             let state = MusicPlayback(page)
             if state.videoID == track.id, !state.ad, page["playbackFailed"] as? Bool == true { throw PlaybackSourceUnavailable() }
             if state.videoID == track.id, state.ready, !state.ad {
@@ -395,7 +395,7 @@ extension AppModel {
                     do { _ = try await controller.action(["action": "media", "operation": "play"]) }
                     catch {
                         try Task.checkCancellation()
-                        let latest = try await controller.observe()
+                        let latest = try await controller.playbackState()
                         if MusicTrack.videoID(latest["url"] as? String ?? "") == track.id, latest["playbackFailed"] as? Bool == true {
                             throw PlaybackSourceUnavailable()
                         }

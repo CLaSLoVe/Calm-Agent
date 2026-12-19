@@ -368,20 +368,25 @@ struct DailyPermissionSetup: View {
     var body: some View {
         let scheme = model.settings.appearance.scheme ?? systemScheme
         let catalog = model.featureCatalog
-        VStack(alignment: .leading, spacing: 22) {
-            Text(label("日常权限", "Everyday permissions"))
-                .font(.system(size: 25, weight: .semibold, design: .rounded))
+        VStack(alignment: .leading, spacing: 12) {
+            Text(label("设置 Ferrila", "Set up Ferrila"))
+                .font(.system(size: 21, weight: .semibold, design: .rounded))
             ScrollView {
-                FeatureRows(model: model, features: catalog.everyday, preview: !configured)
-                    .padding(.trailing, 5)
+                VStack(alignment: .leading, spacing: 12) {
+                    CapsulePreferences(model: model)
+                    Divider()
+                    Text(label("日常权限", "Everyday permissions"))
+                        .font(.system(size: 17, weight: .semibold, design: .rounded))
+                    FeatureRows(model: model, features: catalog.everyday, preview: !configured)
+                        .animation(CalmMotion.layout(reduced: model.motionReduced), value: configured)
+                }.padding(.trailing, 5)
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 if configured { Task { await model.refreshSystemPermissions() } }
             }
-            Spacer(minLength: 0)
             Divider()
             Text(label("macOS 会分别确认所需权限。授权长期有效，可在设置中撤销。Computer Use（实验性）单独开启，接管前仍会询问。",
-                       "macOS asks separately for system access. Choices persist until revoked in Settings. Computer Use (Experimental) is separate and always asks before takeover."))
+                       "macOS asks for each permission. Change access anytime in Settings. Computer Use is separate and always asks before taking control."))
                 .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 16) {
                 Spacer()
@@ -403,10 +408,13 @@ struct DailyPermissionSetup: View {
                     .buttonStyle(.borderedProminent).accessibilityIdentifier("enable-daily-permissions")
                 }
             }.controlSize(.large).frame(height: 36)
+                .animation(CalmMotion.animation(reduced: model.motionReduced), value: configured)
+                .animation(CalmMotion.animation(reduced: model.motionReduced), value: model.configuringPermissions)
         }
-        .padding(36).frame(width: 520, height: 710, alignment: .topLeading)
+        .padding(.horizontal, 28).padding(.vertical, 22).frame(width: 520, height: 710, alignment: .topLeading)
         .background(CalmVisualStyle.windowFill(scheme))
         .tint(CalmVisualStyle.tint(model.settings.theme.color, scheme: scheme))
+        .environment(\.calmReducedMotion, model.motionReduced)
         .environment(\.colorScheme, scheme)
         .preferredColorScheme(model.settings.appearance.scheme)
         .onAppear { model.markPermissionsReviewed() }

@@ -33,6 +33,7 @@
                 model.isLiveTest = true
                 model.persistHistory = false
                 model.settings = AppSettings()
+                model.settings.capsuleMode = .floating
                 model.settings.compactTaskLimit = 2  // These geometry cases deliberately exercise two visible slots.
                 model.settings.autoAdapt = false
                 model.settings.appearance = .light
@@ -312,10 +313,10 @@
                 var limitSettings = legacySettings
                 limitSettings.compactTaskLimit = 5
                 try check(
-                    legacySettings.compactTaskLimit == 3 && AppSettings().compactTaskLimit == 3
+                    legacySettings.compactTaskLimit == 3 && AppSettings().compactTaskLimit == 5
                         && (try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(limitSettings)))
                             .compactTaskLimit == 5,
-                    "Visible-task limit defaults to three and survives settings round-trip")
+                    "New users see up to five tasks and legacy settings keep three until edited")
                 let excessive = try JSONDecoder().decode(
                     AppSettings.self, from: Data("{\"compactTaskLimit\":999}".utf8))
                 let negative = try JSONDecoder().decode(AppSettings.self, from: Data("{\"compactTaskLimit\":-1}".utf8))
@@ -349,6 +350,7 @@
                 defer { orderingStore.removePersistentDomain(forName: orderingStoreName) }
                 let ordered = AppModel(defaults: orderingStore)
                 ordered.settings = AppSettings()
+                ordered.settings.capsuleMode = .floating
                 ordered.settings.compactTaskLimit = 2
                 let a = SideTask(kind: .workspace, title: "Alpha")
                 var b = SideTask(kind: .timer, title: "Beta")
@@ -388,6 +390,7 @@
                 ordered.commitTaskChanges()
                 let recovered = AppModel(defaults: orderingStore)
                 recovered.settings = AppSettings()
+                recovered.settings.capsuleMode = .floating
                 recovered.loadSideTasks()
                 try check(
                     recovered.orderedTasks.map(\.id) == [c.id, b.id, d.id, a.id],

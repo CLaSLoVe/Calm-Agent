@@ -99,17 +99,21 @@ extension AppModel {
     }
 
     func restoredObservation(_ page: [String: Any], entry: SavedSession, browser: BrowserController) async throws -> [String: Any] {
-        var latest = page
-        if entry.isMedia {
-            let deadline = Date().addingTimeInterval(8)
-            while (latest["hasMedia"] as? Bool != true || (latest["readyState"] as? Int ?? 0) < 1)
-                && Date() < deadline {
-                try await Task.sleep(for: .milliseconds(200))
-                latest = try await browser.observe()
-            }
+        func ready(_ state: [String: Any]) -> Bool {
+            state["hasMedia"] as? Bool == true && (state["readyState"] as? Int ?? 0) >= 1
         }
         try Task.checkCancellation()
-        return latest
+        guard entry.isMedia, !ready(page) else { return page }
+        let deadline = Date().addingTimeInterval(8)
+        var latest = page
+        repeat {
+            try await Task.sleep(for: .milliseconds(200))
+            latest = try await browser.playbackState()
+        } while !ready(latest) && Date() < deadline
+        try Task.checkCancellation()
+        // Restore bindings from one complete, up-to-date page observation.
+        if browser.systemPage != nil { return latest }
+        return try await browser.observe()
     }
 
     func restoreMediaSettings(_ entry: SavedSession, page: [String: Any], browser: BrowserController) async {

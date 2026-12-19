@@ -592,7 +592,10 @@ private struct CardAttachments: ViewModifier {
                             WorkflowDisclosure(plan: plan, design: markup).equatable()
                             if let selection = model.cardModelSelection(id) {
                                 CardModelControl(model: model, id: id, selection: selection)
-                                    .padding(.trailing, 10)
+                            }
+                            if let target = model.connectionTarget(id) {
+                                CardConnectionControl(model: model, target: target)
+                                    .padding(.trailing, 12)
                             } else { modelProgress }
                         }
                     }

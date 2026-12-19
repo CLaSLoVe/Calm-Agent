@@ -28,6 +28,18 @@ indirect enum CardField: Codable, Equatable {
     static let string = CardField.leaf(.string)
     static let integer = CardField.leaf(.integer)
 
+    var sample: Any {
+        switch self {
+        case .leaf(.string): return "Sample"
+        case .leaf(.number), .leaf(.integer): return 1
+        case .leaf(.boolean): return true
+        case .leaf(.strings): return ["Sample"]
+        case .leaf(.numbers): return [1]
+        case .record(let fields): return fields.mapValues(\.sample)
+        case .list(let item): return [item.sample]
+        }
+    }
+
     init(from decoder: Decoder) throws {
         let value = try decoder.singleValueContainer()
         if let leaf = try? value.decode(Leaf.self) { self = .leaf(leaf); return }
@@ -123,7 +135,8 @@ extension AppModel {
         guard let view = work.view(id),
               view.closed != true, view.layout != .together, view.resourceOnly != true,
               let item = work.artifact(view.selected), workJobs[item.id] == nil,
-              item.definition.actions.contains(where: { $0.workflow?.usesModel == true }) else { return nil }
+              item.cardConnection == nil,
+              item.definition.actions.contains(where: { $0.workflow?.usesModel == true && $0.workflow?.connection != .card }) else { return nil }
         return CardModelSelection(source: .workflow(item.id, revision: item.revision), pinned: item.cardModel,
             fallback: settings.defaultCardModel,
             hasOutput: item.workflowOutput != nil && item.outputPredatesWorkflow != true && item.issue == nil)
@@ -189,9 +202,10 @@ enum CardInference {
     }
 
     static func generate(_ value: ProjectProgram.Value, step: ProjectProgram.Step, model: AppModel, workload: ModelWorkload,
-                         userInitiated: Bool, history: [CardTurn], onStream: ((String) -> Void)?) async throws -> String {
+                         userInitiated: Bool, history: [CardTurn], onStream: ((String) -> Void)?,
+                         selected: ModelConnection? = nil) async throws -> String {
         try ProgramAuthority.check()
-        let connection = model.settings.mainConnection
+        let connection = selected ?? model.settings.mainConnection
         let endpoint = connection.endpoint
         let language = model.settings.commandBarLanguage
         let text: String
@@ -246,12 +260,22 @@ enum CardInference {
             throw CardModelFailure.message(language.text("请在设置里配置主模型，再点卡片按钮。", "Configure the main model in Settings, then run again."))
         }
         let key: String
-        do { key = try await connection.loadKey() }
+        do {
+            if selected != nil {
+                key = endpoint.options.authentication == .none ? "" : try SecretStore.serviceCredentials.load(connection.keyAccount)
+            } else { key = try await connection.loadKey() }
+        }
         catch {
             try Task.checkCancellation()
+            if selected != nil {
+                throw CardModelFailure.message(language.text("无法读取卡片的 API 密钥，请检查连接。","Check the API key on this card."))
+            }
             throw CardModelFailure.message(language.text("无法读取主模型凭据，请检查设置后重试。","Check the main model credentials in Settings and retry."))
         }
         guard endpoint.options.authentication == .none || !key.isEmpty else {
+            if selected != nil {
+                throw CardModelFailure.message(language.text("该连接的密钥已移除，请重新连接。","The key was removed. Reconnect this card."))
+            }
             throw CardModelFailure.message(language.text("请在设置里填写主模型密钥后重试。","Set the main model key in Settings and retry."))
         }
         try ProgramAuthority.check()
@@ -281,7 +305,7 @@ enum CardInference {
             if let failure = error as? ModelServiceFailure {
                 let hint: String
                 switch failure.status {
-                case 401,403: hint = language.text("请检查主模型密钥和访问权限。","Check credentials and model access.")
+                case 401,403: hint = language.text("请检查所选模型的密钥和访问权限。","Check credentials and model access.")
                 case 429: hint = language.text("请检查服务额度或稍后重试。","Check quota or retry later.")
                 case 400,404,422: hint = language.text("请检查模型名称、图片和结构化输出支持。","Check model, image and structured output support.")
                 default: hint = language.text("模型服务暂不可用，请稍后重试。","Model unavailable. Retry later.")

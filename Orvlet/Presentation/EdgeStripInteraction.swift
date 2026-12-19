@@ -35,9 +35,13 @@ extension AppModel {
             (task.isMediaTask || task.kind == .timer || task.capsuleAction != nil || projectActivities[task.id] != nil)
     }
 
+    // Moving from the toolbar into the list ends the hover, but the same
+    // button must stay in place until the list closes.
+    var edgeStripExpanded: Bool { edgeRevealed || taskShelfVisible }
+
     var edgeStrip: EdgeStripLayout {
         let edge = edgeParking.edge
-        return EdgeStripLayout(edge: edge, expanded: edgeRevealed, items: ambientTasks.map {
+        return EdgeStripLayout(edge: edge, expanded: edgeStripExpanded, items: ambientTasks.map {
             ($0.id, edgeShowsFull($0), edge.vertical ? 0 : $0.capsuleAction?.buttonWidth ?? 0)
         })
     }
@@ -93,7 +97,11 @@ final class EdgeStripHover {
         // Re-hit the current layout even if the screen point did not change while snapping.
         guard let model, model.docked, !moving, afterDrag || last != point else { return }
         last = point
-        let (inside, id) = layout.hit(point, in: model.shellLayout.compact)
+        let hit = layout.hit(point, in: model.shellLayout.compact)
+        let id = hit.id
+        // A folded bottom row grows into the grip's space. Keep the grip under
+        // the pointer for dragging and inspecting progress until a row is entered.
+        let inside = hit.inside && (layout.expanded || layout.rows.isEmpty || id != nil || layout.edge.vertical)
         if model.edgeRevealed, id != model.edgeHoveredID { model.edgeHoveredID = id }
         guard afterDrag || inside != over else { return }
         over = inside

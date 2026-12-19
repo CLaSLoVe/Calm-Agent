@@ -30,6 +30,7 @@ enum FloatingTaskWindowsCheck {
         let suite = "orvlet-landing-" + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         let model = AppModel(defaults: defaults)
+        model.settings.capsuleMode = .floating
         model.isLiveTest = true
         model.persistHistory = false
         model.predictionEngine.enabled = false
@@ -129,6 +130,7 @@ enum FloatingTaskWindowsCheck {
         let suite = "orvlet-displays-" + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         let model = AppModel(defaults: defaults)
+        model.settings.capsuleMode = .floating
         model.isLiveTest = true
         model.persistHistory = false
         model.settings.reduceMotion = true
@@ -213,6 +215,7 @@ enum FloatingTaskWindowsCheck {
         let suite = "orvlet-edge-" + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         let model = AppModel(defaults: defaults)
+        model.settings.capsuleMode = .floating
         model.isLiveTest = true
         model.persistHistory = false
         model.settings.reduceMotion = false
@@ -1135,6 +1138,7 @@ enum FloatingTaskWindowsCheck {
         let suite = "orvlet-floating-" + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         let model = AppModel(defaults: defaults)
+        model.settings.capsuleMode = .floating
         model.isLiveTest = true
         model.persistHistory = false
         model.settings.autoAdapt = false

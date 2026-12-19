@@ -170,7 +170,7 @@ extension AgentController {
     static var exchangeSchema:[String:Any] {
         let part:[String:Any] = ["type":"object","required":["name"],"properties":[
             "name":["type":"string"],"resource":["type":"string"],"filename":["type":"string"],"text":["type":"string"]]]
-        return ToolSchema.function("http_request","One public HTTPS or approved local loopback request (explicit port). List services, then use the matching service ID, URL and method for registered access. For a declared read-only POST use only its named text field. Use json, upload (one raw resource), or parts (multipart text or resource with optional filename and a JSON field). No credentials. Binary output returns a resource. A transfer of a service resource needs a separate one-time review. Local-only files cannot be sent. Follow an approved status URL with a fresh read. Acknowledgement is not completion. Never replay an uncertain write.",
+        return ToolSchema.function("http_request","One public HTTPS or approved local loopback request (explicit port). List services, then use the matching service ID, URL and method for registered access. The host supplies saved authentication. Never pass a key in arguments. For a declared read-only POST use only its named text field. Use json, upload (one raw resource), or parts (multipart text or resource with optional filename and a JSON field). Binary output returns a resource. A transfer of a service resource needs a separate one-time review. Local-only files cannot be sent. Follow an approved status URL with a fresh read. Acknowledgement is not completion. Never replay an uncertain write.",
             ["listServices":["type":"boolean"],"service":["type":"string"],
              "method":["type":"string","enum":["GET","POST","PUT","PATCH","DELETE"]],"url":["type":"string","maxLength":4096],
              "segments":["type":"array","items":["type":"string"],"minItems":1,"description":"Append individually encoded path segments to the fixed URL."] as [String:Any],
@@ -185,7 +185,7 @@ extension AgentController {
         let defaults = model.preferences
         guard let call = try ServiceAccess.resolve(input,defaults:defaults) else {
             return ["services":ServiceAccess.entries(defaults).map { ["service":$0.id.uuidString,"url":$0.address,
-                "method":$0.method,"queryField":$0.queryField ?? "","includeSubpaths":$0.includeSubpaths == true] as [String:Any] }]
+                "method":$0.method,"authenticated":$0.authenticated,"queryField":$0.queryField ?? "","includeSubpaths":$0.includeSubpaths == true] as [String:Any] }]
         }
         let output = try ExchangeOutput(input), wait = output.wait
         guard call.read || wait == nil else { throw PipelineFailure.interpretation }
@@ -204,8 +204,11 @@ extension AgentController {
         }
         let options = input.filter { ["select","asResource","waitFor","readback"].contains($0.key) }
         if !options.isEmpty { identity["response"] = options }
-        let publicRead = call.read && !call.local && (service == nil || service?.matchesQuery(input["json"] as? [String:Any]) == true)
-        let impact:OperationReview.Impact = body?.files == true || input["readback"] != nil ? .sensitive : publicRead ? .publicRead : .unknown
+        let impact: OperationReview.Impact
+        if body?.files == true || input["readback"] != nil { impact = .sensitive }
+        else if call.read && service != nil { impact = .authorized }
+        else if call.read && !call.local { impact = .publicRead }
+        else { impact = .unknown }
         let target = (url.host ?? "") + (url.port.map { ":\($0)" } ?? "") + url.path
         let review = OperationReview("HTTP",impact:impact,target:target,operation:method,
             payload:try JSONSerialization.data(withJSONObject:identity,options:.sortedKeys),registration:service?.id)

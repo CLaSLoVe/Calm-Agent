@@ -3,10 +3,10 @@ import SwiftUI
 extension CapsuleEdge {
     func outline(radius: CGFloat) -> UnevenRoundedRectangle {
         UnevenRoundedRectangle(
-            topLeadingRadius: self == .top || self == .left ? 0 : radius,
+            topLeadingRadius: self == .left ? 0 : radius,
             bottomLeadingRadius: self == .bottom || self == .left ? 0 : radius,
             bottomTrailingRadius: self == .bottom || self == .right ? 0 : radius,
-            topTrailingRadius: self == .top || self == .right ? 0 : radius, style: .continuous)
+            topTrailingRadius: self == .right ? 0 : radius, style: .continuous)
     }
 }
 
@@ -15,7 +15,6 @@ struct EdgeStrip: View {
     let layout: EdgeStripLayout
     @Environment(\.colorScheme) private var scheme
     @State private var insertion: (id: UUID, after: Bool)?
-    @State private var gripHovered = false
 
     private var edge: CapsuleEdge { layout.edge }
     private var tint: Color { CalmVisualStyle.tint(model.accent, scheme: scheme) }
@@ -33,17 +32,17 @@ struct EdgeStrip: View {
             ForEach(tasks) { task in
                 if let slot = layout.rows[task.id] {
                     row(task, mark: marks[task.id], slot: slot)
-                        .animation(motion, value: order)
+                        .animation(CalmMotion.layout(reduced: model.motionReduced), value: order)
                         .animation(motion, value: layout.expanded)
                         .transition(.opacity)
                 }
             }
-            if tasks.isEmpty && !layout.expanded {
-                edge.outline(radius: 10).fill(CalmVisualStyle.windowFill(scheme))
-                    .frame(width: layout.visible.width, height: layout.visible.height)
-                    .offset(x: layout.visible.minX, y: layout.visible.minY)
-                    .allowsHitTesting(false)
-            }
+            let tab = tasks.isEmpty ? layout.visible : layout.grip
+            edge.outline(radius: 10).fill(CalmVisualStyle.windowFill(scheme))
+                .frame(width: tab.width, height: tab.height)
+                .calmOpacity(layout.expanded ? 0 : 1, reduced: model.motionReduced)
+                .offset(x: tab.minX, y: tab.minY)
+                .allowsHitTesting(false)
             toolbar
                 .frame(width: layout.toolbar.width, height: layout.toolbar.height)
                 .modifier(StripSourceBounds(task: nil, visible: layout.expanded || tasks.isEmpty))
@@ -51,6 +50,10 @@ struct EdgeStrip: View {
                 .allowsHitTesting(layout.expanded || tasks.isEmpty)
                 .accessibilityHidden(!layout.expanded && !tasks.isEmpty)
                 .offset(x: layout.toolbar.minX, y: layout.toolbar.minY)
+            CapsuleGrip(model: model)
+                .frame(width: 28, height: 28)
+                .offset(x: layout.grip.midX - 14, y: layout.grip.midY - 14)
+                .animation(motion, value: layout.expanded)
         }
         .frame(width: layout.size.width, height: layout.size.height, alignment: .topLeading)
         .coordinateSpace(name: "compactStrip")
@@ -95,30 +98,16 @@ struct EdgeStrip: View {
     private var toolbar: some View {
         ZStack {
             ZStack {
-                grip.position(layout.toolCenter(nil))
-                CapsuleToolbarButton(model: model, tool: .library).position(layout.toolCenter(.library))
+                CapsuleToolbarButton(model: model, tool: .windows).position(layout.toolCenter(.windows))
                 CapsuleToolbarButton(model: model, tool: .chat).position(layout.toolCenter(.chat))
                 CapsuleToolbarButton(model: model, tool: .settings).position(layout.toolCenter(.settings))
             }
-            .opacity(layout.expanded ? 1 : 0)
+            .calmOpacity(layout.expanded ? 1 : 0, reduced: model.motionReduced)
             .allowsHitTesting(layout.expanded)
             .accessibilityHidden(!layout.expanded)
             CapsuleToolbarButton(model: model, tool: .add).position(layout.toolCenter(.add))
         }
         .frame(width: EdgeStripLayout.barWidth, height: 28, alignment: .leading)
         .background { WindowDragArea(allowsWindowDrag: false, moveDock: model.onEdgeMove) }
-    }
-
-    private var grip: some View {
-        ZStack {
-            Capsule().fill(.secondary.opacity(gripHovered ? 0.85 : 0.45))
-                .frame(width: 16, height: 3)
-                .animation(motion, value: gripHovered)
-                .opacity(model.showsRequestProgress ? 0 : 1)
-            WindowDragArea(allowsWindowDrag: false, moveDock: model.onEdgeMove)
-                .onHover { gripHovered = $0 }
-                .help(model.userText("拖动到屏幕边缘", "Drag to a screen edge"))
-            RequestProgress(model: model)
-        }.frame(width: 28, height: 28)
     }
 }

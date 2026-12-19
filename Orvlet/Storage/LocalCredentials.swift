@@ -133,6 +133,14 @@ nonisolated enum SecretStore {
     static let store = LocalCredentials(
         directory: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Orvlet/Private", isDirectory: true))
+    static var serviceCredentials: LocalCredentials {
+        #if DEBUG
+        if let path = ProcessInfo.processInfo.environment["ORVLET_CHECK_STATE"] {
+            return LocalCredentials(directory: URL(fileURLWithPath: path).appendingPathComponent("Services"))
+        }
+        #endif
+        return store
+    }
     static func load(_ account: String) async throws -> String {
         try Task.checkCancellation()
         let value = try store.load(account)

@@ -232,6 +232,7 @@ struct TaskDragAppearance {
     let detachLabel: String
     let closeLabel: String
     let trashLabel: String
+    let fartherLabel: String
     let protected: Bool
     let reducedMotion: Bool
 }
@@ -258,6 +259,7 @@ extension AppModel {
             trashLabel: InstalledProject.ids.contains(capsuleOwner(id))
                 ? userText("无法移入回收站", "Can’t move to Trash")
                 : userText("松开以移入回收站", "Release to move to Trash"),
+            fartherLabel: userText("再往外拖一点", "Drag farther out"),
             protected: isFavoriteCard(capsuleOwner(id)),
             reducedMotion: motionReduced)
     }
@@ -279,8 +281,14 @@ struct TaskDragSourceMarker: NSViewRepresentable {
 }
 
 private final class TaskDragPreviewState: ObservableObject {
-    @Published var intent: CardModifierAction?
-    var outside: Bool { intent != nil }
+    enum Hint: Equatable {
+        case hidden, farther, release(CardModifierAction)
+    }
+    @Published var hint: Hint = .hidden
+    var intent: CardModifierAction? {
+        guard case let .release(action) = hint else { return nil }
+        return action
+    }
 }
 
 private struct TaskDragPreview: View {
@@ -288,10 +296,11 @@ private struct TaskDragPreview: View {
     let image: NSImage?
     @ObservedObject var state: TaskDragPreviewState
     private var hint: (label: String, symbol: String) {
-        switch state.intent {
-        case .trash: (appearance.trashLabel, "trash")
-        case .close: (appearance.closeLabel, "xmark.circle")
-        case .standard, nil: (appearance.detachLabel, "macwindow.badge.plus")
+        switch state.hint {
+        case .farther: (appearance.fartherLabel, "hand.draw")
+        case .release(.trash): (appearance.trashLabel, "trash")
+        case .release(.close): (appearance.closeLabel, "xmark.circle")
+        case .release(.standard), .hidden: (appearance.detachLabel, "macwindow.badge.plus")
         }
     }
     var body: some View {
@@ -313,7 +322,7 @@ private struct TaskDragPreview: View {
                 .font(.system(size: 10, weight: .medium)).padding(.horizontal, 7).padding(.vertical, 3)
                 .fixedSize().background(.regularMaterial, in: Capsule())
                 .offset(y: 23)
-                .calmOpacity(state.outside ? 1 : 0, reduced: appearance.reducedMotion || !state.outside)
+                .calmOpacity(state.hint == .hidden ? 0 : 1, reduced: appearance.reducedMotion || state.hint == .hidden)
         }
     }
 }
@@ -371,7 +380,7 @@ private final class PeelPreviewView: NSView {
         fill.setFill()
         path.fill()
         NSGraphicsContext.restoreGraphicsState()
-        NSColor(appearanceStyle.accent).withAlphaComponent(state.outside ? 0.48 : 0.14).setStroke()
+        NSColor(appearanceStyle.accent).withAlphaComponent(state.intent != nil ? 0.48 : 0.14).setStroke()
         path.lineWidth = 0.65
         path.lineJoinStyle = .round
         path.stroke()
@@ -471,7 +480,7 @@ struct CardCommands: View {
         let label = usageVisible.wrappedValue ? model.userText("收起使用方法", "Hide instructions") :
             model.userText("使用方法", "How to use")
         return Action(id: label) {
-            withAnimation(CalmMotion.response(reduced: model.motionReduced)) { usageVisible.wrappedValue.toggle() }
+            usageVisible.wrappedValue.toggle()
         }
     }
 
@@ -601,7 +610,8 @@ struct WindowDragArea: NSViewRepresentable {
         private(set) var dragPreviewPanel: NSPanel?
         private var activeDrop: TaskDropHandler?
         private var activePreview: TaskDragAppearance?
-        private(set) var outsideDropArmed = false
+        private var lastDragPoint: NSPoint?
+        var outsideDropArmed: Bool { previewState.intent != nil }
         var closeArmed: Bool { previewState.intent == .close }
         private var previewState = TaskDragPreviewState()
         private weak var compactSource: TaskDragSourceMarker.Marker?
@@ -654,7 +664,8 @@ struct WindowDragArea: NSViewRepresentable {
                 if let source = compactSource, edgeDrag == nil || edgeDrag?.direction == .along {
                     dragPosition?(source.convert(event.locationInWindow, from: nil))
                 }
-                updateIntent(isOutsideDrop(event) ? CardModifierAction(event.modifierFlags) : nil)
+                lastDragPoint = point
+                updateHint(dropHint(at: point, flags: event.modifierFlags))
                 let sorting = edgeDrag?.direction == .along
                 positionPreview(at: NSPoint(x: previewHome.x + (sorting && edgeDrag?.edge.vertical == true ? 0 : dx),
                                             y: previewHome.y + (sorting && edgeDrag?.edge.vertical == false ? 0 : dy)))
@@ -674,38 +685,40 @@ struct WindowDragArea: NSViewRepresentable {
             }
             window.setFrameOrigin(NSPoint(x: startOrigin.x + dx, y: startOrigin.y + dy))
         }
-        private func updateIntent(_ requested: CardModifierAction?) {
-            outsideDropArmed = requested != nil
-            // Releasing the modifiers on a title cancels closing without detaching the card.
-            let intent = onOutsideDrop == nil && requested == .standard ? nil :
-                requested?.resolved(protected: activePreview?.protected == true)
-            guard previewState.intent != intent else { return }
-            previewState.intent = intent
+        private func updateHint(_ hint: TaskDragPreviewState.Hint) {
+            guard previewState.hint != hint else { return }
+            previewState.hint = hint
             dragPreviewPanel?.contentView?.needsDisplay = true
         }
         override func flagsChanged(with event: NSEvent) {
-            if startPoint != nil, didDrag, edgeDrag != nil {
-                updateIntent(isOutsideDrop(event) ? CardModifierAction(event.modifierFlags) : nil)
-            } else if startPoint != nil, outsideDropArmed {
-                updateIntent(CardModifierAction(event.modifierFlags))
+            // A keyboard event can report (0, 0) while the pointer is still outside.
+            if activeDrop != nil, let point = lastDragPoint {
+                updateHint(dropHint(at: point, flags: event.modifierFlags))
             }
             super.flagsChanged(with: event)
         }
-        func isOutsideDrop(_ event: NSEvent) -> Bool {
-            guard let window else { return false }
-            let point = window.convertPoint(toScreen: event.locationInWindow)
-            if let edgeDrag, let startPoint {
-                guard edgeDrag.opens(NSPoint(x: point.x - startPoint.x, y: point.y - startPoint.y)) else { return false }
-                // Only detaching accepts a short pull. Closing or trashing still requires leaving the window.
-                if CardModifierAction(event.modifierFlags) == .standard { return true }
+        private func dropHint(at point: NSPoint, flags: NSEvent.ModifierFlags) -> TaskDragPreviewState.Hint {
+            guard let window, let startPoint else { return .hidden }
+            let action = CardModifierAction(flags)
+            if let edgeDrag, !edgeDrag.opens(NSPoint(x: point.x - startPoint.x, y: point.y - startPoint.y)) {
+                return .hidden
             }
-            return !window.frame.insetBy(dx: -28, dy: -28).contains(point)
+            // Only detaching from a docked row accepts a short pull.
+            if window.frame.insetBy(dx: -28, dy: -28).contains(point) {
+                if edgeDrag != nil && action == .standard { return .release(.standard) }
+                return edgeDrag != nil || !window.frame.contains(point) ? .farther : .hidden
+            }
+            // Releasing the modifiers on a title cancels closing without detaching the card.
+            if onOutsideDrop == nil && action == .standard { return .hidden }
+            return .release(action.resolved(protected: activePreview?.protected == true))
         }
         override func mouseUp(with event: NSEvent) {
             guard startPoint != nil else { return }
             defer { didDrag = false }
             let release = didDrag ? window?.convertPoint(toScreen: event.locationInWindow) : nil
-            let outside = didDrag && activeDrop != nil && isOutsideDrop(event)
+            if activeDrop != nil, let release {
+                updateHint(dropHint(at: release, flags: event.modifierFlags))
+            }
             startPoint = nil
             pressed(false)
             setDragCursor(.arrow)
@@ -720,8 +733,7 @@ struct WindowDragArea: NSViewRepresentable {
                 owner.finishCapsuleDrag(at: release)
             }
             if didDrag, activeDrop != nil {
-                updateIntent(outside ? CardModifierAction(event.modifierFlags) : nil)
-                let drop = enabled && previewState.outside ? window?.convertPoint(toScreen: event.locationInWindow) : nil
+                let drop = enabled && outsideDropArmed ? release : nil
                 if enabled, drop == nil, edgeDrag == nil || edgeDrag?.direction == .along, let source = compactSource,
                    source.reorder?(source.convert(event.locationInWindow, from: nil)) == true {
                     clearPreview()
@@ -833,7 +845,7 @@ struct WindowDragArea: NSViewRepresentable {
                 let visible = screen.visibleFrame
                 let marginX = CalmVisualStyle.rowWidth / 2 + 4
                 let marginY = CalmVisualStyle.rowHeight / 2 + 4
-                let hintHeight: CGFloat = previewState.outside ? 23 : 0
+                let hintHeight: CGFloat = previewState.hint == .hidden ? 0 : 23
                 card.x = min(max(card.x, visible.minX + marginX), visible.maxX - marginX)
                 card.y = min(max(card.y, visible.minY + marginY + hintHeight), visible.maxY - marginY)
                 origin.x = min(max(card.x - content.bounds.midX, visible.minX), visible.maxX - content.bounds.width)
@@ -852,7 +864,7 @@ struct WindowDragArea: NSViewRepresentable {
                 action?(intent, drop)
                 return
             }
-            updateIntent(nil)
+            updateHint(.hidden)
             guard let panel = dragPreviewPanel else {
                 dragging(false)
                 return
@@ -876,7 +888,8 @@ struct WindowDragArea: NSViewRepresentable {
             dragPreviewPanel = nil
             activeDrop = nil
             activePreview = nil
-            updateIntent(nil)
+            lastDragPoint = nil
+            updateHint(.hidden)
             if wasDragging { dragging(false) }
         }
         private func cancelDockMove() {

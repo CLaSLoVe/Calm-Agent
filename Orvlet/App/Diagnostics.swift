@@ -5,6 +5,13 @@ enum Diagnostics {
     static var file: URL?
     static var started = Date()
     static var storage = UserDefaults.standard
+    private static let eventsKey = "diagnostics.v1"
+    static var events: [[String: Any]] {
+        storage.array(forKey: eventsKey) as? [[String: Any]] ?? []
+    }
+    static func clearLogs() {
+        storage.removeObject(forKey: eventsKey)
+    }
     #if DEBUG
         static var benchmarkEvents: [[String: Any]]? = nil
     #endif
@@ -43,9 +50,9 @@ enum Diagnostics {
             var entry = fields.filter { allowed.contains($0.key) }
             entry["event"] = event
             entry["date"] = ISO8601DateFormatter().string(from: Date())
-            var entries = storage.array(forKey: "diagnostics.v1") as? [[String: Any]] ?? []
+            var entries = events
             entries.append(entry)
-            storage.set(Array(entries.suffix(600)), forKey: "diagnostics.v1")
+            storage.set(Array(entries.suffix(600)), forKey: eventsKey)
             return
         }
         guard let file else { return }
@@ -77,7 +84,7 @@ enum Diagnostics {
         JSONText.encode([
             "toolQuality": ToolQuality.read(storage).summary,
             "version": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "",
-            "events": storage.array(forKey: "diagnostics.v1") ?? [],
+            "events": events,
         ])
     }
     static func begin(_ path: String) {

@@ -29,10 +29,9 @@ struct SettingsView: View {
     enum Detail: String {
         case permissions = "Features & Permissions"
         case privacy = "Privacy policy"
-        case usage = "Token usage"
+        case usage = "Model usage"
     }
     @State private var detail: Detail?
-    @State private var notice = ""
     @State private var modelNotice = ""
     @State private var promptNotice = ""
     @State private var mainResult = ""
@@ -49,11 +48,14 @@ struct SettingsView: View {
     @Environment(\.colorScheme) private var systemScheme
     private var scheme: ColorScheme { draft.appearance.scheme ?? systemScheme }
     var body: some View {
-        if showDailySetup {
-            DailyPermissionSetup(model: model) { showDailySetup = false }
-        } else {
-            settingsBody
-        }
+        ZStack {
+            if showDailySetup {
+                DailyPermissionSetup(model: model) { showDailySetup = false }
+                    .transition(.opacity)
+            } else {
+                settingsBody.transition(.opacity)
+            }
+        }.animation(CalmMotion.animation(reduced: model.motionReduced), value: showDailySetup)
     }
     private var settingsBody: some View {
         VStack(spacing: 0) {
@@ -68,6 +70,7 @@ struct SettingsView: View {
                 }
                 Spacer()
             }.font(.system(size: 19, weight: .medium, design: .rounded))
+                .animation(CalmMotion.animation(reduced: model.motionReduced), value: detail)
                 .frame(height: 32).padding(.horizontal, 28).padding(.vertical, 15)
             SettingsTabBar(selection: Binding(get: { selectedTab }, set: { detail = nil; selectedTab = $0 }), accent: draft.theme.color, reducedMotion: model.motionReduced)
                 .padding(.horizontal, 25).padding(.bottom, 16)
@@ -84,14 +87,8 @@ struct SettingsView: View {
             .environment(\.calmReducedMotion, model.motionReduced)
             .environment(\.colorScheme, scheme)
             .preferredColorScheme(draft.appearance.scheme)
-            .onChange(of: draft.capsuleMode) { _, _ in persistPreferences() }
-            .onChange(of: draft.compactLayout) { _, _ in persistPreferences() }
-            .onChange(of: draft.compactTaskLimit) { _, _ in persistPreferences() }
             .onChange(of: model.settings.appearance) { _, value in draft.appearance = value }
             .onChange(of: model.settings.theme) { _, value in draft.theme = value }
-            .onChange(of: model.settings.capsuleMode) { _, value in draft.capsuleMode = value }
-            .onChange(of: model.settings.compactLayout) { _, value in draft.compactLayout = value }
-            .onChange(of: model.settings.compactTaskLimit) { _, value in draft.compactTaskLimit = value }
             .onAppear {
                 if model.showPermissionsOnOpen { detail = .permissions; model.showPermissionsOnOpen = false }
                 model.settingsTabRequested = nil
@@ -104,10 +101,7 @@ struct SettingsView: View {
                 }
             }
             .onChange(of: selectedTab) { old, _ in
-                if old == 0 {
-                    model.stopReminderPreview()
-                    notice = ""
-                }
+                if old == 0 { model.stopReminderPreview() }
             }
             .onDisappear {
                 if let modifierMonitor { NSEvent.removeMonitor(modifierMonitor) }
@@ -199,10 +193,8 @@ struct SettingsView: View {
     }
     func persistPreferences() {
         let shortcutChanged = model.settings.shortcut != draft.shortcut
-        model.setCompactLayout(draft.compactLayout)
-        model.setCompactTaskLimit(draft.compactTaskLimit)
         model.settings.applyPreferences(from: draft)
-        if !model.isLiveTest { model.settings.save() }
+        model.savePreferences()
         if shortcutChanged { model.onShortcutChanged?() }
         model.refreshHover()
     }
@@ -226,7 +218,6 @@ struct SettingsView: View {
         return VStack(alignment: .leading, spacing: 0) {
             Button {
                 if open && section == .sounds { model.stopReminderPreview() }
-                if section == .advanced { notice = "" }
                 withAnimation(motion) {
                     if open { expanded.remove(section) } else { expanded.insert(section) }
                 }
@@ -249,7 +240,7 @@ struct SettingsView: View {
                         .padding(.leading, 30).padding(.vertical, 12)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
-                        .background(RevealExpandedControls())
+                        .background(RevealExpandedControls(reduced: model.motionReduced))
                         .transition(.opacity)
                 }
             }.clipped()
@@ -313,15 +304,7 @@ struct SettingsView: View {
                 preferenceToggle("Resume playback", value: $draft.resumePlaybackOnLaunch)
             }
             Divider()
-            HStack {
-                Button("Copy diagnostics") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(Diagnostics.supportSummary(), forType: .string)
-                    notice = "Copied"
-                }
-                .accessibilityIdentifier("settings-copy-diagnostics")
-                Text(notice).font(.system(size: 11)).foregroundStyle(.secondary)
-            }
+            DiagnosticLogControls()
         }.controlSize(.small)
     }
 
@@ -379,44 +362,7 @@ struct SettingsView: View {
                 }.frame(width: 226)
             }
             Divider()
-            HStack {
-                Text("Capsule mode")
-                Spacer()
-                Picker("Capsule mode", selection: $draft.capsuleMode) {
-                    ForEach(CapsuleMode.allCases, id: \.self) { Text($0.title).tag($0) }
-                }.labelsHidden().pickerStyle(.segmented).frame(width: 226)
-                    .accessibilityIdentifier("capsule-mode")
-            }
-            HStack {
-                if draft.capsuleMode == .floating {
-                    Text("Layout")
-                    Spacer()
-                    Picker("Layout", selection: $draft.compactLayout) {
-                        ForEach(CompactLayout.allCases, id: \.self) { Text($0.title).tag($0) }
-                    }.labelsHidden().pickerStyle(.segmented).frame(width: 226)
-                } else {
-                    Text("Edge")
-                    Spacer()
-                    Picker("Edge", selection: Binding(get: { model.edgeParking.edge }, set: model.setCapsuleEdge)) {
-                        ForEach(CapsuleEdge.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) }
-                    }.labelsHidden().pickerStyle(.segmented).frame(width: 226)
-                        .accessibilityIdentifier("capsule-edge")
-                }
-            }
-            HStack {
-                Text("Visible tasks").frame(width: 116, alignment: .leading)
-                Slider(
-                    value: Binding(
-                        get: { Double(draft.compactTaskLimit) },
-                        set: { draft.compactTaskLimit = Int($0.rounded()) }),
-                    in: Double(
-                        AppSettings.compactTaskLimits.lowerBound)...Double(AppSettings.compactTaskLimits.upperBound),
-                    step: 1
-                ).accessibilityLabel("Visible tasks")
-                    .accessibilityValue("\(draft.compactTaskLimit)")
-                Text("\(draft.compactTaskLimit)").font(.system(size: 11)).monospacedDigit()
-                    .frame(width: 36, alignment: .trailing)
-            }
+            CapsulePreferences(model: model)
             HStack {
                 Text("Idle opacity").frame(width: 116, alignment: .leading)
                 Slider(value: $draft.inactiveStackOpacity, in: 0.1...1, step: 0.05).accessibilityLabel(
@@ -427,10 +373,12 @@ struct SettingsView: View {
             if !model.taskOrder.isEmpty {
                 Button("Use automatic order") { model.resetTaskOrder() }.font(.system(size: 11))
             }
-            if draft.capsuleMode == .floating {
-                preferenceToggle("Expand on hover", value: $draft.expandOnHover)
+            if !model.docked {
+                preferenceToggle("Expand on hover", value: $draft.expandOnHover).transition(.opacity)
             }
         }
+        .animation(CalmMotion.layout(reduced: model.motionReduced), value: model.docked)
+        .animation(CalmMotion.response(reduced: model.motionReduced), value: draft.theme)
     }
     var intelligence: some View {
         VStack(spacing: 18) {
@@ -697,7 +645,7 @@ struct SettingsView: View {
                 let result = try ModelProfileRecovery.restore(snapshot, into: draft, store: SecretStore.store)
                 draft.applyModels(from: result.settings)
                 model.settings.applyModels(from: result.settings)
-                model.settings.save()
+                model.savePreferences()
                 savedKeyAccounts = result.savedAccounts
                 mainKey = ""
                 mainResult = ""
@@ -736,7 +684,7 @@ struct SettingsView: View {
             }
             try persistKeyEdits()
             model.settings.applyModels(from: draft)
-            if !model.isLiveTest { model.settings.save() }
+            if !model.isLiveTest { model.savePreferences() }
             modelNotice = "Saved"
             model.checkStartupReadiness()
         } catch { modelNotice = error.localizedDescription }
@@ -803,6 +751,39 @@ struct SettingsView: View {
     }
 }
 
+private struct DiagnosticLogControls: View {
+    @Environment(\.calmReducedMotion) private var reducedMotion
+    @State private var confirming = false
+    @State private var notice = ""
+
+    var body: some View {
+        HStack {
+            if confirming {
+                Text("Clear diagnostic logs?")
+                Spacer()
+                Button("Cancel") { confirming = false }
+                    .accessibilityIdentifier("settings-cancel-clear-logs")
+                Button("Clear", role: .destructive) {
+                    Diagnostics.clearLogs()
+                    notice = "Logs cleared"
+                    confirming = false
+                }.accessibilityIdentifier("settings-confirm-clear-logs")
+            } else {
+                Button("Copy diagnostics") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(Diagnostics.supportSummary(), forType: .string)
+                    notice = "Copied"
+                }.accessibilityIdentifier("settings-copy-diagnostics")
+                Button("Clear logs…") {
+                    if Diagnostics.events.isEmpty { notice = "No logs to clear" }
+                    else { notice = ""; confirming = true }
+                }.accessibilityIdentifier("settings-clear-logs")
+                Text(notice).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+        }.animation(CalmMotion.animation(reduced: reducedMotion), value: confirming)
+    }
+}
+
 private struct ReminderTonePicker: NSViewRepresentable {
     let label: String
     let persistence: ReminderPersistence
@@ -848,27 +829,45 @@ private struct ReminderTonePicker: NSViewRepresentable {
 }
 
 private struct RevealExpandedControls: NSViewRepresentable {
+    let reduced: Bool
+
     final class Anchor: NSView {
+        var reduced = false
+        private let motion = CalmMotionDriver()
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
-        private var reveal: Task<Void,Never>?
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            reveal?.cancel()
+            motion.cancel()
             guard window != nil else { return }
-            reveal = Task { @MainActor [weak self] in
-                for _ in 0..<30 {
-                    try? await Task.sleep(for:.milliseconds(16))
-                    guard !Task.isCancelled, let self, self.window != nil else { return }
-                    guard let scroll = self.enclosingScrollView, let document = scroll.documentView,
-                          !self.bounds.isEmpty else { continue }
-                    let target = self.convert(self.bounds,to:document)
-                    guard document.bounds.contains(target) else { continue }
-                    if scroll.documentVisibleRect.contains(target) { return }
-                    document.scrollToVisible(target.insetBy(dx:0,dy:-8))
+            DispatchQueue.main.async { [weak self] in self?.reveal() }
+        }
+
+        private func reveal() {
+            guard let window, let scroll = enclosingScrollView else { return }
+            let clip = scroll.contentView
+            let start = clip.bounds
+            var last = start.origin.y
+            motion.run(duration: reduced ? 0 : CalmMotion.expand, window: window) { [weak self, weak scroll] t in
+                guard let self, self.window != nil, let scroll else { return }
+                // If the user scrolls, give control back immediately.
+                guard abs(clip.bounds.minY - last) < 1 else { self.motion.cancel(); return }
+                let target = self.convert(self.bounds, to: clip).insetBy(dx: 0, dy: -8)
+                let delta = target.height > start.height ? target.minY - start.minY : max(0, target.maxY - start.maxY)
+                let origin = clip.constrainBoundsRect(start.offsetBy(dx: 0, dy: delta * t)).origin
+                if clip.bounds.origin != origin {
+                    clip.scroll(to: origin)
+                    scroll.reflectScrolledClipView(clip)
                 }
+                last = clip.bounds.minY
             }
         }
     }
-    func makeNSView(context: Context) -> Anchor { Anchor() }
-    func updateNSView(_ view: Anchor, context: Context) {}
+
+    func makeNSView(context: Context) -> Anchor {
+        let view = Anchor()
+        view.reduced = reduced
+        return view
+    }
+    func updateNSView(_ view: Anchor, context: Context) { view.reduced = reduced }
 }

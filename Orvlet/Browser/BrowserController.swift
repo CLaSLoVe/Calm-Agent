@@ -653,6 +653,19 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         guard !disposed, generation == navigationGeneration else { throw CancellationError() }
         if !state.isEmpty { updateState(state) }
     }
+    // Checking transport progress doesn't require enumerating or indexing page controls.
+    func playbackState() async throws -> [String: Any] {
+        guard systemPage == nil, currentURL != nil else { return try await observe() }
+        try Task.checkCancellation()
+        guard !disposed else { throw CancellationError() }
+        let generation = navigationGeneration
+        let state = try await evaluate("window.__orvlet?.state?.()") as? [String: Any]
+        try Task.checkCancellation()
+        guard !disposed, generation == navigationGeneration else { throw CancellationError() }
+        if let state { return state }
+        // A navigation can reach the player before the document-end script runs.
+        return try await observe()
+    }
     func observe(query: String? = nil) async throws -> [String: Any] {
         guard !disposed else { throw CancellationError() }
         try Task.checkCancellation()

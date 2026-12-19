@@ -91,9 +91,9 @@ struct AppSettings: Codable {
         "Default to \(preferredInterfaceLanguage) for generated interface text. Honor the user's explicit language requests, preserve names and data, and keep existing labels when editing unrelated behavior. Respond in the user's language unless they request another language."
     }
     var taskStartPolicy = TaskStartPolicy.taskFirst
-    var capsuleMode = CapsuleMode.floating
+    var capsuleMode = CapsuleMode.edge
     var compactLayout = CompactLayout.vertical
-    var compactTaskLimit = 3
+    var compactTaskLimit = 5
     static let compactTaskLimits = 1...6
     var inactiveStackOpacity = 0.55
     var blockAds = true
@@ -171,23 +171,28 @@ struct AppSettings: Codable {
         resumePlaybackOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .resumePlaybackOnLaunch) ?? false
         ensureProfiles()
     }
-    static func load() -> AppSettings {
-        guard let data = UserDefaults.standard.data(forKey: "modelSettings"),
-            let settings = try? JSONDecoder().decode(Self.self, from: data)
-        else { return Self() }
+    static let permissionsReviewed = "permissions.daily.reviewed.v1"
+    static func load(from defaults: UserDefaults = .standard) -> AppSettings {
+        if let data = defaults.data(forKey: "modelSettings") {
+            return (try? JSONDecoder().decode(Self.self, from: data)) ?? Self()
+        }
+        // Previous versions could complete setup without ever writing a preferences file.
+        var settings = Self()
+        if defaults.bool(forKey: permissionsReviewed) {
+            settings.capsuleMode = .floating
+            settings.compactTaskLimit = 3
+        }
         return settings
     }
-    func save() {
-        if let data = try? JSONEncoder().encode(self) { UserDefaults.standard.set(data, forKey: "modelSettings") }
+    func save(to defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(self) { defaults.set(data, forKey: "modelSettings") }
     }
 }
 extension AppSettings {
     mutating func applyPreferences(from draft: AppSettings) {
         commandSuggestionRowCount = draft.commandSuggestionRowCount
         shortcut = draft.shortcut
-        capsuleMode = draft.capsuleMode
-        compactLayout = draft.compactLayout
-        compactTaskLimit = draft.compactTaskLimit
+        // Capsule controls update the live model directly, including during first-run setup.
         theme = draft.theme
         appearance = draft.appearance
         alarmSound = draft.alarmSound

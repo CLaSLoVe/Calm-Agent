@@ -14,6 +14,8 @@ enum WindowDragCheck {
         model.persistHistory = false
         model.settings.autoAdapt = false
         model.settings.reduceMotion = true
+        // This gesture moves the floating shell. EdgeStripCheck covers docking.
+        model.settings.capsuleMode = .floating
         model.settings.compactLayout = .vertical
         model.settings.appearance = .light
         model.settings.commandBarLanguage = .english
@@ -51,19 +53,28 @@ enum WindowDragCheck {
         panel.orderBack(nil)
         try await Task.sleep(for: .milliseconds(200))
         host.layoutSubtreeIfNeeded()
+        try FloatingTaskWindowsCheck.hover(panel,true)
+        try await Task.sleep(for:.milliseconds(100))
+        host.layoutSubtreeIfNeeded()
         try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-window-drag-light.png")
         func hit(_ x: CGFloat, _ y: CGFloat) -> NSView? {
             let local = NSPoint(x: x, y: host.isFlipped ? y : host.bounds.height - y)
             return host.hitTest(host.convert(local, to: host.superview))
         }
+        let rail = model.shellLayout.localCompact, strip = model.floatingStrip
+        guard strip.count == 2 else { throw AppError.message("Expected two floating task rows") }
+        let first = strip.row(0), second = strip.row(1)
+        let above = rail.minY / 2
         let blankPoints: [(String, CGFloat, CGFloat)] = [
             ("music left margin", 7, 100), ("music right margin", 320, 100),
             ("title and artist gap", 180, 94), ("below artist", 180, 116),
             ("between timestamps", 165, 145), ("above transport", 165, 162),
             ("transport left gap", 90, 190), ("transport right gap", 240, 190),
-            ("below transport", 165, 212), ("rail above tasks", 396, 65),
-            ("rail left margin", 331, 190), ("rail right margin", 461, 190),
-            ("between task rows", 396, 210), ("below task rows", 396, 249),
+            ("below transport", 165, 212), ("rail above tasks", rail.midX, above),
+            ("rail left margin", rail.minX + first.minX / 2, rail.minY + first.midY),
+            ("rail right margin", rail.maxX - first.minX / 2, rail.minY + first.midY),
+            ("between task rows", rail.midX, rail.minY + (first.maxY + second.minY) / 2),
+            ("below task rows", rail.midX, rail.minY + (second.maxY + strip.toolbar.minY) / 2),
         ]
         for (name, x, y) in blankPoints {
             let view = hit(x, y)
@@ -72,9 +83,9 @@ enum WindowDragCheck {
                 "Window dragging owns " + name, &checks)
         }
         // Dispatch only to the offscreen test view. No system mouse or focus events.
-        guard let drag = hit(396, 65) as? WindowDragArea.DragView else { throw AppError.message("Missing rail drag") }
+        guard let drag = hit(rail.midX, above) as? WindowDragArea.DragView else { throw AppError.message("Missing rail drag") }
         let origin = panel.frame.origin
-        let start = host.convert(NSPoint(x: 396, y: host.isFlipped ? 65 : host.bounds.height - 65), to: nil)
+        let start = host.convert(NSPoint(x: rail.midX, y: host.isFlipped ? above : host.bounds.height - above), to: nil)
         func event(_ type: NSEvent.EventType, _ location: NSPoint) -> NSEvent {
             NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: 0,
                 windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
@@ -103,8 +114,7 @@ enum WindowDragCheck {
             try StateMachineCheck.require(hit(x, y) != nil && !(hit(x, y) is WindowDragArea.DragView),
                 "Music \(name) keeps its own hit region", &checks)
         }
-        let rail = model.shellLayout.localCompact
-        let row = hit(rail.minX + 60, rail.minY + 50) as? WindowDragArea.DragView
+        let row = hit(rail.minX + first.midX, rail.minY + first.midY) as? WindowDragArea.DragView
         try StateMachineCheck.require(row?.onOutsideDrop != nil && row?.identifier?.rawValue == task.id.uuidString,
             "Task row keeps task dragging separate from window movement", &checks)
         model.settings.appearance = .dark

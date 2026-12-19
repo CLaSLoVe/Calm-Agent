@@ -72,6 +72,13 @@ class Handler(BaseHTTPRequestHandler):
    data=b'<html><body><main><h1>Public article</h1><a href="/site-memory/login">Sign in</a></main></body></html>';kind='text/html'
   elif self.path.startswith('/slow-image'):
    time.sleep(3);data=b'';kind='image/png'
+  elif self.path == '/session-player':
+   data=HTML.replace('src="/tone.wav"','preload="auto" src="/silence.wav"').encode();kind='text/html'
+  elif self.path == '/silence.wav':
+   buf=io.BytesIO()
+   with wave.open(buf,'wb') as f:
+    f.setparams((1,2,22050,0,'NONE','not compressed'));f.writeframes(bytes(22050*2*20))
+   data=buf.getvalue();kind='audio/wav'
   elif self.path.startswith(('/tone.wav','/short-tone.wav')):
    buf=io.BytesIO()
    with wave.open(buf,'wb') as f:
@@ -125,6 +132,20 @@ class Handler(BaseHTTPRequestHandler):
    self.send_response(202);self.send_header('Location','/conversion/status');self.send_header('Retry-After','0')
    self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
   request=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+  if self.path == '/card-provider/v1/chat/completions':
+   account={'Bearer fixture-personal':'personal','Bearer fixture-saved':'saved'}.get(self.headers.get('Authorization'))
+   if not account or 'fixture-' in json.dumps(request) or request['model'] != 'gpt-6.2-sol':
+    self.send_error(401);return
+   turns=sum(m['role']=='user' for m in request['messages'])
+   reply=f'{account} turn {turns}'
+   if request.get('stream'):
+    event={'choices':[{'delta':{'content':reply},'finish_reason':'stop'}]}
+    self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
+    self.wfile.write(('data: '+json.dumps(event)+'\n\ndata: [DONE]\n\n').encode());return
+   response={'choices':[{'message':{'role':'assistant','content':reply},'finish_reason':'stop'}]}
+   data=json.dumps(response).encode()
+   self.send_response(200);self.send_header('Content-Type','application/json')
+   self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
   if self.path == '/local-tools':
    method=request['method']
    if method!='initialize' and (self.headers.get('Mcp-Session-Id')!='fixture' or self.headers.get('MCP-Protocol-Version')!='2025-06-18'):
@@ -154,6 +175,9 @@ class Handler(BaseHTTPRequestHandler):
    event={'choices':[{'delta':{'content':'complete'},'finish_reason':'stop'}]}
    try:
     self.wfile.write(('data: '+json.dumps(event)+'\n\n').encode());self.wfile.flush()
+    if request.get('stream_options',{}).get('include_usage'):
+     tail={'choices':[],'usage':{'prompt_tokens':800,'completion_tokens':100,'prompt_tokens_details':{'cached_tokens':400}}}
+     self.wfile.write(('data: '+json.dumps(tail)+'\n\ndata: [DONE]\n\n').encode());return
     for _ in range(40):
      self.wfile.write(b': heartbeat\n\n');self.wfile.flush();time.sleep(0.05)
    except (BrokenPipeError,ConnectionResetError): pass

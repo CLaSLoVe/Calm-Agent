@@ -5,7 +5,7 @@ import WebKit
 enum CardAppProbe {
     // WebKit suspends animation frames in an unordered or occluded window even
     // with inactiveSchedulingPolicy = .none. Keep the real frame clock running
-    // for timed observations without displaying or activating a window.
+    // for animations and frame-scheduled updates after any gesture.
     private final class AnimationPanel: NSPanel {
         override var occlusionState: NSWindow.OcclusionState { [.visible] }
         override var canBecomeKey: Bool { false }
@@ -15,7 +15,7 @@ enum CardAppProbe {
     private static func mount(_ web: WKWebView, checks: [CardProgram.Check]) -> NSPanel {
         let style: NSWindow.StyleMask = [.borderless, .nonactivatingPanel]
         let panel: NSPanel
-        if checks.contains(where: { $0.waitForChange != nil }) {
+        if !checks.isEmpty {
             let left = NSScreen.screens.map { $0.frame.minX }.min() ?? 0
             let rect = CGRect(origin: CGPoint(x: left - web.bounds.width - 1, y: 0), size: web.bounds.size)
             panel = AnimationPanel(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
@@ -237,6 +237,7 @@ enum CardAppProbe {
                             interactions: Set<String> = []) async throws
         -> (patch: [String:String], observation: [String:Any], verification:Verification) {
         guard let app = surface.markup.program else { throw failure("Choose a programmable card.") }
+        try validatePlan(steps, mode:mode)
         let fixture: [String:String]
         if mode == .edit {
             fixture = surface.state
@@ -265,7 +266,8 @@ enum CardAppProbe {
         let panel = mode == .verify && !steps.isEmpty ? mount(web, checks: steps) : nil
         defer { session.invalidate(); panel?.contentView = nil; panel?.close() }
         do {
-            return try await DecisionLimit.run(seconds: 8 + Double(steps.count)) {
+            let seconds = steps.reduce(8.0) { $0 + max(1.0, $1.waitForChange ?? 0.0) }
+            return try await DecisionLimit.run(seconds:seconds) {
                 session.load(surface.markup, state: fixture)
                 while !session.ready {
                     if let issue = session.issue { throw failure(issue,session.issueKind) }
@@ -299,9 +301,15 @@ enum CardAppProbe {
                     let outcome: Outcome
                     do {
                         outcome = try await perform(check, on:web, session:session, mode:mode, surface:surface, label:"Step \(index + 1)")
-                    } catch var error as ToolArgumentError {
-                        error.checkStep = index + 1
-                        throw error
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        var issue = error as? ToolArgumentError ?? failure(
+                            session.issue ?? "WebKit could not complete this step. Inspect its selectors and script.",
+                            session.issue == nil ? .interaction : session.issueKind, reason:"step_execution")
+                        issue.checkStep = index + 1
+                        ToolExecutionScope.current?.cardDraft?.recordFailure(at:index, step:check, reason:issue.reasonCode)
+                        throw issue
                     }
                     if mode == .verify {
                         if !required.isEmpty { try await session.observeSignals() }
@@ -335,7 +343,7 @@ enum CardAppProbe {
                         }
                     case .host: activatedHost = true
                     case .display: displayedContent = true
-                    case .field: break
+                    case .field, .controlLabel: break
                     }
                 }
                 if mode == .edit && !steps.isEmpty {
@@ -359,8 +367,11 @@ enum CardAppProbe {
                             : "No interaction check has goal \(id). Set this ID on the step that triggers the effect."
                         throw failure("\(issue) Verify a changed saved value, text, pixels or completed copy on that step. Keep the other checks.",.coverage)
                     }
-                    guard copyControls.isSubset(of:testedCopies) else {
-                        throw failure("Verify each copy control and requested clipboard format with a real click, copiedType and copied or copiedFrom.",.clipboard)
+                    let untested = copyControls.subtracting(testedCopies)
+                    if !untested.isEmpty {
+                        try await verifyCopyLabels(untested, on:web, session:session, surface:surface)
+                        testedCopies.formUnion(untested)
+                        verifiedFormats.insert(.text)
                     }
                     let host = controls.contains { $0["kind"] as? String == "host" }
                     let local = controls.contains { control in
@@ -444,48 +455,210 @@ enum CardAppProbe {
         }
     }
 
-    private enum Outcome { case display, local(Bool), copy(Bool), host(Bool), field }
+    private enum Outcome { case display, controlLabel, local(Bool), copy(Bool), host(Bool), field }
 
     private struct Activation {
         let action: String
         let fields: [String:String]
     }
 
-    private static func perform(_ step: CardProgram.Check, on web: WKWebView, session: CardAppSession,
-                                mode: Mode, surface: TaskSurface, label: String) async throws -> Outcome {
-        if let selector = step.resultSelector {
-            guard !selector.isEmpty, step.text?.isEmpty == false || step.visual == true,
-                  step.visibleText == nil, step.visibleResource == nil, step.waitForChange == nil else {
-                throw failure("\(label) use resultSelector with text or visual on an interaction.")
+    // Run after the authored sequence so a copy handler's feedback cannot
+    // change a later authored step. Only test declared, visible text copies.
+    private static func verifyCopyLabels(_ missing: Set<String>, on web:WKWebView, session:CardAppSession,
+                                         surface:TaskSurface) async throws {
+        let controls = try await web.callAsyncJavaScript("""
+            const pending=new Set(missing), bindings=window.copyBindings();
+            return Array.from(document.querySelectorAll('[data-copy]')).flatMap((el,i)=>{
+              const id=bindings.get(el);
+              if (!pending.has(id)) return [];
+              const readable=cardVisible(el) && !el.closest(':disabled,[aria-disabled=true],[inert],[data-private]') &&
+                (el.dataset.copyType ?? 'text/plain')==='text/plain' && el.innerText?.trim() &&
+                el.innerText===el.dataset.copy;
+              return [[id,readable ? window.cardSelector(el) : '',String(i+1)]];
+            });
+            """,arguments:["missing":Array(missing)],in:nil,contentWorld:world) as? [[String]] ?? []
+        let positions = controls.compactMap { $0.count == 3 && $0[1].isEmpty ? $0[2] : nil }
+        let target = positions.isEmpty ? "A copy control changed or disappeared. Test it while visible." :
+            "Untested [data-copy] positions in DOM order (1-based): " + positions.prefix(12).joined(separator:", ") + "."
+        let incomplete = failure("\(target) Use copied with exact content or copiedFrom with one visible value before clicking. Include copiedType for non-text formats.",.clipboard,reason:"copy_unverified")
+        guard controls.count == missing.count, positions.isEmpty else { throw incomplete }
+        for pair in controls {
+            try Task.checkCancellation()
+            guard pair.count == 3 else { throw incomplete }
+            let step = CardProgram.Check(selector:pair[1],copiedFrom:pair[1])
+            guard case .copy(true) = try await perform(step,on:web,session:session,mode:.verify,surface:surface,label:"Copy control"),
+                  session.copyControl == pair[0] else { throw incomplete }
+        }
+    }
+
+    // Validate the entire sequence before the first gesture. Report independent
+    // mistakes together so they do not consume one revision per step.
+    private static func validatePlan(_ steps:[CardProgram.Check], mode:Mode) throws {
+        var first: ToolArgumentError?
+        var issues = [String]()
+        for (index,step) in steps.enumerated() {
+            do { try validate(step, mode:mode) }
+            catch var issue as ToolArgumentError {
+                if first == nil {
+                    issue.checkStep = index + 1
+                    first = issue
+                    ToolExecutionScope.current?.cardDraft?.recordFailure(at:index, step:step, reason:issue.reasonCode)
+                }
+                issues.append("Step \(index+1) \(issue.issue)")
             }
         }
-        // Capture the independent reference before the click. The handler must not
-        // be able to replace the expected result with the text it just copied.
+        if let first {
+            throw ToolArgumentError(path:first.path, issue:issues.joined(separator:" "), checkFailure:first.checkFailure,
+                                    checkStep:first.checkStep, reasonCode:first.reasonCode)
+        }
+    }
+
+    private static func validate(_ step:CardProgram.Check, mode:Mode) throws {
+        let display = step.visibleText != nil || step.visibleResource != nil
+        let timed = step.waitForChange != nil
+        let drag = step.toX != nil || step.toY != nil
+        let host = step.action != nil || step.submitted != nil || step.sampleProgress != nil
+        let copying = step.copied != nil || step.copiedFrom != nil
+        guard !step.selector.isEmpty else {
+            throw failure("needs a CSS selector.",.layout,reason:"invalid_selector")
+        }
+        if let selector = step.resultSelector {
+            guard !selector.isEmpty, step.text != nil || step.visual == true, !display, !timed else {
+                throw failure("pair resultSelector with text or visual:true on the triggering step. For passive observation put the output in selector.",.coverage,reason:"result_contract")
+            }
+        }
+        if step.text == "" && step.resultSelector == nil && !timed {
+            throw failure("to check cleared text, select the output with resultSelector.",.coverage,reason:"empty_result")
+        }
         guard step.copiedAs == nil || step.copiedFrom != nil else {
-            throw failure("\(label) copiedAs requires a separate copiedFrom result.",.clipboard)
+            throw failure("copiedAs requires a copiedFrom selector.",.clipboard,reason:"copy_reference")
+        }
+        guard step.copiedType == nil || copying else {
+            throw failure("a typed copy needs copied or copiedFrom.",.clipboard,reason:"copy_contract")
+        }
+        if display || timed {
+            guard mode == .verify, step.value == nil, !host, step.key == nil, !copying, step.download == nil,
+                  step.sampleFile == nil, !drag else {
+                throw failure("observation does not click. Put the gesture in a separate step.",.coverage,reason:"observation_contract")
+            }
+            if display {
+                guard (step.visibleText == nil) != (step.visibleResource == nil), !timed,
+                      step.visual != true, step.expect == nil, step.text == nil else {
+                    throw failure("use visibleText or visibleResource alone for displayed content. Assert new text with text on the gesture.",.coverage,reason:"display_contract")
+                }
+            } else if let seconds = step.waitForChange, !(0.1...5).contains(seconds) {
+                throw failure("supply a waitForChange duration of 0.1–5 seconds.",.coverage,reason:"observation_contract")
+            }
+            return
+        }
+        guard [step.value != nil,step.key != nil,drag].filter({ $0 }).count <= 1 else {
+            throw failure("use separate steps to fill, press a key or drag.",reason:"gesture_conflict")
         }
         if let file = step.sampleFile {
-            guard mode == .verify, !file.isEmpty, file != ".", file != "..", !file.contains("/"), !file.utf8.contains(0), step.value != nil,
-                  step.visibleText == nil, step.visibleResource == nil, step.waitForChange == nil,
-                  step.copied == nil, step.copiedFrom == nil, step.download == nil,
-                  step.action == nil, step.submitted == nil, step.sampleProgress == nil else {
-                throw failure("\(label) use sampleFile only in checks with a fictional filename and value")
+            guard mode == .verify, !file.isEmpty, file != ".", file != "..", !file.contains("/"), !file.utf8.contains(0),
+                  step.value != nil, !copying, step.download == nil, !host else {
+                throw failure("use sampleFile with a fictional filename and value on the import control.",reason:"sample_contract")
             }
         }
+        if copying {
+            guard mode == .verify, step.copied == nil || step.copiedFrom == nil, step.download == nil,
+                  step.value == nil, !host, !drag else {
+                throw failure("use one copy reference, copied or copiedFrom, on a dedicated activation.",.clipboard,reason:"copy_contract")
+            }
+        }
+        if step.download != nil {
+            guard mode == .verify, step.key == nil, step.value == nil, !drag, !host else {
+                throw failure("test a file download with a separate click.",.download,reason:"download_contract")
+            }
+        }
+        if host {
+            guard step.value == nil, !drag, (step.action == nil && step.submitted == nil) || mode == .verify else {
+                throw failure("use a click or a key for host dispatch in app.checks.",reason:"action_contract")
+            }
+            if let sample = step.sampleProgress, sample.isEmpty || sample.count > 1024 || step.text?.isEmpty != false {
+                throw failure("use sampleProgress with a fictional progress message and assert new text.",reason:"progress_contract")
+            }
+        }
+    }
+
+    // Only this read-only phase can be retried. A handler may cause a real
+    // dispatch, so never re-enter it while waiting for an effect.
+    private static func awaitControl(_ step:CardProgram.Check, on web:WKWebView, session:CardAppSession) async throws {
+        let arguments:[String:Any] = ["selector":step.selector,"px":step.x ?? 0.5,"py":step.y ?? 0.5]
+        let deadline = ContinuousClock.now + .seconds(1)
+        while true {
+            try Task.checkCancellation()
+            let result = try await web.callAsyncJavaScript(locate + "\nreturn true;",arguments:arguments,in:nil,contentWorld:world)
+            if result as? Bool == true { return }
+            guard let problem = result as? [String:String], let reason = problem["reason"], let issue = problem["issue"] else {
+                throw failure("Could not inspect the control.",.layout,reason:"target_unavailable")
+            }
+            if reason == "invalid_selector" || ContinuousClock.now >= deadline {
+                throw failure(issue,.layout,reason:reason)
+            }
+            try await Task.sleep(for:.milliseconds(45))
+            if let issue = session.issue { throw failure(issue,session.issueKind) }
+        }
+    }
+
+    // Match a rendered value, never a placeholder or a list of unselected options.
+    // An absent or private node is distinct from a visible, empty result.
+    private static let renderedValue = """
+    function renderedValue(el) {
+      if (!cardVisible(el) || el.matches('input[type=password],input[type=file]')) return null;
+      if (el.matches('input,textarea')) return el.value.trim();
+      if (el.matches('select')) return Array.from(el.selectedOptions,option=>option.label).join('\\n').trim();
+      if (el instanceof SVGElement) {
+        const walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT);
+        let value='';
+        while (walker.nextNode()) {
+          const node=walker.currentNode;
+          if (cardVisible(node.parentElement) && !node.parentElement.closest('title,desc,defs')) value+=node.data;
+        }
+        return value.trim();
+      }
+      return el.innerText?.trim() ?? null;
+    }
+    """
+
+    private static func scopedText(_ web: WKWebView, selector:String) async throws -> String? {
+        let result = try await web.callAsyncJavaScript(renderedValue + """
+            let nodes;
+            try { nodes=document.querySelectorAll(selector); } catch { return false }
+            if (nodes.length!==1) return null;
+            return renderedValue(nodes[0])?.slice(0,64000) ?? null;
+            """, arguments:["selector":selector],in:nil,contentWorld:world)
+        if result is Bool {
+            throw failure("Use a valid CSS selector for the output.",.layout,reason:"invalid_result_selector")
+        }
+        return result as? String
+    }
+
+    private static func perform(_ step: CardProgram.Check, on web: WKWebView, session: CardAppSession,
+                                mode: Mode, surface: TaskSurface, label: String) async throws -> Outcome {
+        if mode == .verify && step.visibleText == nil && step.visibleResource == nil && step.waitForChange == nil {
+            try await awaitControl(step,on:web,session:session)
+        }
+        // Capture the reference before activation. A click may replace the label.
         var clipboardReference = step.copied
         if let selector = step.copiedFrom {
-            guard mode == .verify, step.copied == nil, step.visibleText == nil, step.visibleResource == nil,
-                  step.waitForChange == nil, step.download == nil, step.value == nil, step.key == nil,
-                  step.action == nil, step.submitted == nil, step.toX == nil, step.toY == nil else {
-                throw failure("\(label) use copiedFrom alone on a copy button.",.clipboard)
-            }
             let result = try await web.callAsyncJavaScript("""
                 let nodes;
                 try { nodes = document.querySelectorAll(selector) } catch { return null }
                 if (nodes.length !== 1) return null;
                 const el = nodes[0], r = el.getBoundingClientRect();
-                if (el.closest('[data-copy],button,[role=button]') || el.querySelector('[data-copy]') ||
-                    !cardVisible(el) || !r.width || !r.height) return null;
+                if (!cardVisible(el) || !r.width || !r.height || el.querySelector('[data-copy]')) return null;
+                const controls='[data-copy],button,[role=button]', button=el.closest(controls);
+                if (button) {
+                  // Compare only the label a user sees BEFORE activation.
+                  // The control's markup would include the payload itself.
+                  if (!plain || (format && format!=='text') || el.closest('[data-private]') ||
+                      el.querySelector('[data-private],input,textarea,select') ||
+                      Array.from(el.querySelectorAll('*')).some(n=>n.textContent.trim() && !cardVisible(n))) return null;
+                  try { if (document.querySelector(trigger)?.closest(controls)!==button) return null }
+                  catch { return null }
+                  return el.innerText?.trim() ? el.innerText : null;
+                }
                 if (el.matches('input[type=password]') || el.querySelector('input[type=password]')) return null;
                 const field=el.matches('textarea,input,select');
                 if (format === 'source') return el.currentSrc || el.src || null;
@@ -498,103 +671,123 @@ enum CardAppProbe {
                 const text=selection.toString();selection.removeAllRanges();
                 if(prior)selection.addRange(prior);
                 return text;
-                """,arguments:["selector":selector,"format":step.copiedAs?.rawValue ?? ""],in:nil,contentWorld:world)
+                """,arguments:["selector":selector,"format":step.copiedAs?.rawValue ?? "",
+                               "trigger":step.selector,"plain":(step.copiedType ?? .text) == .text],in:nil,contentWorld:world)
             guard let value = result as? String, !value.isEmpty, value.utf8.count <= CardProgram.storageBudget else {
-                throw failure("\(label) copiedFrom must select one visible, nonempty output separate from the copy control.",.clipboard)
+                throw failure("\(label) copiedFrom needs one visible nonempty result. Use the clicked control's rendered text for plain labels, a separate output for markup or images, or copied for a literal.",.clipboard,reason:"copy_reference")
             }
             clipboardReference = value
         }
         if step.visibleText != nil || step.visibleResource != nil {
-            guard mode == .verify, (step.visibleText == nil) != (step.visibleResource == nil),
-                  step.value == nil, step.action == nil, step.waitForChange == nil, step.visual == nil,
-                  step.key == nil, step.expect == nil, step.text == nil, step.copied == nil, step.download == nil,
-                  step.submitted == nil, step.sampleProgress == nil, step.x == nil, step.y == nil,
-                  step.toX == nil, step.toY == nil else {
-                throw failure("\(label) verify visible content separately from any interaction.")
-            }
             let resource = step.visibleResource.flatMap { surface.markup.program?.resources?[$0] }
             let text = step.visibleText?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
             guard !text.isEmpty || resource != nil else { throw failure("\(label) needs a bound resource or visible text.") }
-            let seen = try await web.callAsyncJavaScript("""
-                const el = document.querySelector(selector);
-                if (!el || el.closest('button,a,input,textarea,select,[role=button],[data-action]')) return false;
-                if (source) {
-                  if (el instanceof HTMLImageElement) {
-                    try { await el.decode() } catch { return false }
-                    if (!el.naturalWidth || !el.naturalHeight || el.currentSrc !== source) return false;
-                  } else if (el instanceof HTMLMediaElement) {
-                    if (el.currentSrc !== source || el.readyState < 2) return false;
-                  } else {
-                    if (!getComputedStyle(el).backgroundImage.includes(source)) return false;
-                    const probe = new Image(); probe.src=source;
-                    try { await probe.decode() } catch { return false }
-                  }
-                } else if (el.innerText?.trim() !== text) return false;
-                if (!cardVisible(el)) return false;
-                const r=el.getBoundingClientRect();
-                const left=Math.max(0,r.left), right=Math.min(innerWidth,r.right);
-                const top=Math.max(0,r.top), bottom=Math.min(innerHeight,r.bottom);
-                if (!(left<right && top<bottom)) return false;
-                const target=document.elementFromPoint((left+right)/2,(top+bottom)/2);
-                return target === el || el.contains(target);
-                """, arguments:["selector":step.selector,"text":text,"source":resource?.dataURL ?? ""],
-                in:nil,contentWorld:world)
-            guard seen as? Bool == true else { throw failure("\(label) could not verify visible content at the requested selector.") }
-            return .display
-        }
-        if let seconds = step.waitForChange {
-            guard mode == .verify, (0.1...5).contains(seconds), step.value == nil, step.action == nil,
-                  step.key == nil, step.expect == nil, step.text == nil, step.copied == nil, step.download == nil, step.submitted == nil,
-                  step.sampleProgress == nil, step.toX == nil, step.toY == nil else {
-                throw failure("\(label) use a separate verification step to observe autonomous change.")
+            let deadline = ContinuousClock.now + .seconds(1)
+            var seen:String?
+            repeat {
+                try Task.checkCancellation()
+                seen = try await web.callAsyncJavaScript(renderedValue + """
+                    let el;
+                    try { el = document.querySelector(selector); } catch { return 'invalid_selector'; }
+                    if (!el) return 'missing_selector';
+                    const control = el.closest('button,a,input,textarea,select,[role=button],[data-action]');
+                    if (source) {
+                      if (el instanceof HTMLImageElement) {
+                        try { await el.decode() } catch { return false }
+                        if (!el.naturalWidth || !el.naturalHeight || el.currentSrc !== source) return false;
+                      } else if (el instanceof HTMLMediaElement) {
+                        if (el.currentSrc !== source || el.readyState < 2) return false;
+                      } else {
+                        if (!getComputedStyle(el).backgroundImage.includes(source)) return false;
+                        const probe = new Image(); probe.src=source;
+                        try { await probe.decode() } catch { return false }
+                      }
+                    } else if (renderedValue(el) !== text) return 'text_mismatch';
+                    if (!cardVisible(el)) return 'hidden_target';
+                    const r=el.getBoundingClientRect();
+                    const left=Math.max(0,r.left), right=Math.min(innerWidth,r.right);
+                    const top=Math.max(0,r.top), bottom=Math.min(innerHeight,r.bottom);
+                    if (!(left<right && top<bottom)) return 'offscreen_target';
+                    const target=document.elementFromPoint((left+right)/2,(top+bottom)/2);
+                    if (target !== el && !el.contains(target)) return 'covered_target';
+                    return control ? 'control' : 'content';
+                    """, arguments:["selector":step.selector,"text":text,"source":resource?.dataURL ?? ""],
+                    in:nil,contentWorld:world) as? String
+                if seen == "content" || seen == "control" || seen == "invalid_selector" { break }
+                try await Task.sleep(for:.milliseconds(45))
+                if let issue = session.issue { throw failure(issue,session.issueKind) }
+            } while ContinuousClock.now < deadline
+            switch seen {
+            case "content": return .display
+            // A label can be checked alongside a real click. It never proves an action or a passive display.
+            case "control": return .controlLabel
+            case "text_mismatch": throw failure("\(label) the selected element's trimmed text did not equal visibleText.",.result,reason:seen)
+            case "invalid_selector", "missing_selector", "hidden_target", "offscreen_target", "covered_target":
+                throw failure("\(label) could not reach the selected content (\(seen ?? "")).",.layout,reason:seen)
+            default: throw failure("\(label) could not verify the bound visible resource.",.result,reason:"resource_mismatch")
             }
+        }
+        let initial = session.state
+        let expected = step.expect ?? [:]
+        let text = step.text
+        if let seconds = step.waitForChange {
             let bounds = try await web.callAsyncJavaScript("""
-                const node = document.querySelector(selector);
+                let node;
+                try { node=document.querySelector(selector) } catch { return null }
                 if (!cardVisible(node)) return null;
+                node.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
                 const r = node.getBoundingClientRect();
                 return [r.left,r.top,r.width,r.height];
                 """,arguments:["selector":step.selector],in:nil,contentWorld:world) as? [Double]
-            guard let bounds, bounds.count == 4 else { throw failure("\(label) observation target is not visible.") }
+            guard let bounds, bounds.count == 4 else { throw failure("\(label) observation target is not visible.",.layout,reason:"observation_target") }
             let config = WKSnapshotConfiguration()
             config.rect = CGRect(x:bounds[0],y:bounds[1],width:bounds[2],height:bounds[3]).intersection(web.bounds).integral
-            guard !config.rect.isEmpty, let prior = try await web.takeSnapshot(configuration:config).tiffRepresentation else {
-                throw failure("\(label) could not capture the target.")
+            guard !config.rect.isEmpty else { throw failure("\(label) observation target is out of view.",.layout,reason:"offscreen_target") }
+            let visual = step.visual == true || (text == nil && expected.isEmpty)
+            let before = text == nil ? nil : try await scopedText(web,selector:step.selector)
+            let prior = visual ? try await web.takeSnapshot(configuration:config).tiffRepresentation : nil
+            if visual && prior == nil {
+                throw failure("\(label) could not capture the target.",.layout,reason:"observation_target")
             }
             let deadline = ContinuousClock.now + .seconds(seconds)
             repeat {
                 try await Task.sleep(for:.milliseconds(100))
                 if let issue = session.issue { throw failure(issue,session.issueKind) }
-                if let current = try await web.takeSnapshot(configuration:config).tiffRepresentation, current != prior { return .local(true) }
+                guard expected.allSatisfy({ session.state[$0.key] == $0.value }) else { continue }
+                if let text, try await scopedText(web,selector:step.selector) != text { continue }
+                if let prior {
+                    if let current = try await web.takeSnapshot(configuration:config).tiffRepresentation, current != prior { return .local(true) }
+                } else if before != text || expected.contains(where:{ initial[$0.key] != $0.value }) {
+                    return .local(true)
+                }
             } while ContinuousClock.now < deadline
+            if text != nil || !expected.isEmpty {
+                throw failure("\(label) no transition to the requested result within \(seconds) seconds. Check the prior state, timer and exact output.",.result,reason:"transition_missing")
+            }
             throw failure("\(label) rendered an area that stayed unchanged for \(seconds) seconds. Check when the animation starts and which region updates", .noVisualChange)
         }
-        let initial = session.state
-        let expected = step.expect ?? [:]
-        let text = step.text.flatMap { $0.isEmpty ? nil : $0 }
-        let priorText = text == nil ? "" : try await visibleText(web, result:step.resultSelector)
-        func matches(_ output: String, _ expected: String) -> Bool {
-            step.resultSelector == nil ? output.contains(expected) : output == expected
+        // A second result can legitimately repeat text already shown elsewhere.
+        // A scoped output still needs an exact match, never a substring.
+        func matches() async throws -> Int {
+            guard let text else { return 0 }
+            if let selector = step.resultSelector {
+                return try await scopedText(web,selector:selector) == text ? 1 : 0
+            }
+            return try await visibleText(web).ranges(of:text).count
         }
+        let priorMatches = try await matches()
         if step.visual == true {
             _ = try await web.callAsyncJavaScript("""
                 document.querySelector(selector)?.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
                 """, arguments:["selector":step.selector], in:nil, contentWorld:world)
         }
-        let priorImage = step.visual == true ? try await snapshot(web, result:step.resultSelector) : nil
+        let picker = step.sampleFile == nil ? nil : step.selector
+        let priorImage = step.visual == true ? try await snapshot(web, result:step.resultSelector, excludingPicker:picker) : nil
         let format = step.copiedType ?? .text
-        guard step.copiedType == nil || clipboardReference != nil else {
-            throw failure("A typed copy needs copied or copiedFrom.",.clipboard)
-        }
         let expectedBytes:Data?
         do { expectedBytes = try clipboardReference.map { try format.decode($0) } }
-        catch { throw failure("The reference does not match copiedType.",.clipboard) }
+        catch { throw failure("The reference does not match copiedType.",.clipboard,reason:"copy_format") }
         session.beginFileProbe()
-        if step.download != nil {
-            guard mode == .verify, step.key == nil, step.value == nil, step.toX == nil, step.toY == nil,
-                  step.copied == nil, step.action == nil, step.submitted == nil else {
-                throw failure("\(label) test a file download with a separate click.")
-            }
-        }
         let arguments: [String:Any] = [
             "importing":step.sampleFile != nil,
             "probeStep":session.probeStep,"selector":step.selector, "px":step.x ?? 0.5, "py":step.y ?? 0.5,
@@ -612,6 +805,8 @@ enum CardAppProbe {
         if mode == .verify, let points=result as? [Double], session.isolated {
             try await drag(web,points:points)
             interaction="local"
+        } else if let problem = result as? [String:String], let reason = problem["reason"], let issue = problem["issue"] {
+            throw failure("\(label) " + issue,.layout,reason:reason)
         } else if let name=result as? String {
             interaction=name
         } else { throw failure("\(label) could not interact with this control") }
@@ -621,7 +816,6 @@ enum CardAppProbe {
             throw failure("\(label) " + interaction,.layout)
         }
         let requiresAction = step.action != nil || step.submitted != nil
-        if requiresAction && mode != .verify { throw failure("\(label) can check dispatch only in app.checks.") }
         if kind == "import", let name = step.sampleFile, let value = step.value {
             // Exercise the visible control, including a custom button that opens a hidden input.
             try session.prepareSample(name:name,value:value)
@@ -671,7 +865,7 @@ enum CardAppProbe {
         if let sample = step.sampleProgress {
             guard let operation = mode == .verify ? activated.first?.action : bound,
                   mode != .edit, kind == "host", surface.markup.program?.live == true,
-                  !sample.isEmpty, sample.count <= 1024, let text, !matches(priorText, text),
+                  !sample.isEmpty, sample.count <= 1024, text != nil, priorMatches == 0,
                   surface.actions.contains(where: { $0.id == operation && $0.workflow?.streamsText == true })
             else { throw failure("Use sampleProgress on a live text workflow button and assert new visible text.") }
             let run = UUID().uuidString
@@ -684,17 +878,22 @@ enum CardAppProbe {
         while true {
             try await Task.sleep(for: .milliseconds(45))
             if let issue = session.issue { throw failure("\(label) \(issue)",session.issueKind) }
+            let currentMatches = try await matches()
             let error: String
+            var reason: String?
             if kind == "import" && session.pendingSample != nil {
                 error = "did not request the sample through the picker or paste button"
             } else if !expected.allSatisfy({ session.state[$0.key] == $0.value }) {
                 error = "did not produce the expected saved values"
-            } else if let text, !matches(try await visibleText(web, result:step.resultSelector),text) {
+                reason = "state_mismatch"
+            } else if text != nil && currentMatches == 0 {
                 error = step.resultSelector == nil ? "did not display the expected text" :
                     "did not display the exact result at \(step.resultSelector ?? ""). Check that output after this interaction."
+                reason = "text_mismatch"
             } else if let expectedBytes, session.clipboardReceipt?.bytes != expectedBytes || session.clipboardReceipt?.format != format {
                 error = session.clipboardReceipt == nil ? "did not copy anything" : "copied a different value or format"
-            } else if let priorImage, try await snapshot(web, result:step.resultSelector) == priorImage {
+                reason = session.clipboardReceipt == nil ? "copy_missing" : "copy_mismatch"
+            } else if let priorImage, try await snapshot(web, result:step.resultSelector, excludingPicker:picker) == priorImage {
                 error = "did not visibly change " + (step.resultSelector ?? "the rendered card")
             } else if kind == "download" && session.exported == nil {
                 error = "did not generate a local file from this control"
@@ -707,45 +906,60 @@ enum CardAppProbe {
             } else if clipboardReference != nil {
                 throw failure("\(label) must target the copy control directly.",.clipboard)
             } else {
-                // The chooser itself changes pixels when it shows the selected name.
-                let changed = (priorImage != nil && step.sampleFile == nil) || expected.contains { initial[$0.key] != $0.value } ||
-                    text.map { !matches(priorText,$0) } == true
+                // A whole-card snapshot includes the chosen filename. Only an
+                // independently measured output proves that a file was used.
+                let visualChange = priorImage != nil && (picker == nil || step.resultSelector != nil)
+                let changed = visualChange || expected.contains { initial[$0.key] != $0.value } || currentMatches > priorMatches
+                if mode == .verify && !changed && kind != "field" && (text != nil || !expected.isEmpty) {
+                    // The expected text may already be visible when a delayed
+                    // update starts. Poll the result, never replay the action.
+                    if text != nil && step.resultSelector == nil && ContinuousClock.now < deadline { continue }
+                    throw failure("\(label) already matched before this action. Target the changed output with resultSelector and exact text, assert a changed saved value with expect, or use a separate setup step. Keep required goals.",.coverage,reason:"unchanged_result")
+                }
                 if kind == "host" {
-                    if !changed && (text != nil || !expected.isEmpty) {
-                        throw failure("\(label) only matched the state before dispatch. Assert a new result or check the binding alone.")
-                    }
                     return .host(changed)
                 }
                 if kind == "field" && !changed { return .field }
-                if mode == .verify && !changed && (text != nil || !expected.isEmpty || step.visual == true) {
-                    throw failure("\(label) only matched the prior result. Verify a change from this action, or use it as setup without an assertion.",.coverage)
+                if !changed && picker != nil && priorImage != nil {
+                    throw failure("\(label) set resultSelector to the output changed by the import. The picker itself displays a filename.",.coverage,reason:"picker_only")
                 }
                 return .local(changed)
             }
             if ContinuousClock.now >= deadline {
                 let kind:CardCheckFailure = clipboardReference != nil ? .clipboard : step.download != nil ? .download : .result
-                throw failure("\(label) \(error)",kind)
+                throw failure("\(label) \(error)",kind,reason:reason)
             }
         }
     }
 
-    private static func failure(_ issue: String, _ kind:CardCheckFailure = .interaction) -> ToolArgumentError {
-        ToolArgumentError(path: "$.app.checks", issue: issue, checkFailure:kind)
+    private static func failure(_ issue: String, _ kind:CardCheckFailure = .interaction, reason:String? = nil) -> ToolArgumentError {
+        ToolArgumentError(path: "$.app.checks", issue: issue, checkFailure:kind, reasonCode:reason ?? kind.rawValue)
     }
 
     private static let world = WKContentWorld.world(name: "orvlet.observer")
 
     fileprivate static func snapshot(_ web: WKWebView, backing: NSColor? = nil,
                                      disclosure: WorkflowDisclosure? = nil, scheme: ColorScheme = .light,
-                                     result: String? = nil) async throws -> Data {
+                                     result: String? = nil, excludingPicker: String? = nil) async throws -> Data {
         var region: WKSnapshotConfiguration?
         if let result {
             let bounds = try await web.callAsyncJavaScript("""
                 const nodes = document.querySelectorAll(selector);
                 if(nodes.length !== 1 || !cardVisible(nodes[0])) return null;
                 const r = nodes[0].getBoundingClientRect();
+                if (picker) {
+                  const controls = [...document.querySelectorAll('input[type=file]'), document.querySelector(picker)];
+                  for (const control of controls) {
+                    if (!cardVisible(control)) continue;
+                    const b = control.getBoundingClientRect();
+                    if (b.left<r.right && r.left<b.right && b.top<r.bottom && r.top<b.bottom) return [];
+                  }
+                }
                 return [r.x, r.y, r.width, r.height];
-                """, arguments:["selector":result], in:nil, contentWorld:world) as? [Double]
+                """, arguments:["selector":result,"picker":excludingPicker ?? ""], in:nil, contentWorld:world) as? [Double]
+            if bounds?.isEmpty == true {
+                throw failure("Select a separate output region that does not include the file or paste control.",.coverage,reason:"picker_overlap")
+            }
             guard let bounds, bounds.count == 4 else { throw failure("Select one visible output for the visual check.") }
             let config = WKSnapshotConfiguration()
             config.rect = CGRect(x:bounds[0],y:bounds[1],width:bounds[2],height:bounds[3]).intersection(web.bounds).integral
@@ -774,15 +988,8 @@ enum CardAppProbe {
         return jpeg
     }
 
-    fileprivate static func visibleText(_ web: WKWebView, result:String? = nil) async throws -> String {
+    fileprivate static func visibleText(_ web: WKWebView) async throws -> String {
         let script = """
-        if(selector) {
-          const nodes=document.querySelectorAll(selector);
-          if(nodes.length!==1 || !cardVisible(nodes[0])) return '';
-          const el=nodes[0];
-          if(!el.getClientRects().length) return '';
-          return (el.matches('input:not([type=password]),textarea') ? el.value : el.innerText || '').trim().slice(0,64000);
-        }
         const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
         const text = [];
         while (walker.nextNode()) {
@@ -794,7 +1001,7 @@ enum CardAppProbe {
         }
         return text.join(' ').slice(0,64000);
         """
-        guard let text = try await web.callAsyncJavaScript(script, arguments: ["selector":result ?? ""], in: nil, contentWorld: world) as? String
+        guard let text = try await web.callAsyncJavaScript(script, arguments: [:], in: nil, contentWorld: world) as? String
         else { throw failure("Could not read the rendered app.") }
         return text
     }
@@ -802,7 +1009,9 @@ enum CardAppProbe {
     private static func inspect(_ web: WKWebView) async throws -> [[String:Any]] {
         let script = """
         const controls = [], downloads = window.downloadBindings(), copies = window.copyBindings();
-        for (const el of document.querySelectorAll('[data-download],a[download],button,input,textarea,select,canvas,[data-copy],[data-action],[tabindex],[contenteditable=true],[role=button],[role=slider],[role=switch],a[href],summary')) {
+        const actionable = '[data-download],a[download],button,input,textarea,select,canvas,[data-copy],[data-action],[contenteditable=true],[role=button],[role=slider],[role=switch],a[href],summary';
+        for (const el of document.querySelectorAll(actionable + ',[tabindex]')) {
+          if (window.cardObjects?.hasPortTabStop(el) && !el.matches(actionable)) continue;
           if (!cardVisible(el)) continue;
           const r = el.getBoundingClientRect();
           if (!r.width || !r.height) continue;
@@ -835,24 +1044,29 @@ enum CardAppProbe {
         return controls
     }
 
-    private static let interact = """
-    window.fileProbeStep = probeStep;
+    private static let locate = """
     let el;
-    try { el = document.querySelector(selector); } catch { return 'has an invalid selector'; }
-    if (!el) return 'cannot find the selected control';
-    const drag = toX !== null || toY !== null;
-    if (Number(value !== null)+Number(key !== null)+Number(drag)>1) return 'needs one interaction per step';
-    if ([px,py,toX,toY].some(v => v !== null && (!Number.isFinite(v) || v<0 || v>1))) return 'needs relative coordinates between 0 and 1';
+    try { el = document.querySelector(selector); }
+    catch { return {reason:'invalid_selector',issue:'has an invalid selector'}; }
+    if (!el) return {reason:'missing_selector',issue:'cannot find the selected control'};
     if (!cardVisible(el) ||
-        el.closest('[inert],[aria-disabled="true"]') || el.matches(':disabled')) return 'targets a hidden or disabled control';
+        el.closest('[inert],[aria-disabled="true"]') || el.matches(':disabled'))
+      return {reason:'hidden_target',issue:'targets a hidden or disabled control'};
     el.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
     const rect = el.getBoundingClientRect();
-    if (!rect.width || !rect.height) return 'targets an empty control';
+    if (!rect.width || !rect.height) return {reason:'empty_target',issue:'targets an empty control'};
     const point = (x,y) => ({clientX:rect.left+Math.min(rect.width-0.01,rect.width*x),
                               clientY:rect.top+Math.min(rect.height-0.01,rect.height*y)});
     const start = point(px,py);
     const target = document.elementFromPoint(start.clientX,start.clientY);
-    if (!target || !el.contains(target)) return 'targets a clipped or covered point';
+    if (!target || !el.contains(target)) return {reason:'covered_target',issue:'targets a clipped or covered point'};
+    """
+
+    private static let interact = locate + """
+
+    window.fileProbeStep = probeStep;
+    const drag = toX !== null || toY !== null;
+    if ([px,py,toX,toY].some(v => v !== null && (!Number.isFinite(v) || v<0 || v>1))) return 'needs relative coordinates between 0 and 1';
     if (importing && verifying) return 'import';
     const preview = target.closest('button[data-device-preview]');
     if (preview) return 'host:$preview.' + preview.dataset.devicePreview;

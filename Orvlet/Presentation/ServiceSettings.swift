@@ -22,13 +22,7 @@ extension SearchService {
 
         init(_ defaults:UserDefaults, credentials:LocalCredentials? = nil) {
             self.defaults = defaults
-            #if DEBUG
-            if let path = ProcessInfo.processInfo.environment["ORVLET_CHECK_STATE"] {
-                self.credentials = credentials ?? LocalCredentials(directory:URL(fileURLWithPath:path).appendingPathComponent("Services"))
-                return
-            }
-            #endif
-            self.credentials = credentials ?? SecretStore.store
+            self.credentials = credentials ?? SecretStore.serviceCredentials
         }
         func key(_ provider:Provider) throws -> String {
             guard provider.needsKey else { return "" }
