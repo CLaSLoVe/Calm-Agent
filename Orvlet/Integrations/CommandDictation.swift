@@ -73,6 +73,7 @@ final class CommandDictation: ObservableObject {
     func begin() {
         cancel()
         guard model.commandPanelVisible, !model.conversationHistoryVisible || model.conversationTaskID != nil else { return }
+        guard model.canSubmitWithModel() else { return }
         model.lastActionError = nil
         let id = generation
         change(.preparing)

@@ -3,19 +3,30 @@ import Combine
 import SwiftUI
 import WebKit
 
-struct CardTrashCountdown: Equatable {
+struct CardTrashRequest: Equatable {
     enum Presentation: Equatable {
         case row
         case attached(pinned: Bool, showingWeb: Bool)
         case floating
     }
+    enum Phase: Equatable {
+        case arriving
+        case undo(until: Date)
+        case confirm(interrupts: Bool, until: ContinuousClock.Instant)
+        case moving
+    }
     let owner: UUID
+    let title: String
     let requestID = UUID()
     let requested = Date()
     let presentation: Presentation
     let scope: String
-    // A reserved row is already undoable, but the clock starts only on arrival.
-    var deadline: Date?
+    var phase: Phase = .arriving
+
+    var deadline: Date? {
+        if case .undo(let date) = phase { return date }
+        return nil
+    }
 }
 
 struct LibraryItem: Identifiable {
@@ -171,7 +182,8 @@ extension AppModel {
         return userText("卡片可从回收站恢复。","You can restore the cards from Trash.")
     }
 
-    // Command, keyboard and drag paths have no surrounding confirmation view.
+    // Agent commands can include closed and multiple cards. Direct controls
+    // review their single bound target in the row that received the gesture.
     func authorizeTrash(_ ids:Set<UUID>, scope:String) async throws {
         let review = trashReview(ids)
         guard permitsCardDeletion(ids), review.scope == scope, ids.isDisjoint(with:InstalledProject.ids) else { throw CancellationError() }
@@ -205,11 +217,18 @@ extension AppModel {
         alert.messageText = userText("重命名卡片", "Rename Card")
         let field = NSTextField(string: item.title)
         field.frame.size = NSSize(width: 270, height: 24)
-        alert.accessoryView = field
         alert.addButton(withTitle: userText("保存", "Save"))
         alert.addButton(withTitle: userText("取消", "Cancel"))
-        alert.window.initialFirstResponder = field
-        if alert.runModal() == .alertFirstButtonReturn { renameLibraryCard(id, to: field.stringValue) }
+        let original = item.title
+        Task { [weak self, operationPrompts] in
+            guard let value = await operationPrompts.edit(.name(id), alert: alert, field: field),
+                  let self, let current = libraryItems.first(where: { $0.id == id && !$0.trashed }) else { return }
+            guard current.title == original else {
+                lastActionError = userText("名称已变更，请重新打开。", "The name changed. Open Rename again.")
+                return
+            }
+            renameLibraryCard(id, to: value)
+        }
     }
 
     func renameLibraryCard(_ id: UUID, to title: String) {
@@ -301,8 +320,9 @@ extension AppModel {
 
     func scheduleCardTrash(_ id: UUID, owner: UUID) {
         guard !InstalledProject.ids.contains(owner), pendingCardTrash[id] == nil, capsuleOwner(id) == owner,
-              permitsCardDeletion([owner]) else { return }
-        let presentation: CardTrashCountdown.Presentation
+              permitsCardDeletion([owner]), let target = listedTasks.first(where: { $0.id == owner && !$0.hidden })
+        else { return }
+        let presentation: CardTrashRequest.Presentation
         if detachedIDs.contains(id), floatingWindows.panel(for: id)?.isVisible == true {
             presentation = .floating
         } else if !collapsed && !taskShelfVisible && selectedSideTask?.id == id {
@@ -310,10 +330,11 @@ extension AppModel {
         } else if ambientTasks.contains(where: { $0.id == id }) || (taskShelfVisible && quickTasks.contains(where: { $0.id == id })) {
             presentation = .row
         } else { return }
-        let countdown = CardTrashCountdown(owner: owner, presentation: presentation, scope:trashReview([owner]).scope)
-        pendingCardTrash[id] = countdown
+        let title = libraryMetadata[owner]?.name ?? (target.kind == .timer ? target.timerSubject : target.title)
+        let request = CardTrashRequest(owner: owner, title: title, presentation: presentation, scope: trashReview([owner]).scope)
+        pendingCardTrash[id] = request
         let arrived: () -> Void = { [weak self] in
-            self?.startTrashCountdown(id, for: countdown)
+            self?.presentTrashRequest(id, request)
         }
         switch presentation {
         case .floating:
@@ -334,36 +355,72 @@ extension AppModel {
         }
     }
 
-    private func startTrashCountdown(_ id: UUID, for request: CardTrashCountdown) {
+    private func presentTrashRequest(_ id: UUID, _ request: CardTrashRequest) {
         guard pendingCardTrash[id] == request else { return }
+        let review = trashReview([request.owner])
+        guard review.scope == request.scope else { restorePendingCard(id, countdown: request); return }
         var active = request
-        active.deadline = Date().addingTimeInterval(3)
-        let countdown = active
-        pendingCardTrash[id] = countdown
-        let owner = countdown.owner
-        Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(3)) } catch { return }
-            guard let self, pendingCardTrash[id] == countdown else { return }
-            if capsuleOwner(id) == owner, listedTasks.contains(where: { $0.id == owner && !$0.hidden }),
-               (try? await authorizeTrash([owner],scope:countdown.scope)) != nil, pendingCardTrash[id] == countdown,
-               await trashLibraryCards([owner], offerUndo: false).contains(owner) {
-                pendingCardTrash[id] = nil
-                onResize?(windowSize)
+        let delay: Duration
+        if review.policy(preferences) == .direct {
+            delay = .seconds(3)
+            active.phase = .undo(until: Date().addingTimeInterval(3))
+        } else {
+            // Consent is explicit. Time passing can only cancel this request.
+            delay = .seconds(90)
+            active.phase = .confirm(interrupts: review.impact == .sensitive, until: .now + delay)
+        }
+        pendingCardTrash[id] = active
+        Task { [weak self, active] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self, pendingCardTrash[id] == active else { return }
+            if case .undo = active.phase {
+                await commitCardTrash(id, request: active)
             } else {
-                restorePendingCard(id, countdown: countdown)
+                restorePendingCard(id, countdown: active)
             }
         }
     }
 
-    func undoCardTrash(_ id: UUID, countdown: CardTrashCountdown) {
-        // A visible Undo can still carry the frame from before the clock started.
-        // Match the request, but use its current deadline and presentation.
-        guard let current = pendingCardTrash[id], current.requestID == countdown.requestID else { return }
-        if let deadline = current.deadline, Date() >= deadline { return }
+    func confirmCardTrash(_ id: UUID, request: CardTrashRequest) {
+        guard case .confirm = request.phase, pendingCardTrash[id] == request else { return }
+        Task { [weak self] in
+            await self?.commitCardTrash(id, request: request)
+        }
+    }
+
+    private func commitCardTrash(_ id: UUID, request: CardTrashRequest) async {
+        guard pendingCardTrash[id] == request else { return }
+        let owner = request.owner
+        let review = trashReview([owner])
+        let approved: Bool
+        switch request.phase {
+        case .undo: approved = review.policy(preferences) == .direct
+        case .confirm(_, let until): approved = ContinuousClock.now < until
+        case .arriving, .moving: return
+        }
+        guard approved, !Task.isCancelled, capsuleOwner(id) == owner, permitsCardDeletion([owner]),
+              listedTasks.contains(where: { $0.id == owner && !$0.hidden }), review.scope == request.scope
+        else { restorePendingCard(id, countdown: request); return }
+        // Consume the exact request before stopping work or suspending.
+        var moving = request
+        moving.phase = .moving
+        pendingCardTrash[id] = moving
+        if await trashLibraryCards([owner], offerUndo: false).contains(owner) {
+            if pendingCardTrash[id] == moving { pendingCardTrash[id] = nil }
+            onResize?(windowSize)
+        } else {
+            restorePendingCard(id, countdown: moving)
+        }
+    }
+
+    func undoCardTrash(_ id: UUID, countdown: CardTrashRequest) {
+        // A visible cancel control may be from the frame before the row arrived.
+        guard let current = pendingCardTrash[id], current.requestID == countdown.requestID,
+              current.phase != .moving else { return }
         restorePendingCard(id, countdown: current)
     }
 
-    private func restorePendingCard(_ id: UUID, countdown: CardTrashCountdown) {
+    private func restorePendingCard(_ id: UUID, countdown: CardTrashRequest) {
         guard pendingCardTrash[id] == countdown else { return }
         pendingCardTrash[id] = nil
         switch countdown.presentation {

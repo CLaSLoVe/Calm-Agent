@@ -333,12 +333,22 @@ enum DetailViewportCheck {
         }
         let beforeHandoff = model.shellLayout.compact
         try openExternally()
-        for _ in 0..<50 where !model.collapsed || !browser.userPausedPlayback { try await Task.sleep(for: .milliseconds(50)) }
-        let paused = try await web.evaluateJavaScript("track.paused && originalPlayer.firstChild === originalVideo")
+        // Playback intent changes before WebKit finishes applying the pause.
+        // Observe the media itself within the same handoff deadline.
+        let deadline = ContinuousClock.now + .milliseconds(2500)
+        var paused = false
+        while ContinuousClock.now < deadline {
+            if model.collapsed && browser.userPausedPlayback {
+                paused = try await web.evaluateJavaScript("track.paused") as? Bool == true
+                if paused { break }
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let original = try await web.evaluateJavaScript("originalPlayer.firstChild === originalVideo")
         try check(externalOpen == beforeURL && externalOpen?.fragment == "saved" && web.url == beforeURL
                   && model.selectedTaskID == sourceID && model.collapsed && !model.pinned && model.shellLayout.compact == beforeHandoff
-                  && panel.frame.size == model.compactSize && paused as? Bool == true && browser.userPausedPlayback,
-                  "Opening externally preserves the URL and live document, pauses playback and returns to the parked capsule")
+                  && panel.frame.size == model.compactSize && original as? Bool == true && paused && browser.userPausedPlayback,
+                  "Opening externally preserves the URL and live document, pauses playback and returns to the parked capsule (original \(original as? Bool == true), paused \(paused))")
         model.openTaskFromDoubleClick(task.id)
         model.pinned = true
         model.pointerChanged(true)

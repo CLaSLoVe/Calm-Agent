@@ -2,6 +2,50 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
+/// One bounded wait for independent, optional cleanup. Document persistence
+/// always runs in applicationWillTerminate, including after a missed reply.
+@MainActor
+final class TerminationWait {
+    private var pending = Set<UUID>()
+    private var timer: Timer?
+    private var reply: (() -> Void)?
+    private var started = false
+
+    func begin() -> () -> Void {
+        let id = UUID()
+        pending.insert(id)
+        return { [weak self] in
+            guard let self, pending.remove(id) != nil, pending.isEmpty else { return }
+            finish()
+        }
+    }
+
+    func decision(timeout: TimeInterval = 2, reply: @escaping () -> Void) -> NSApplication.TerminateReply {
+        guard !started else { return self.reply == nil ? .terminateNow : .terminateLater }
+        started = true
+        guard !pending.isEmpty else { return .terminateNow }
+        self.reply = reply
+        // AppKit changes run loop mode while awaiting a termination reply.
+        // An ordinary Task.sleep on the main actor may never resume there.
+        let timer = Timer(timeInterval: timeout, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.finish() }
+        }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        return .terminateLater
+    }
+
+    private func finish() {
+        guard let reply else { return }
+        self.reply = nil
+        timer?.invalidate()
+        timer = nil
+        pending.removeAll()
+        reply()
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let model: AppModel
@@ -11,8 +55,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         #endif
         self.init(model: AppModel())
     }
-    init(model: AppModel) {
+    init(model: AppModel, termination: TerminationWait? = nil) {
         self.model = model
+        self.termination = termination ?? TerminationWait()
         super.init()
     }
     var reminderPanel: NSPanel?
@@ -46,9 +91,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // A submitted bar can still be visible during its dismissal animation.
             shortcutOpenedPanel = !model.commandPanelVisible || model.commandThinking
             if shortcutOpenedPanel {
+                #if FERRILA_TRACELAB
+                if model.settings.shortcut == .optionSpace { model.traceLab.session?.invoke() }
+                #endif
                 model.selectChat(true, automatic:true)
             } else if let display = model.pointerDisplay, let window = commandPanel, !display.owns(window.frame) {
                 shortcutOpenedPanel = true
+                #if FERRILA_TRACELAB
+                if model.settings.shortcut == .optionSpace { model.traceLab.session?.invoke() }
+                #endif
                 placeCommandPanel(on: display)
                 if !model.isLiveTest { window.makeKeyAndOrderFront(nil) }
                 model.commandFocusRequest += 1
@@ -92,7 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel = ShellPanel(
             contentRect: home,
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.title = "Ferrila"
+        panel.title = FerrilaEdition.name
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -103,7 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.isReleasedWhenClosed = false
         panel.delegate = self
         panel.onMoveInteraction = { [weak self] in self?.windowMoveChanged($0) }
-        let hosting = NSHostingView(rootView: ContentView(model: model))
+        let hosting = CardHostingView(rootView: ContentView(model: model))
         hosting.sizingOptions = []
         hosting.frame = NSRect(origin: .zero, size: size)
         hosting.autoresizingMask = [.width, .height]
@@ -131,6 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.onHide = { [weak self] in self?.showShell(false) }
         model.onShow = { [weak self] in self?.showPet() }
         model.onSettings = { [weak self] in self?.showSettings() }
+        model.onModelSettings = { [weak self] in self?.openSettings(tab: 1) }
         model.onSetup = { [weak self] in self?.showSetup() }
         model.reservedWindowFrames = { [weak self] in
             guard let self else { return [] }
@@ -157,24 +209,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             statusItem.autosaveName = "OrvletMenuBar"
         #endif
         statusItem.isVisible = true
-        statusItem.button?.toolTip = "Ferrila"
-        statusItem.button?.setAccessibilityLabel("Ferrila")
+        statusItem.button?.toolTip = FerrilaEdition.name
+        statusItem.button?.setAccessibilityLabel(FerrilaEdition.name)
         let statusMark = NSImage(named: "StatusMark")
         statusMark?.isTemplate = true
-        statusMark?.accessibilityDescription = "Ferrila"
+        statusMark?.accessibilityDescription = FerrilaEdition.name
         statusItem.button?.image = statusMark
-        let menu = NSMenu()
-        for (title, action, key) in [
-            ("Ask Ferrila", #selector(askOrvlet), ""), ("Show cards", #selector(showPet), ""),
-            (model.userText("卡片管理器", "Card Library"), #selector(showCardLibrary), ""),
-            ("Settings…", #selector(showSettings), ","),
-            ("Quit Ferrila", #selector(quit), "q"),
-        ] {
-            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
-            item.target = self
-            menu.addItem(item)
-        }
-        statusItem.menu = menu
+        statusItem.menu = makeStatusMenu()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let item = self?.statusItem else { return }
             Diagnostics.record(
@@ -199,9 +240,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.updates.start(model)
         #endif
         if model.docked || !model.visibleTasks.isEmpty { showShell(true) }
-        if !model.isLiveTest && model.needsPermissionSetup {
-            openSettings(tab: 2, configureAccess: true)
+        if !model.isLiveTest {
+            Task {
+                if model.settings.mainConnection.endpoint.isConfigured { await model.readinessTask?.value }
+                guard settingsWindow?.isVisible != true else { return }
+                switch model.launchSetup {
+                case .apiKey: openSettings(tab: 2, setup: .apiKey)
+                case .permissions: openSettings(tab: 2, setup: .permissions)
+                case .models: openSettings(tab: 1)
+                case nil: break
+                }
+            }
         }
+    }
+
+    func makeStatusMenu() -> NSMenu {
+        let menu = NSMenu()
+        for (title, action, key) in [
+            ("Ask " + FerrilaEdition.name, #selector(askOrvlet), ""), ("Show cards", #selector(showPet), ""),
+            (model.userText("卡片管理器", "Card Library"), #selector(showCardLibrary), ""),
+            ("Settings…", #selector(showSettings), ","),
+            ("Quit " + FerrilaEdition.name, #selector(quit), "q"),
+        ] {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.target = self
+            menu.addItem(item)
+        }
+        return menu
     }
 
     func restoredCompactFrame() -> NSRect {
@@ -329,7 +394,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let source = lastRevealSource
             var row: NSRect?
             if layout.edge == nil, start.edge != nil, let id = model.selectedSideTask?.id,
-               let pending = model.pendingCardTrash[id], case .attached = pending.presentation, pending.deadline == nil {
+               let pending = model.pendingCardTrash[id], case .attached = pending.presentation, pending.phase == .arriving {
                 row = model.capsuleTarget(for: id, in: layout.compact)
             }
             if duration > 0 { applyShellLayout(layout.transitioning(from: start, progress: 0, source: source, foldingInto: row)) }
@@ -502,7 +567,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func dismissDetails(at point: NSPoint) {
-        guard !model.menuTracking, !model.sourceIsFullscreen else { return }
+        guard !model.menuTracking, !model.sourceIsFullscreen, model.attachmentPicker == nil else { return }
         if model.commandPanelVisible {
             if commandPanel?.frame.contains(point) == true { return }
             if model.commandThinking {
@@ -624,7 +689,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return nil
                 }
             } else {
-                if self.activityStrip?.owns(event.window) == true { return event }
+                if self.activityStrip?.owns(event.window) == true || event.window === self.model.attachmentPicker && event.window != nil { return event }
                 // A toolbar click decides whether to switch or dismiss on mouse-up.
                 // Dismissing first here would make a second click reopen the same panel.
                 let toolbarClick = event.type == .leftMouseDown && event.window === self.panel &&
@@ -691,17 +756,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private let termination: TerminationWait
+    private var browserShutdown: Task<Void, Never>?
+    private var systemIsWaiting = false
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard model.systemBrowserHost.isRunning || NativeChromium.running else { return .terminateNow }
-        Task {
-            await model.systemBrowserHost.shutdown()
-            await model.nativeBrowserHost.shutdown()
-            NativeChromium.shutdown()
-            sender.reply(toApplicationShouldTerminate: true)
+        systemIsWaiting = true
+        return prepareToQuit(sender)
+    }
+
+    // A menu action may itself be executing on the main dispatch queue.
+    // Let that action return before AppKit enters its termination loop so
+    // async cleanup can resume on the main actor.
+    @objc func quit() {
+        guard !model.operationPrompts.isClosing else { return }
+        if prepareToQuit(NSApp) == .terminateNow { NSApp.terminate(nil) }
+    }
+
+    private func prepareToQuit(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if !model.operationPrompts.isClosing {
+            model.operationPrompts.cancelAll()
+            model.attachmentPicker?.cancel(nil)
+            model.taskCode.shutDown()
+            #if FERRILA_TRACELAB
+            model.traceLab.stop(terminating: true, completion: termination.begin())
+            #endif
+            if model.systemBrowserHost.isRunning || NativeChromium.running {
+                let done = termination.begin()
+                browserShutdown = Task { [model] in
+                    defer { done() }
+                    await model.systemBrowserHost.shutdown()
+                    guard !Task.isCancelled else { return }
+                    await model.nativeBrowserHost.shutdown()
+                    NativeChromium.shutdown()
+                }
+            }
         }
-        return .terminateLater
+        return termination.decision { [weak self] in
+            self?.browserShutdown?.cancel()
+            if self?.systemIsWaiting == true { sender.reply(toApplicationShouldTerminate: true) }
+            else { sender.terminate(nil) }
+        }
     }
     func applicationWillTerminate(_ notification: Notification) {
+        #if FERRILA_TRACELAB
+        model.traceLab.stop(terminating: true)
+        #endif
         model.taskRuntime.stopAll()
         model.stopReminderRepeats()
         model.voiceInput.cancel()
@@ -729,7 +829,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let window = ShellPanel(
             contentRect: NSRect(x: 0, y: 0, width: CommandBarLayout.width, height: model.commandWindowHeight),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        window.title = "Ask Ferrila"
+        window.title = "Ask " + FerrilaEdition.name
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = true
@@ -778,9 +878,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if window.ignoresMouseEvents || !window.isVisible { commandResize.cancel(); targetCommandFrame = nil }
     }
 
+    static func canReturnCommandFocus(checking: Bool, frontmost: pid_t?, current: pid_t) -> Bool {
+        !checking && frontmost == current
+    }
+
     func showCommandPanel(_ visible: Bool, restoreFocus: Bool = true) {
+        let checking = model.isLiveTest || CommandLine.arguments.contains("--background-checks")
         if visible {
-            if restoreFocus && previousApplication == nil { previousApplication = NSWorkspace.shared.frontmostApplication }
+            if restoreFocus && !checking && previousApplication == nil {
+                previousApplication = NSWorkspace.shared.frontmostApplication
+            }
             let fresh = commandPanel == nil
             if fresh { commandPanel = makeCommandPanel() }
             guard let window = commandPanel else { return }
@@ -792,32 +899,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } else {
                 resizeCommandPanel()
             }
-            #if DEBUG
-            if model.isLiveTest {
+            if checking {
                 window.alphaValue = 0
                 window.ignoresMouseEvents = true
                 window.orderBack(nil)
                 return
             }
-            #endif
             if !window.isVisible { window.alphaValue = 0 }
             window.ignoresMouseEvents = false
             window.revealCommand(takingFocus: restoreFocus)
             fade(window, to: 1, using: commandFade, duration: 0.12)
             if restoreFocus { model.commandFocusRequest += 1 }
         } else {
+            #if FERRILA_TRACELAB
+            model.traceLab.session?.closeCommand()
+            #endif
             model.commandPanelVisible = false
             model.chatVisible = false
             if let window = commandPanel {
                 window.ignoresMouseEvents = true
-                window.resignKey()
+                if window.isKeyWindow { window.resignKey() }
                 commandResize.cancel()
                 targetCommandFrame = nil
                 fade(window, to: 0, using: commandFade, duration: window.isVisible ? 0.12 : 0) {
                     window.orderOut(nil)
                 }
             }
+            // The user may have switched applications during an asynchronous
+            // command. Never redirect their input to a stale foreground app.
             if restoreFocus, let previousApplication,
+                Self.canReturnCommandFocus(checking:checking, frontmost:NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                                           current:ProcessInfo.processInfo.processIdentifier),
                 previousApplication.processIdentifier != ProcessInfo.processInfo.processIdentifier
             {
                 previousApplication.activate(options: [])
@@ -829,43 +941,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func showPet() {
         showShell(true)
     }
-    @objc func quit() { NSApp.terminate(nil) }
     func showSetup(for previewModel: AppModel? = nil) {
         (previewModel ?? model).showPermissionsOnOpen = true
         openSettings(tab: 2, for: previewModel)
     }
     @objc func showSettings() { openSettings(tab: 0) }
-    func openSettings(tab: Int, for previewModel: AppModel? = nil, configureAccess: Bool = false) {
+    func openSettings(tab: Int, for previewModel: AppModel? = nil, setup: AppModel.LaunchSetup? = nil) {
         let owner = previewModel ?? model
         let ownerChanged = settingsOwner !== owner
         if ownerChanged { settingsOwner?.settingsWindow = nil }
         settingsOwner = owner
-        owner.settingsTabRequested = tab
         if settingsWindow == nil {
             let window = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 520, height: 710),
                 styleMask: [.titled, .closable], backing: .buffered, defer: false)
-            window.title = "Ferrila Settings"
+            window.title = FerrilaEdition.name + " Settings"
             window.delegate = self
             window.isReleasedWhenClosed = false
             window.center()
             settingsWindow = window
         }
         owner.settingsWindow = settingsWindow
-        if let window = settingsWindow, !window.isVisible || ownerChanged {
-            if configureAccess {
-                window.contentView = NSHostingView(rootView: DailyPermissionSetup(model: owner) { [weak window] in
-                    window?.close()
-                })
-            } else {
-                window.contentView = NSHostingView(rootView: SettingsView(model: owner, initialTab: tab))
-            }
+        if let window = settingsWindow {
+            Self.installSettings(in: window, owner: owner, tab: tab, setup: setup, ownerChanged: ownerChanged)
         }
         NSApp.activate(ignoringOtherApps: true)
         if let window = settingsWindow {
             if !window.isVisible { window.alphaValue = 0 }
             window.makeKeyAndOrderFront(nil)
             fade(window, to: 1, using: settingsFade, duration: CalmMotion.content)
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === settingsWindow else { return }
+        window.contentView = nil
+    }
+
+    static func installSettings(in window: NSWindow, owner: AppModel, tab: Int,
+                                setup: AppModel.LaunchSetup? = nil, ownerChanged: Bool = false) {
+        if let setup {
+            window.contentView = NSHostingView(rootView: DailyPermissionSetup(
+                model: owner, requiresKey: setup == .apiKey
+            ) { [weak window] in window?.close() })
+        } else if !window.isVisible || ownerChanged || !(window.contentView is NSHostingView<SettingsView>) {
+            window.contentView = NSHostingView(rootView: SettingsView(model: owner, initialTab: tab))
+        } else {
+            owner.settingsTabRequested = tab
         }
     }
 }

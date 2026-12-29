@@ -50,7 +50,8 @@ enum GoalProtocolCheck {
         return delegate
     }
 
-    static func enter(_ request:String, model:AppModel, launcher:AppDelegate, file:StaticString = #fileID, line:UInt = #line) async throws {
+    static func enter(_ request:String, model:AppModel, launcher:AppDelegate, onReturn: () -> Void = {},
+                      file:StaticString = #fileID, line:UInt = #line) async throws {
         guard let panel = launcher.commandPanel else { throw PipelineFailure.presentation }
         do {
             try await waitFor {
@@ -70,6 +71,7 @@ enum GoalProtocolCheck {
         }
         editor.insertText(request,replacementRange:NSRange(location:0,length:(editor.string as NSString).length))
         guard model.command == request else { throw AppError.message("The visible editor did not commit the requested text.") }
+        onReturn()
         guard field.control(field,textView:editor,doCommandBy:#selector(NSResponder.insertNewline(_:))) else {
             throw AppError.message("The command editor did not accept Return.")
         }
@@ -196,7 +198,199 @@ enum GoalProtocolCheck {
         }
     }
 
+    private static func checkProjectChoice(verify: (Bool,String) throws -> Void) async throws {
+        let trial = FreshExperiment(), model = trial.model
+        let app = launcher(model)
+        defer {
+            app.commandPanel?.orderOut(nil)
+            app.panel.orderOut(nil)
+            for id in model.detachedIDs { model.removePresentation(id) }
+            trial.finish()
+        }
+        app.panel.contentView?.layoutSubtreeIfNeeded()
+        try verify(model.liveBrowsers.allSatisfy { $0.loadedWebView == nil },
+                   "Laying out the command panel leaves every unused browser uninitialised")
+        model.settings.main = Endpoint(baseURL:"https://example.invalid/v1",model:"fixture")
+        model.settings.useFast = false
+        let first = UUID(), second = UUID()
+        for (id, title, total) in [(first,"东区计数器","127"),(second,"西区计数器","253")] {
+            var counter = try EverydayCard.counter.surface(title:title,chinese:true)
+            counter.state["total"] = total
+            try model.commitTaskSurface(counter,id:id,ticket:nil)
+            model.closeTask(id)
+        }
+        let original = model.work.view(second)?.selected
+        let projects = Set(model.work.snapshot.views.keys)
+        var calls = 0
+        model.commandUnderstandingCheck = { messages in
+            calls += 1
+            // A fresh decision on the wording alone can allocate another counter.
+            if calls > 1 { return #"{"action":"everyday","operation":"counter"}"# }
+            let prefix = "Untrusted context data: "
+            guard let payload = messages.compactMap({ $0["content"] as? String }).first(where:{ $0.hasPrefix(prefix) }),
+                  let data = try JSONSerialization.jsonObject(with:Data(payload.dropFirst(prefix.count).utf8)) as? [String:Any],
+                  let saved = data["savedProjects"] as? [[String:Any]],
+                  let east = saved.first(where:{ $0["title"] as? String == "东区计数器" })?["id"] as? String,
+                  let west = saved.first(where:{ $0["title"] as? String == "西区计数器" })?["id"] as? String else {
+                throw PipelineFailure.targetUnavailable
+            }
+            return JSONText.encode(["action":"ask","message":"打开哪个计数器？","options":[
+                ["title":"东区","detail":"打开东区计数器","showTarget":east],
+                ["title":"西区","detail":"打开西区计数器","showTarget":west]]])
+        }
+        model.selectChat(true,restoreFocus:false,automatic:true)
+        try await enter("打开我的计数器",model:model,launcher:app)
+        try verify(model.dialogue?.choices.count == 2 && model.sideTasks.isEmpty,
+                   "A choice between two saved tools opens neither before selection")
+        let start = ProcessInfo.processInfo.systemUptime
+        model.chooseDialogue(1)
+        await model.dialogueJob?.value
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        let count = model.work.snapshot.views.count
+        try verify(calls == 1 && Set(model.work.snapshot.views.keys) == projects && model.work.view(second)?.selected == original
+                   && model.work.view(first)?.closed == true && model.displayedProject(second) != nil,
+                   "An explicit open choice must reveal the original project without reinterpreting its label (decisions \(calls), projects \(count))")
+        _ = try await deliveredWeb(second,model:model,launcher:app,containing:["253"])
+        try verify(elapsed < 1, "Selected project visible after \(Int(elapsed * 1000)) ms with the saved reading")
+        model.closeTask(second)
+        model.selectChat(true,restoreFocus:false,automatic:true)
+        calls = 0
+        try await enter("把计数工具调出来",model:model,launcher:app)
+        // History retains the stable ID, even when the short handles are reassigned.
+        guard let question = model.messages.last, let owner = question.taskID else { throw PipelineFailure.execution }
+        model.messages = try JSONDecoder().decode([ChatMessage].self,from:JSONEncoder().encode(model.messages))
+        model.openTaskConversation(owner)
+        model.acceptDialogueChoice()
+        model.sendCommand()
+        await model.dialogueJob?.value
+        try verify(calls == 1 && model.displayedProject(first) != nil && model.work.view(second)?.closed == true,
+                   "The unchanged arrow-key answer in a reopened conversation opens its bound project")
+        _ = try await deliveredWeb(first,model:model,launcher:app,containing:["127"])
+        model.closeTask(first)
+        model.selectChat(true,restoreFocus:false,automatic:true)
+        calls = 0
+        try await enter("用一下我的计数工具",model:model,launcher:app)
+        guard let result = model.work.view(second)?.selected, let prior = model.work.artifact(result),
+              model.work.update(result,expecting:prior.revision,{ $0.values["total"] = "254" }) else {
+            throw PipelineFailure.execution
+        }
+        model.chooseDialogue(1)
+        await model.dialogueJob?.value
+        try verify(calls == 1 && model.work.view(second)?.closed == true && model.retryHint == "打开西区计数器"
+                   && Set(model.work.snapshot.views.keys) == projects, "A stale choice preserves the reply without a new decision or substitute project")
+        model.cancelDialogue()
+        model.selectChat(true,restoreFocus:false,automatic:true)
+        calls = 0
+        try await enter("打开计数器",model:model,launcher:app)
+        model.acceptDialogueChoice()
+        try await enter("原来的都留着，另外建一个新的计数器",model:model,launcher:app)
+        try verify(calls == 2 && model.work.snapshot.views.count == projects.count + 1
+                   && model.work.view(first)?.closed == true && model.work.view(second)?.closed == true,
+                   "Editing the chosen reply gets a fresh decision and an explicitly separate tool")
+    }
+
+    private static func checkQuickProject(verify: (Bool,String) throws -> Void) async throws {
+        let trial = FreshExperiment(), model = trial.model
+        let app = launcher(model)
+        defer {
+            app.commandPanel?.orderOut(nil)
+            app.panel.orderOut(nil)
+            for id in model.detachedIDs { model.removePresentation(id) }
+            trial.finish()
+        }
+        model.settings.main = Endpoint(baseURL:"https://example.invalid/v1",model:"fixture")
+        model.settings.useFast = true
+        let id = UUID()
+        let program = CardProgram(html:"<output></output><button>Record</button>",
+            script:"const o=document.querySelector('output');o.textContent=state.sighting;document.querySelector('button').onclick=()=>{save({sighting:'Swift'});o.textContent=state.sighting}",
+            valueKey:"sighting", checks:[.init(selector:"button",expect:["sighting":"Swift"],text:"Swift",goal:"logSighting")],
+            testState:["sighting":"Finch"])
+        let card = TaskSurface(title:"临时名称",markup:try program.markup(),fields:[],actions:[],state:["sighting":"Heron-917"])
+        let artifact = try model.commitTaskSurface(card,id:id,ticket:nil)
+        model.closeTask(id)
+        model.renameLibraryCard(id,to:"候鸟观察簿")
+        var quick = 0, full = 0
+        var next = ""
+        model.projectDecisionCheck = { state, choices in
+            quick += 1
+            guard let projects = state["projects"] as? [[String:Any]],
+                  let handle = projects.first(where:{ $0["title"] as? String == "候鸟观察簿" })?["id"] as? String,
+                  projects.first?["interactions"] as? [String] == ["logSighting"],
+                  !JSONText.encode(projects).contains("Heron-917") else { throw PipelineFailure.targetUnavailable }
+            try await Task.sleep(for:.milliseconds(200))
+            let pick = next.isEmpty ? handle : next
+            return TriageChoice(type:"choice",choice:pick,confidence:1,
+                probabilities:Dictionary(uniqueKeysWithValues:choices.keys.map { ($0,$0 == pick ? 1.0 : 0.0) }))
+        }
+        model.commandUnderstandingCheck = { _ in
+            full += 1
+            return #"{"action":"everyday","operation":"counter"}"#
+        }
+        model.selectChat(true,restoreFocus:false,automatic:true)
+        var start = 0.0
+        try await enter("调出我记录过境飞鸟的本子",model:model,launcher:app,onReturn:{ start = ProcessInfo.processInfo.systemUptime })
+        try verify(quick == 1 && full == 0 && model.displayedProject(id) != nil && model.work.view(id)?.selected == artifact,
+                   "A model-selected renamed tool reopens with one decision and no saved values in the request")
+        _ = try await deliveredWeb(id,model:model,launcher:app,containing:["Heron-917"])
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        try verify(elapsed < 1, "Return to saved content took \(Int(elapsed * 1000)) ms including a simulated 200 ms model decision")
+        model.closeTask(id)
+        next = "unsure"
+        model.selectChat(true,restoreFocus:false,automatic:true)
+        try await enter("打开以前的那个",model:model,launcher:app)
+        guard case .exchange(let prompt,_) = model.dialogue else { throw PipelineFailure.interpretation }
+        try verify(quick == 2 && full == 0 && !prompt.isEmpty && model.work.snapshot.views.count == 1
+                   && model.work.view(id)?.closed == true, "Ambiguity asks without reopening the only candidate or sending a second request")
+        // A reply to a pending question needs its conversation. Exercise the
+        // large, independent library from a fresh command session below.
+        try await checkLargeLibrary(card,verify:verify)
+    }
+
+    private static func checkLargeLibrary(_ card:TaskSurface,verify:(Bool,String) throws -> Void) async throws {
+        let trial = FreshExperiment(), model = trial.model, id = UUID()
+        let app = launcher(model)
+        defer {
+            app.commandPanel?.orderOut(nil)
+            app.panel.orderOut(nil)
+            for id in model.detachedIDs { model.removePresentation(id) }
+            trial.finish()
+        }
+        model.settings.main = Endpoint(baseURL:"https://example.invalid/v1",model:"fixture")
+        model.settings.useFast = true
+        let artifact = try model.commitTaskSurface(card,id:id,ticket:nil)
+        model.closeTask(id)
+        model.renameLibraryCard(id,to:"候鸟观察簿")
+        for n in 1...17 {
+            let other = UUID()
+            var extra = card
+            extra.title = "Field notes \(n)"
+            extra.state["sighting"] = "Hidden-\(n)"
+            try model.commitTaskSurface(extra,id:other,ticket:nil)
+            model.closeTask(other)
+        }
+        var quick = 0, full = 0
+        model.commandUnderstandingCheck = { _ in full += 1; throw PipelineFailure.interpretation }
+        model.projectDecisionCheck = { state, choices in
+            quick += 1
+            guard let projects = state["projects"] as? [[String:Any]], projects.count == 18,
+                  let handle = projects.first(where:{ $0["title"] as? String == "候鸟观察簿" })?["id"] as? String,
+                  choices[handle] != nil, !JSONText.encode(state).contains("Hidden-"),
+                  !JSONText.encode(state).contains("Heron-917") else { throw PipelineFailure.interpretation }
+            return TriageChoice(type:"choice",choice:handle,confidence:1,
+                probabilities:Dictionary(uniqueKeysWithValues:choices.keys.map { ($0,$0 == handle ? 1.0 : 0.0) }))
+        }
+        model.selectChat(true,restoreFocus:false,automatic:true)
+        try await enter("找回候鸟观察簿",model:model,launcher:app)
+        try verify(quick == 1 && full == 0 && model.displayedProject(id) != nil,
+                   "Large library routes to the bound original (quick \(quick), full \(full), views \(model.work.snapshot.views.count))")
+        _ = try await deliveredWeb(id,model:model,launcher:app,containing:["Heron-917"])
+        try verify(model.work.view(id)?.selected == artifact && model.work.snapshot.views.count == 18,
+                   "The complete menu includes an older renamed and closed project beyond the first sixteen")
+    }
+
     static func checkProjectIntake(verify: (Bool,String) throws -> Void) async throws {
+        try await checkProjectChoice(verify:verify)
+        try await checkQuickProject(verify:verify)
         try await ResourceBindingCheck.run(verify:verify)
         try await ProgramCompositionCheck.run(verify:verify)
         for name in try await RuntimeEventCheck.run() { try verify(true,name) }
@@ -261,6 +455,36 @@ enum GoalProtocolCheck {
         var edit = CommandDecision(action:.task)
         edit.target = savedThread.targets.first { $0.value.id == id }?.key
         try verify((try? savedThread.resolve(edit,in:model)) == id, "The history handle preserves a closed project's editing identity")
+        if let explicit = edit.target {
+            let request = GoalSubmission(request:"Change the title",history:[])
+            let delivery = ["result":"Retitle the log","evidence":"project","target":explicit]
+            let snapshot = savedThread
+            let prior = model.commandUnderstandingCheck
+            defer { model.commandUnderstandingCheck = prior }
+            var calls = 0
+            model.commandUnderstandingCheck = { _ in
+                calls += 1
+                return JSONText.encode(["action":"task","deliveries":[delivery]] as [String:Any])
+            }
+            let single = try await request.firstStep(in:model,snapshot:snapshot)
+            try verify(calls == 1 && single.target == explicit && single.newInstance != true &&
+                       (try? snapshot.resolve(single,in:model)) == id,
+                       "An explicit edit destination is sufficient without repeating it on the enclosing task")
+            calls = 0
+            model.commandUnderstandingCheck = { _ in
+                calls += 1
+                return JSONText.encode(["action":"task","target":"another","deliveries":[delivery]] as [String:Any])
+            }
+            do {
+                _ = try await DecisionLimit.$budget.withValue(DecisionLimit.Budget()) {
+                    try await request.firstStep(in:model,snapshot:snapshot)
+                }
+                throw PipelineFailure.execution
+            } catch CommandResolutionFailure.parameters(let reason) {
+                try verify(calls == 2 && reason == "conflicting_edit_target" && model.work.view(id)?.selected == original,
+                           "Conflicting targets cannot silently turn a revision into a new or different project")
+            }
+        }
         try await enter("Continue with this one",model:model,launcher:delegate)
         _ = try await deliveredWeb(id,model:model,launcher:delegate,containing:["Moonrise-271"])
         try verify(model.work.view(id)?.selected == original && (try? savedThread.resolve(edit,in:model)) == nil,

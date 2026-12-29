@@ -3,6 +3,10 @@ import WebKit
 // Handles are request-local capabilities for one observation of one live
 // object. They do not contain selector paths, filenames, pixels or text.
 @MainActor struct ObservedCardObject {
+    static let fields: [String:Set<String>] = [
+        "replace":["text"], "transform":["code"], "select":["start","end"],
+        "setRegion":["x","y","width","height"], "undo":[], "redo":[]
+    ]
     let binding: CardObjects.Binding
     let request: UUID
     let steering: Int
@@ -66,12 +70,10 @@ import WebKit
               let web = target.binding.bridge?.web else { return conflict() }
         let binding = target.binding
         let fields = input["fields"] as? [String:String] ?? [:]
-        let arguments:[String:Set<String>] = ["replace":["text"],"transform":["code"],"select":["start","end"],
-            "setRegion":["x","y","width","height"],"undo":[],"redo":[]]
         guard let result = input["result"] as? String, UUID(uuidString:result) == binding.result,
               input["view"] == nil || (input["view"] as? String).flatMap(UUID.init(uuidString:)) == binding.view,
               input["resolution"] == nil, let action = input["action"] as? String,
-              target.actions.contains(action), arguments[action] == Set(fields.keys),
+              target.actions.contains(action), ObservedCardObject.fields[action] == Set(fields.keys),
               fields.values.allSatisfy({ $0.utf8.count <= CardProgram.storageBudget }) else {
             throw ToolArgumentError(path:"$.object",issue:"Use the inspected view, result, object, action and its exact fields.")
         }

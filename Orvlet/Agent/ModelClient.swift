@@ -238,7 +238,9 @@ enum ModelClient {
                                      decisions: url.lastPathComponent == "decisions", usage: json?["usage"] as? [String: Any], openAI: openAI)
         }
         defer { recordUsage(nil) }
+        let trace = RequestRun.current?.trace ?? RequestTrace.current
         func received(_ json:[String:Any]) -> [String:Any] {
+            trace?.addUsage(json["usage"] as? [String: Any])
             recordUsage(json)
             #if DEBUG
             if AcceptanceModel.active { Diagnostics.record("wire_received",["serviceTier":json["service_tier"] ?? "unreported"]) }

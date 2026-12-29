@@ -58,8 +58,7 @@ struct EdgeStripRow: View {
     private var capsule: some View {
         ZStack(alignment: .topLeading) {
             if let countdown = model.pendingCardTrash[task.id] {
-                TaskTrashUndoButton(model: model, task: task, countdown: countdown)
-                    .accessibilityIdentifier("capsule-trash-undo-" + task.id.uuidString)
+                TaskTrashControl(model: model, task: task, request: countdown)
             } else {
                 face
                     .frame(width: size.width, height: size.height, alignment: .topLeading)
@@ -196,9 +195,11 @@ struct EdgeStripRow: View {
         } else if signal !== Self.inactive {
             nativeLabel(title, signal.reading.isEmpty ? (signal.phase == .running ? "Running" : "Paused") : signal.reading)
         } else if task.customCompact == true || shortcut != nil || (!media && (task.markup ?? task.plan?.markup)?.compactHTML.isEmpty == false) {
-            HTMLCardView(markup: task.presentation, compact: true, state: task.state, allowedActions: task.allowedActions,
-                         appearance: model.settings.appearance, accent: model.settings.theme.hex,
-                         reduceMotion: model.motionReduced, compactHasGlyph: false, action: { _, _ in })
+            WebRendererContent {
+                HTMLCardView(markup: task.presentation, compact: true, state: task.state, allowedActions: task.allowedActions,
+                             appearance: model.settings.appearance, accent: model.settings.theme.hex,
+                             reduceMotion: model.motionReduced, compactHasGlyph: false, action: { _, _ in })
+            }
         } else {
             nativeLabel(title, nil)
         }

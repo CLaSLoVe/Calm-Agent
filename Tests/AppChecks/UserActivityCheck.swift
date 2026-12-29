@@ -217,7 +217,10 @@ enum UserActivityCheck {
         try verify(model.userActivities.count == 2 && model.sideTasks.first(where: { $0.id == first })?.reading?.answer == "",
                    "Stale cancellation and late text cannot affect a retry of the same message")
         try hover(list, false)
-        try await Task.sleep(for: .milliseconds(300))
+        let closeDeadline = ContinuousClock.now + .seconds(1)
+        while list.isVisible && ContinuousClock.now < closeDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
         try verify(!list.isVisible && model.showsRequestProgress, "Leaving details hides only the list")
         model.readingRequests.stop(first)
         model.readingRequests.stop(second)

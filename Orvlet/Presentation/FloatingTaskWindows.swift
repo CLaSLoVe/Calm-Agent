@@ -1,6 +1,11 @@
 import AppKit
 import SwiftUI
 
+// Floating and attached cards share the same first-press policy as their web content.
+final class CardHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 @MainActor
 final class FloatingTaskWindows: NSObject, NSWindowDelegate {
     private unowned let model: AppModel
@@ -248,8 +253,13 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
         guard let task = model.sideTasks.first(where: { $0.id == id }) else { return false }
         returning.removeValue(forKey: id)?.retire()
         let rail = model.shellLayout.compact
-        let target = point == nil ? display : nil
-        let offscreen = model.isLiveTest || (target == nil && !rail.isEmpty && !NSScreen.screens.contains { $0.frame.intersects(rail) })
+        // Some background checks need normal persistence and turn isLiveTest off.
+        // Only a synthetic display may override the isolated placement in those runs.
+        let checking = model.isLiveTest || CommandLine.arguments.contains("--background-checks")
+        let target = (point == nil ? display : nil).flatMap { screen in
+            checking && NSScreen.screens.contains(where: { $0.frame.intersects(screen.frame) }) ? nil : screen
+        }
+        let offscreen = checking || (target == nil && !rail.isEmpty && !NSScreen.screens.contains { $0.frame.intersects(rail) })
         let placement = placements[id]
         let home = placement?.frame ?? rail
         let screen = NSScreen.screens.first { $0.frame.contains(point ?? NSPoint(x: home.midX, y: home.midY)) }
@@ -258,7 +268,10 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
         let anchor = target.map { $0.owns(rail) ? rail : $0.defaultAnchor(rail.size) } ?? rail
         let minimum: NSSize
         if task.kind == .timer { minimum = NSSize(width: 328, height: 222) }
-        else if model.usesMusicCard(task) { minimum = NSSize(width: 328, height: 268) }
+        else if model.usesMusicCard(task) { minimum = NSSize(width: 328, height: 224) }
+        else if task.presentation.program != nil, !task.opensSourceByDefault {
+            minimum = NSSize(width:300, height:134)
+        }
         else { minimum = NSSize(width: 300, height: 180) }
         var size = defaultSize(for: task)
         // Older placements predate the manual-size flag. Preserve any custom frame.
@@ -299,7 +312,7 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
         let pinned = placement?.pinned ?? true
         panel.level = pinned ? .floating : .normal
         panel.onReturn = { [weak model] in model?.foldLibraryCard(id) }
-        let host = NSHostingView(rootView: FloatingTaskCard(model: model, id: id, pinned: pinned, minimumSize: minimum))
+        let host = CardHostingView(rootView: FloatingTaskCard(model: model, id: id, pinned: pinned, minimumSize: minimum))
         host.sizingOptions = [.minSize]
         host.autoresizingMask = [.width, .height]
         host.frame = NSRect(origin: .zero, size: panel.frame.size)
@@ -341,6 +354,13 @@ final class FloatingTaskWindows: NSObject, NSWindowDelegate {
     }
 
     // Fit the window, never write its measurements back into the saved project.
+    func invalidateDocumentMeasurement(_ id: UUID) {
+        guard let panel = panels[id] else { return }
+        panel.pendingFit?.cancel()
+        panel.pendingFit = nil
+        panel.measurement = nil
+    }
+
     func fitDocument(_ id: UUID, height: CGFloat, requiredWidth: CGFloat = 0) {
         guard let panel = panels[id], model.pendingCardTrash[id] == nil,
               height.isFinite, height > 0, requiredWidth.isFinite else { return }

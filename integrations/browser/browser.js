@@ -170,13 +170,21 @@
     const mediaCode = m?.error?.code || 0;
     const overlay = player?.querySelector('.ytp-error-content-wrap, .ytp-error-content, .ytp-error');
     const response = player?.getPlayerResponse?.();
-    const sameVideo = !response?.videoDetails?.videoId || response.videoDetails.videoId === new URL(location.href).searchParams.get('v');
+    const videoID = player && new URL(location.href).searchParams.get('v');
+    const sameVideo = !response?.videoDetails?.videoId || response.videoDetails.videoId === videoID;
     const playerFailed = sameVideo && ((overlay && visible(overlay)) || ['ERROR','UNPLAYABLE'].includes(response?.playabilityStatus?.status));
     const playbackFailed = navigator.onLine !== false && mediaCode !== 2 && !adPlaying &&
       (playerFailed || mediaCode === 3 || mediaCode === 4);
+    // A cued player (state 5) can wait for playVideo before attaching any
+    // media. This permits a bound start, never a claim that media has loaded.
+    const cued = videoID && sameVideo && !adPlaying && !playbackFailed && !ended &&
+      m?.paused && !m.error && !m.currentSrc && !m.srcObject && m.readyState === 0 && m.networkState === 0 &&
+      typeof player.playVideo === 'function' && player.getPlayerState?.() === 5 &&
+      player.getVideoData?.()?.video_id === videoID && !document.querySelector('.ad-showing,.ad-interrupting');
     const alternatives = m && !player ? [...m.querySelectorAll('source[src]')]
       .filter(s => !s.type || m.canPlayType(s.type)).map(s => s.src).filter(s => /^https?:/.test(s)) : [];
-    return {documentReady:document.readyState, reminderMusicGain, adPlaying, playbackFailed:!!playbackFailed,
+    return {documentReady:document.readyState, reminderMusicGain, adPlaying, playbackFailed:!!playbackFailed, ...(!sameVideo && {mediaMismatch:true}),
+      ...(cued && {cuedTrackID:videoID}),
       ...(!player && m && {activeMediaSource:m.currentSrc || m.src}), ...(alternatives.length && {alternativeMediaSources:alternatives}), title: (!adPlaying && navigator.mediaSession?.metadata?.title) || document.title, url: location.href, readings:readings(), mediaPrimary:!!m && ((visible(m) && (m.controls || m.tagName==='VIDEO')) || !!navigator.mediaSession?.metadata?.title),
       playing: !!m && !m.paused && !ended && m.readyState >= 2, audible: !!m && !m.paused && !ended && !m.muted && m.volume > 0 && m.readyState >= 2, looping: m?.loop ?? false, muted: player?.isMuted?.() ?? m?.muted ?? false, readyState: m?.readyState ?? 0, mediaError: m ? m.error?.message || '' : unavailablePlayer(), hasMedia: !!m && (!!m.currentSrc || !!m.srcObject || m.readyState >= 1), mediaType: m?.tagName.toLowerCase(),
       width: m?.videoWidth || 0, height: m?.videoHeight || 0,
@@ -280,6 +288,22 @@
         if (!['play','pause','toggle','seek','volume','mute','unmute','toggleMute','next','previous','loop','unloop'].includes(a.operation)) throw Error('Unsupported media operation.');
         const m = media();
         const player = youtubePlayer();
+        const setVolume = value => {
+          if (!Number.isFinite(value)) throw Error('Invalid volume.');
+          const volume = Math.max(0,Math.min(1,value));
+          if (player?.setVolume) player.setVolume(volume*100); else m.volume = volume;
+        };
+        const setMuted = muted => {
+          if (player?.mute && player?.unMute) { if (muted) player.mute(); else player.unMute(); }
+          m.muted = muted;
+        };
+        if (a.cuedTrackID !== undefined) {
+          const current = state();
+          if (a.operation !== 'play' || !a.cuedTrackID || current.cuedTrackID !== a.cuedTrackID)
+            return {...current, cueChanged:true};
+          setVolume(a.value);
+          if (a.keepMuted) setMuted(true);
+        }
         if (['next','previous'].includes(a.operation)) {
           const pattern = a.operation === 'next' ? /next|下一|下首|次へ/i : /previous|上一|上首|前へ/i;
           const target = elements().find(e => pattern.test(label(e)) && !e.disabled);
@@ -295,8 +319,7 @@
         if (a.operation === 'pause' || (a.operation === 'toggle' && !m.paused && !m.ended && player?.getPlayerState?.() !== 0)) { player?.pauseVideo?.(); m.pause(); }
         else if (['mute','unmute','toggleMute'].includes(a.operation)) {
           const muted = a.operation === 'mute' || (a.operation === 'toggleMute' && !(player?.isMuted?.() ?? m.muted));
-          if (player?.mute && player?.unMute) { if(muted)player.mute();else player.unMute(); }
-          m.muted = muted;
+          setMuted(muted);
         }
         else if (a.operation === 'seek') {
           if (!Number.isFinite(a.value) || !Number.isFinite(m.duration) || m.duration<=0 || window.__orvletAds?.isAd?.()===true || player?.getVideoData?.()?.isLive===true) throw Error('Seeking is unavailable for this player.');
@@ -307,12 +330,10 @@
           }
         }
         else if (a.operation === 'volume') {
-          if(!Number.isFinite(a.value))throw Error('Invalid volume.');
-          const volume = Math.max(0,Math.min(1,a.value));
-          if (player?.setVolume) player.setVolume(volume*100); else m.volume = volume;
+          setVolume(a.value);
         }
         else {
-          if (a.operation === 'play') { player?.unMute?.(); m.muted = false; }
+          if (a.operation === 'play' && !a.keepMuted) { player?.unMute?.(); m.muted = false; }
           const ended = m.ended || player?.getPlayerState?.() === 0;
           if (ended && Number.isFinite(m.duration) && player?.getVideoData?.()?.isLive !== true) {
             if (player?.seekTo) player.seekTo(0, true);

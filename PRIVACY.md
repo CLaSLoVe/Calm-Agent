@@ -6,13 +6,17 @@
 
 **模型会收到什么？** 处理自然语言请求或生成界面时，Ferrila 会将相关请求、对话、任务状态、生成的代码和所需的网页内容发送给你在设置中选择的模型服务。内容可能包括网页标题、地址、文字和操作按钮；WebKit 版启用视觉输入后，发送任务网页截图前会显示图片和接收模型。确认的图片只用于下一轮判断。macOS 版会把相关的自定义提示词正文发给所选主模型。清除 Agent 记忆会保留这些文件。请留意所使用模型服务的隐私政策。
 
-**卡片何时调用模型？** 创建或修改 AI 卡片时，Ferrila 使用合成输入检查流程。要求独立连接的卡片用本机样例测试，无需先填密钥。点击发送后，该步骤的文字、重新编码的图片、前一步结果和已启用的上下文会发给卡片所选的服务。普通卡片默认跟随主模型。密钥由本机宿主保存和使用，不交给卡片脚本。切换连接后不会自动发送原账号的对话历史。模型调用可能产生费用。发送前请移除敏感内容。详见[卡片模型接口](docs/card-model.zh-CN.md)。
+**卡片何时调用模型？** Ferrila 用本机样例检查卡片的处理步骤。点击发送后，该步骤的文字、重新编码的图片、前一步结果和已启用的上下文会发给「设置 → 模型」中当前使用的服务。密钥由本机宿主保存和使用，不交给卡片脚本。切换模型配置后不会自动发送原配置的对话历史。模型调用可能产生费用。发送前请移除敏感内容。详见[卡片模型接口](docs/card-model.zh-CN.md)。
 
 **WebKit 工具如何接收图片和文件？** 在工具里按 ⌘V 或拖入文件时，Ferrila 会将内容交给对应的输入区。普通工具无法接收时，Ferrila 会提示你，剪贴板保持不变，也不会自动添加附件。指令栏、文件集合和明确使用附件的工作流仍可保存本机附件。剪贴板图片会重新编码，文件输入可收到文件名、类型和原始内容。随图片附带的剪贴板文字、来源链接和本机路径不会传入。使用工具的粘贴按钮时，按当前授权设置确认。
 
 **在 macOS 上打开应用或调用 Codex 时会发送什么？** 明确的应用名在本机匹配。需要判断意图时，选用的 Decision 服务可以收到经过筛选的请求和公共应用名称选项。已安装应用的清单和路径保存在本机。编程任务可交给已登录的 Codex CLI，使用其账户处理请求。同一任务的后续请求可带上经过筛选的近期对话。生成的文件保存在 Application Support/Orvlet/Codex 下各任务自己的目录中。
 
-**WebKit 版如何检查更新？** 默认每天向 GitHub 查询公开的正式版本。有更新清单时，Sparkle 会从 GitHub 获取签名清单，安装前校验下载包。请求会向网络服务暴露 IP 地址和常规客户端信息。更新检查不发送任务、对话、模型密钥或个人文件。可在通用设置中关闭自动检查，或随时手动检查。安装和重启由你决定。
+<!-- webkit:experiment -->
+**实验版音乐。** 使用 Jamendo 时，Ferrila 会把 Client ID 和搜索词、音乐标签或曲目标识发送给 Jamendo。自动选择曲库时也可能向 YouTube 搜索。
+
+<!-- webkit:standard -->
+**WebKit 正式版如何检查更新？** 默认每天向 GitHub 查询公开的正式版本。有更新清单时，Sparkle 会从 GitHub 获取签名清单，安装前校验下载包。请求会向网络服务暴露 IP 地址和常规客户端信息。更新检查不发送任务、对话、模型密钥或个人文件。可在通用设置中关闭自动检查，或随时手动检查。安装和重启由你决定。
 
 **搜索和下载会发送什么？** 网页搜索默认把经过筛查的公开查询发给 Exa，图片搜索默认使用 Openverse。可以在高级设置中选择其他服务，自己的密钥按模型密钥的方式保存在本机。打开结果和下载文件会单独联系相应的来源。Auto Review 对普通公开读取和已授权范围直接放行。需要判断可逆窗口操作或在选定目录内创建空目录时，可向已配置的决策服务发送经过筛查的指令、动作和目标名称。未授权的外部写入和未知效果需要你确认。你可以在高级设置撤销记住的具体请求，或改用 Ask Every Time。公开依赖按摘要缓存。项目文件及输入在运行时单独暂存，项目可在自己的界面里读取本次输出。
 
@@ -48,6 +52,9 @@
 
 **故障诊断保存什么？** 本机最多保留 600 条诊断事件，包括请求阶段、耗时、错误类别、模型与服务主机名、用量及任务标识。可在 General → Advanced 复制，分享前请检查内容。它们不包含对话内容、网页地址、生成代码、输入值或密钥。
 
+<!-- webkit:experiment -->
+**TraceLab 实验日志。** 仅 Ferrila 实验版提供此功能，默认关闭。征得记录对话正文的同意后，主试可在 Settings → Data 开始记录。每次在本机新建两份 JSONL。对话文件保存提问和回答原文，可能包含未完成的答复或错误提示。事件文件保存时间、事件、随机编号，以及可获得的窗口位置和接口用量。另行勾选问答摘要后，事件文件还会记录可与已知题库比对的 SHA-256 摘要。退出即停止，Ferrila 不自动上传这两份文件。Copy log 只复制事件文件。可通过 Show files 在 Finder 中查看、删除两份文件。
+
 **可选连接有什么影响？** 本机连接默认关闭。开启并连接本机 Agent 后，对方可以通过支持的操作读取网页、查询历史和控制任务。只连接你信任的客户端，不要分享配对码。
 
 你可以在设置中分别清除对话和最近页面。旧版本未保存的对话无法恢复。可在 Data → 功能与权限 关闭本机连接，在 General → Advanced 关闭会话恢复。关闭任务会释放其运行中的网页，但不会自动清除所有历史和网站数据。要清空供 Agent 使用的本地历史，请从「本地数据」的更多菜单选择「清除全部 Agent 记忆」并确认退出。再次启动前会验证恢复记录和记忆库已清除。生成文件、附件及已导出的卡片定义会移入本机独立目录，可通过「在 Finder 中显示文件」查看和删除。清理不修改模型设置、访问授权、浏览器配置、外部文件或实际日历事件。
@@ -58,13 +65,17 @@
 
 **What reaches the model?** Natural-language assistance and interface generation send relevant requests, conversation, task state, generated code, and necessary page content to the model provider you choose in Settings. This may include page titles, URLs, text, and controls. In the WebKit app with vision enabled, you can review a task page image and its recipient before sending it for the next model decision. On macOS, relevant custom prompt text goes to the selected main model. Clearing agent memory leaves your prompt files in place. Review your provider's privacy policy.
 
-**When do cards call a model?** Ferrila checks workflows with synthetic inputs. Cards requiring their own connection use local samples before setup. Pressing Send passes the step’s text, re-encoded images, preceding result and enabled conversation context to the selected service. Cards follow the main model by default. The host stores keys locally and keeps them out of card scripts. Changing the card connection starts a new context without forwarding earlier turns. Model calls may incur charges. Remove sensitive content before sending.
+**When do cards call a model?** Ferrila checks workflow steps locally with synthetic samples. Pressing Send passes the step’s text, re-encoded images, preceding result and enabled conversation context to the active service in Settings → Models. The host stores keys locally and keeps them out of card scripts. Changing profiles starts a new context without forwarding earlier turns. Model calls may incur charges. Remove sensitive content before sending.
 
 **How do WebKit tools receive images and files?** When you press ⌘V or drop a file in a tool, Ferrila sends the content to the corresponding input. If a standalone tool cannot accept it, Ferrila displays a message, leaves the clipboard unchanged and does not create an attachment. The command bar, file collections and workflows that explicitly use attachments can still keep local attachments. Ferrila re-encodes pasted image pixels. File inputs can receive the file name, type and original contents. Accompanying clipboard text, source links and local paths stay private. Paste buttons follow your confirmation settings.
 
 **What happens when I open an app or use Codex on macOS?** Ferrila matches explicit app names locally. For an ambiguous request, the selected Decision service can receive the screened request and public product-name choices. The installed app list and bundle paths stay on this Mac. Coding tasks can run through the signed-in Codex CLI using its account. Follow-ups can include screened recent conversation from the same task. Generated files remain in per-task folders under Application Support/Orvlet/Codex.
 
-**How does the WebKit app check for updates?** By default, Ferrila checks GitHub for stable releases daily. When available, Sparkle retrieves a signed feed from GitHub and verifies the downloaded archive before installation. These requests expose the IP address and ordinary client metadata. Update checks send no tasks, conversations, model credentials or personal files. You can disable automatic checks or check manually in General settings. You decide when to install and restart.
+<!-- webkit:experiment -->
+**Music in the experimental app.** Jamendo receives the Client ID and a search query, music tags or a track ID. Automatic selection can also search YouTube.
+
+<!-- webkit:standard -->
+**How does the standard WebKit app check for updates?** By default, Ferrila checks GitHub for stable releases daily. When available, Sparkle retrieves a signed feed from GitHub and verifies the downloaded archive before installation. These requests expose the IP address and ordinary client metadata. Update checks send no tasks, conversations, model credentials or personal files. You can disable automatic checks or check manually in General settings. You decide when to install and restart.
 
 **What do searches send?** Screened public queries go to Exa for web search and Openverse for images by default. You can configure alternatives in Advanced settings. Keys use the same local storage as model credentials. Opening and downloading results separately contacts their sources. Auto Review allows ordinary public reads and scoped grants. For reversible window changes and empty folder creation inside a selected workspace, it may send a screened request, target name and action to the configured decision service. Unapproved external writes and unknown effects need confirmation. Revoke remembered requests or select Ask Every Time in Advanced settings. Public dependencies are cached by digest. Programs receive isolated inputs. The active project can display its own output.
 
@@ -102,6 +113,13 @@ Choose **Review memory** under Local data in Settings to inspect or forget indiv
 
 **What do diagnostics store?** Up to 600 diagnostic events stay on this Mac. They can include stages, timings, error categories, model and service host names, usage and task identifiers. Review them before sharing a copy from General → Advanced. They contain no conversation text, page URLs, generated code, input values or keys.
 
+<!-- webkit:experiment -->
+**TraceLab experiment logs.** Recording is available only in Ferrila 实验版 and is off by default. With consent to record full chat text, the researcher can start a session in Settings → Data. Each session saves two local JSONL files. The chat file contains submitted text and replies, which can include interrupted replies and error messages. The event file contains times, events, random IDs, window bounds and reported token counts when available. The separate quiz option adds SHA-256 hashes to the event file. These hashes can be matched to known questions. Recording stops on quit. Ferrila does not automatically upload either file. Copy log copies only the events. Use Show files to locate or delete both files in Finder.
+
 **What do optional connections allow?** Local connections are off by default. When enabled and connected to a local agent, supported operations can read pages, query history, and control tasks. Connect only trusted clients and do not share pairing codes.
 
 Settings has separate actions to clear conversations and recent pages. Conversation text not saved by older versions cannot be recovered. Disable local connections in Data → Features & Permissions and session restoration in General → Advanced. Closing a task releases its live page but does not erase all history or website data. The agent memory reset leaves browser caches and user-installed extensions in place.
+
+## Public data APIs
+
+Structured queries can read public HTTPS JSON APIs directly, without opening a browser. Requests carry the query URL, not model credentials, browser cookies or custom authorization headers. The selected source URL, field mappings, calculation inputs/code and extracted results are saved with the task so Refresh can fetch and recompute without another model call. Cards distinguish the source publication date from the retrieval time; an unavailable refresh preserves and labels the previous result. No API key is bundled for these public data sources. API responses are treated as untrusted data.

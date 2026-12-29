@@ -487,7 +487,7 @@ struct DetailContentView: View {
                     Group {
                         if let page = browser.systemPage {
                             BrowserPageSurface(page: page, visible: model.visibleHandoff == nil && model.showingWeb && model.selectedSideTask?.id == browser.id)
-                        } else { WebSurface(webView: browser.webView) }
+                        } else { BrowserSurface(browser: browser) }
                     }
                         .frame(width: max(1, geometry.size.width - 2 * side), height: max(1, geometry.size.height - top - bottom))
                         .opacity(model.visibleHandoff == nil && model.showingWeb && model.selectedSideTask?.id == browser.id ? 1 : 0)
@@ -519,6 +519,7 @@ private struct RevealingControls: ViewModifier {
 }
 
 enum CommandBarLayout {
+    static let keyPromptHeight: Double = 42
     static let width: CGFloat = 480
     static let inputHeight: CGFloat = 54
     static let editorHeight: CGFloat = 24
@@ -602,7 +603,7 @@ struct CommandPanelView: View {
 
     private var commandMenu: some View {
         Menu {
-            Button(label("添加附件…", "Attach files…")) { model.attachWorkFiles(to: model.commandAttachmentTarget) }
+            Button(label("添加附件…", "Attach files…")) { model.attachWorkFiles(to: model.commandAttachmentTarget, composer: true) }
             if let hint = model.inlineCommandSuggestion {
                 let preview = hint.count > 24 ? String(hint.prefix(24)) + "…" : hint
                 Button(label("删除建议「\(preview)」", "Delete suggestion “\(preview)”")) {
@@ -684,7 +685,7 @@ struct CommandPanelView: View {
                 .accessibilityIdentifier("stop-conversation-request")
         }
         if continuing {
-            Button { model.attachWorkFiles(to: model.commandAttachmentTarget) } label: {
+            Button { model.attachWorkFiles(to: model.commandAttachmentTarget, composer: true) } label: {
                 Image(systemName: "paperclip").font(.system(size: 15))
             }.help(label("添加附件", "Attach files")).accessibilityLabel(label("添加附件", "Attach files"))
         }
@@ -694,8 +695,7 @@ struct CommandPanelView: View {
                     .foregroundStyle(.secondary).frame(width: 24, height: 26).contentShape(Rectangle())
             }
             .accessibilityLabel(label("发送", "Send"))
-            .disabled(model.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || (model.conversationTaskID != nil && model.mainServiceState == "checking"))
+            .disabled(model.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .help(label("发送（⌥↩ 新建任务）", "Send (⌥↩ starts a new task)"))
         }
         let drafts = model.predictionEngine.recoveries
@@ -885,6 +885,20 @@ struct CommandPanelView: View {
             }
             composer
         }
+        if model.showModelKeyPrompt {
+            HStack(spacing: 8) {
+                Image(systemName: "key")
+                Text(model.mainServiceState == "checking"
+                    ? label("正在验证 API Key…", "Verifying your API key…")
+                    : label("请先验证 API Key", "Verify your API key to continue."))
+                Spacer()
+                Button(label("去设置", "Open Settings")) { model.openModelSettings() }
+                    .buttonStyle(.borderedProminent).controlSize(.small)
+                    .accessibilityIdentifier("command-open-model-settings")
+            }
+            .font(.system(size: 13)).foregroundStyle(.secondary)
+            .padding(.horizontal, 20).padding(.bottom, 8).frame(height: CommandBarLayout.keyPromptHeight)
+        }
         if let dialogue = model.dialogue, !model.commandThinking {
             DialoguePanel(model: model, dialogue: dialogue)
         } else if !model.commandThinking || continuing {
@@ -893,7 +907,7 @@ struct CommandPanelView: View {
     }
 
     @ViewBuilder private var commandDetails: some View {
-        if model.conversationTaskID != nil && model.mainServiceState == "checking" {
+        if !model.showModelKeyPrompt && model.conversationTaskID != nil && model.mainServiceState == "checking" {
             HStack(spacing: 8) {
                 if !model.commandThinking {
                     ProgressView().controlSize(.small)

@@ -53,8 +53,16 @@
             let began = Date()
             try check(try reopened.load("profile-one") == "replacement" && Date().timeIntervalSince(began) < 0.2,
                 "A separate process holding the writer lock does not block credential reads")
-            try reopened.save("synthetic-three", account: "profile-three")
-            child.waitUntilExit()
+            let started = ContinuousClock.now
+            do {
+                try reopened.save("stale", account: "profile-three")
+                throw AppError.message("The main thread waited for a busy credential writer")
+            } catch ModelAccessError.authorizationPending {}
+            try check(ContinuousClock.now - started < .milliseconds(200) && (try reopened.load("profile-three")).isEmpty,
+                      "A synchronous credential save leaves a locked store unchanged without blocking the UI")
+            var validations = 0
+            try await reopened.saveWhenReady(["profile-three":"synthetic-three"]) { validations += 1 }
+            try check(validations > 1,"A contended save yields and revalidates before committing")
             try check(try store.load("profile-one") == "replacement" && store.load("profile-three") == "synthetic-three",
                 "A concurrent credential writer waits for the lock without losing other profiles")
             try await withThrowingTaskGroup(of: Void.self) { group in

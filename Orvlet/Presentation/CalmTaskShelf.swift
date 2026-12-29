@@ -26,10 +26,9 @@ struct CalmTaskShelf: View {
                     LazyVStack(spacing: 4) {
                         ForEach(rows) { task in
                             if let countdown = model.pendingCardTrash[task.id] {
-                                TaskTrashUndoButton(model: model, task: task, countdown: countdown)
+                                TaskTrashControl(model: model, task: task, request: countdown, location: "shelf")
                                     .frame(height: 42)
                                     .background(.primary.opacity(0.026), in: RoundedRectangle(cornerRadius: 10))
-                                    .accessibilityIdentifier("shelf-trash-undo-" + task.id.uuidString)
                             } else {
                                 row(task)
                                     .opacity(dragged == task.id ? 0.45 : 1)

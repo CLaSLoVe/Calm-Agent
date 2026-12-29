@@ -215,8 +215,17 @@ extension TaskCodeExecuting {
 @MainActor
 final class TaskCodeRuntime: TaskCodeExecuting {
     var timeout: TimeInterval = 3
-    private(set) var runningCount = 0
+    private var running = [ObjectIdentifier: Process]()
+    private var closing = false
+    var runningCount: Int { running.count }
     private static var activeWorkers = 0
+
+    func shutDown() {
+        closing = true
+        for process in running.values where process.isRunning {
+            kill(process.processIdentifier, SIGKILL)
+        }
+    }
     func run(code: String, input: [String: Any] = [:], state: [String: String] = [:]) async throws -> [String: Any] {
         try await worker(["mode": "execute", "code": code, "input": input, "state": state])
     }
@@ -253,7 +262,13 @@ final class TaskCodeRuntime: TaskCodeExecuting {
     }
     private func worker(_ payload: [String: Any]) async throws -> [String: Any] {
         try Task.checkCancellation()
-        while Self.activeWorkers >= 4 { try await Task.sleep(for: .milliseconds(30)) }
+        let slotDeadline = ContinuousClock.now + .seconds(timeout)
+        while Self.activeWorkers >= 4 {
+            guard !closing else { throw CancellationError() }
+            guard .now < slotDeadline else { throw AppError.message("Code execution is busy. Try again shortly.") }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        guard !closing else { throw CancellationError() }
         guard let executable = Bundle.main.executableURL else {
             throw AppError.message("Code execution is busy. Try again shortly.")
         }
@@ -283,21 +298,24 @@ final class TaskCodeRuntime: TaskCodeExecuting {
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
         let (wakeups, signal) = AsyncStream<Void>.makeStream(bufferingPolicy:.bufferingNewest(1))
-        process.terminationHandler = { _ in signal.finish() }
+        // Keep the slot occupied until the OS has actually reaped the worker.
+        // A late process notification must never stall the main event loop.
+        process.terminationHandler = { _ in
+            signal.finish()
+            Task { @MainActor in Self.activeWorkers -= 1 }
+        }
         try process.run()
-        runningCount += 1
+        let id = ObjectIdentifier(process)
+        running[id] = process
         Self.activeWorkers += 1
         defer {
-            if process.isRunning {
-                kill(process.processIdentifier, SIGKILL)
-                process.waitUntilExit()
-            }
-            runningCount -= 1
-            Self.activeWorkers -= 1
+            if !closing && process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            running[id] = nil
         }
         let deadline = ContinuousClock.now.advanced(by: .seconds(timeout))
         func checkDeadline() throws {
             try Task.checkCancellation()
+            guard !closing else { throw CancellationError() }
             guard ContinuousClock.now < deadline else {
                 throw AppError.message("This calculation took too long and was stopped. Simplify it and try again.")
             }
@@ -309,15 +327,17 @@ final class TaskCodeRuntime: TaskCodeExecuting {
             }
         }
         defer { watchdog.cancel() }
-        for await _ in wakeups where process.isRunning {
-            try Task.checkCancellation()
+        for await _ in wakeups {
+            // Process can already have exited while its callback is waiting
+            // for a dispatch thread. Do not filter out the watchdog ticks.
+            try checkDeadline()
+            guard process.isRunning else { break }
             var info = proc_taskinfo()
             let size = Int32(MemoryLayout<proc_taskinfo>.stride)
             if proc_pidinfo(process.processIdentifier, PROC_PIDTASKINFO, 0, &info, size) == size,
                info.pti_resident_size > 256 * 1024 * 1024 {
                 throw AppError.message("The calculation exceeded 256 MiB and was stopped. Reduce its input and retry.")
             }
-            try checkDeadline()
         }
         try checkDeadline()
         let resultData = try Data(contentsOf: output)

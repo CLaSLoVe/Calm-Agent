@@ -58,25 +58,28 @@ extension AppModel {
         guard let event = sideTasks.first(where: { $0.id == id })?.pendingTimerReminderID else { return }
         dismissReminder(event)
     }
-    @discardableResult
-    func timerAction(_ id: UUID, action: String, at now: Date = Date()) -> Bool {
-        guard let command = TimerCommand(rawValue: action),
-              sideTasks.contains(where: { $0.id == id && $0.kind == .timer }) else { return false }
+    func timerOwnerIndex(_ id: UUID) -> Int? {
+        guard sideTasks.contains(where: { $0.id == id && $0.kind == .timer }) else { return nil }
         let ownerID: UUID
         if let view = work.view(id) {
             guard view.layout == .single, let native = work.artifact(view.selected)?.native,
-                  native.kind == .timer, native.id == id || view.closed != true else { return false }
+                  native.kind == .timer, native.id == id || view.closed != true else { return nil }
             ownerID = native.id
         } else {
             ownerID = id
         }
         guard let i = sideTasks.firstIndex(where: { $0.id == ownerID && $0.kind == .timer && $0.timerToolLauncher != true }),
-            ownsTaskClock(sideTasks[i]) else { return false }
+            ownsTaskClock(sideTasks[i]) else { return nil }
+        return i
+    }
+    @discardableResult
+    func timerAction(_ id: UUID, action: String, at now: Date = Date()) -> Bool {
+        guard let command = TimerCommand(rawValue: action), let i = timerOwnerIndex(id) else { return false }
         var task = sideTasks[i]
         guard task.applyTimerCommand(command, at: now) else { return false }
         ToolExecutionScope.current?.effectStarted = true
         sideTasks[i] = task
-        clearPendingTimerAlarm(for: ownerID)
+        clearPendingTimerAlarm(for: task.id)
         commitNativeChanges()
         refreshTaskClock()
         reconcileTasks()

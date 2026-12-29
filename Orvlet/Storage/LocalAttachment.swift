@@ -2,7 +2,7 @@ import AppKit
 import ImageIO
 import UniformTypeIdentifiers
 
-struct LocalAttachment: Codable, Identifiable, Equatable {
+nonisolated struct LocalAttachment: Codable, Identifiable, Equatable, Sendable {
     let id: UUID
     let name: String
     let isImage: Bool
@@ -15,13 +15,13 @@ struct LocalAttachment: Codable, Identifiable, Equatable {
     var canUseAsSource: Bool { produced == true && captured != true && localOnly != true && textHandle != nil }
 }
 
-struct AttachmentStore {
+nonisolated struct AttachmentStore: Sendable {
     typealias Index = [UUID: [LocalAttachment]]
     let directory: URL
     private var manifest: URL { directory.appendingPathComponent("index.json") }
     nonisolated static let maximumBytes = 32 * 1_024 * 1_024
 
-    init(defaults: UserDefaults, desktop: Bool) {
+    @MainActor init(defaults: UserDefaults, desktop: Bool) {
         if desktop {
             directory = URL.applicationSupportDirectory.appendingPathComponent("Orvlet/Attachments", isDirectory: true)
         } else {
@@ -393,7 +393,7 @@ extension AppModel {
 }
 
 extension AttachmentStore {
-    func stage(_ output: WorkflowOutput) throws -> LocalAttachment {
+    @MainActor func stage(_ output: WorkflowOutput) throws -> LocalAttachment {
         guard !output.data.isEmpty, output.data.count <= Self.maximumBytes else { throw CocoaError(.fileWriteOutOfSpace) }
         try prepare()
         let item = LocalAttachment(id:UUID(), name:output.filename,

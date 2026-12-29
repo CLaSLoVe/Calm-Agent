@@ -856,18 +856,24 @@ extension AgentController {
         if var flow = specification["workflow"] as? [String:Any], var steps = flow["steps"] as? [[String:Any]] {
             for index in steps.indices where steps[index]["dependencies"] != nil {
                 let locks = try await observations.resolveDependencies(steps[index]["dependencies"],python:steps[index]["op"] as? String == "python")
+                try Task.checkCancellation()
+                guard revision == steeringRevision, target == presentationDestination() else { throw CancellationError() }
+                if let binding = ToolExecutionScope.current?.deliveryTarget {
+                    try verifyDestination(binding,tool:.presentUi,arguments:input,in:executionLedger)
+                }
                 steps[index]["dependencies"] = try JSONSerialization.jsonObject(with:JSONEncoder().encode(locks))
             }
             flow["steps"] = steps
             specification["workflow"] = flow
         }
-        try ProjectProgram.expand(&specification,model:model,
-                                replacing:patch?.original.definition.actions.compactMap(\.workflow).first)
+        // The executable action and its form must use the same resolved, validated plan.
+        let workflow = try ProjectProgram.expand(&specification,model:model,
+            replacing:patch?.original.definition.actions.compactMap(\.workflow).first)
         if (input["actions"] as? [[String: Any]])?.contains(where: { $0["kind"] as? String == "openRecord" }) == true {
             throw ToolArgumentError(path: "$.actions", issue: "bind source destinations from observed records with read_value or show_readings")
         }
         let formProposal = input["form"] as? [String: Any]
-        let processing = input["workflow"] != nil && input["form"] == nil
+        let processing = workflow != nil && input["form"] == nil
         var formVisuals: (form: TaskForm, blocks: [CardVisual], count: Int)?
         if specification["markup"] == nil, var form = specification["form"] as? [String: Any] {
             let proposed = CardVisual.decodeProposals(form.removeValue(forKey: "visuals"))
@@ -877,7 +883,6 @@ extension AgentController {
             do { try TaskSurface.validateHeader(title:specification["title"] as? String ?? "", fields:composition.inputs.map(\.key),
                 actions:(specification["actions"] as? [[String:Any]] ?? []).compactMap { $0["id"] as? String },
                 state:specification["state"] as? [String:String] ?? [:], formInputs:true) } catch { issues.append(error.localizedDescription) }
-            let workflow = try (input["workflow"] as? [String:Any]).map { try JSONDecoder().decode(ProjectProgram.self,from:JSONSerialization.data(withJSONObject:$0)) }
             do { specification["markup"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(composition.markup(processing:processing,inlineText:workflow?.hasTextPreview == true))) }
             catch { issues.append(error.localizedDescription) }
             guard issues.isEmpty else { throw ToolArgumentError(path:"$.form",issue:issues.joined(separator:" / ")) }
@@ -1105,6 +1110,11 @@ extension AgentController {
         } else {
             publication = nil
             committed = try model.commitTaskSurface(surface, id: activeTaskID, ticket: interfaceTicket)
+            if creating, let app = surface.markup.program, app.height == nil {
+                // Start this new document at the height already measured by
+                // WebKit. Edits keep their last live size until layout settles.
+                model.measuredProjects[activeTaskID] = surface.markup.height
+            }
         }
         if let key = localKey, let run = RequestRun.current, let message = run.submittedDraft?.id {
             run.localProject = (message, committed, key, run.localFiles.map(\.id))
@@ -1155,10 +1165,6 @@ extension AgentController {
                         reply += model.userText(" 尚未用原输入验证上次的问题。", " The previous failure has not been retested with your input.")
                     }
                 }
-            } else if surface.actions.contains(where: { $0.workflow?.connection == .card }),
-                      model.work.artifact(committed)?.cardConnection == nil {
-                reply = model.userText("卡片已创建。点卡片下方的「连接 API」，选择已保存的配置或填写自己的密钥。",
-                                       "Card created. Click Connect API on the card to choose a saved profile or enter your own key.")
             } else if let runtime = surface.runtime {
                 reply = (runtime.refresh?.intervalSeconds ?? 1) > 3
                     ? model.userText("已安排任务。", "Your task is scheduled.")
@@ -1177,9 +1183,6 @@ extension AgentController {
         }
         finishWorkPresentation(keeping:[activeTaskID])
         var receipt: [String:Any] = ["verified":true,"task_id":activeTaskID.uuidString,"actions":surface.actions.map(\.id)]
-        if surface.actions.contains(where: { $0.workflow?.connection == .card }) {
-            receipt["connection"] = model.work.artifact(committed)?.cardConnection == nil ? "awaiting_user_setup" : "bound"
-        }
         if let document = surface.runtime?.refresh?.document,
            let item = model.work.artifact(committed),
            let file = item.file, file.name == document.filename, let text = item.values[document.key],

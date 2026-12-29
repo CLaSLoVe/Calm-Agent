@@ -8,7 +8,7 @@ nonisolated protocol ProgramServiceProtocol {
 
 // The broker accepts a workspace identity, never a sandbox profile or a launcher.
 nonisolated struct ProgramProcess: Codable, Sendable {
-    static let service = "app.orvlet.desktop.ProgramRunner"
+    static let service = FerrilaEdition.identifier + ".ProgramRunner"
     let root:URL
     let paths:[String]
     let command:String?

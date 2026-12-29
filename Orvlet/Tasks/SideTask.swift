@@ -86,7 +86,13 @@ struct SideTask: Identifiable, Codable {
     var prefersSource: Bool? = nil
     var liveValues: [String: String]? = nil
     var isMediaTask: Bool {
-        kind == .web && (listening == true || (mediaPrimary != false && (plan?.hasMediaControls == true)))
+        guard kind == .web else { return false }
+        if listening == true || (mediaPrimary != false && plan?.hasMediaControls == true) { return true }
+        // Closing a player clears listening. During restore the page may have
+        // no media element yet. Retain transport only for the saved recording.
+        guard musicSessionRole != nil, prefersSource != true,
+              let current = musicQueue?.current, let sourceURL else { return false }
+        return MusicTrack.sourceID(sourceURL) == current.id
     }
     var opensSourceByDefault: Bool {
         kind == .web && (prefersSource ?? (!isMediaTask && plan?.markup == nil && markup == nil))

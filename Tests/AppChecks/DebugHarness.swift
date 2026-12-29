@@ -77,6 +77,9 @@
         }
         static var pipelineSuite: String?
         static func startStandalonePilot() -> Bool {
+            if CommandLine.arguments.contains("--check-menu-quit") {
+                BackgroundQuitCheck.run()
+            }
             guard CommandLine.arguments.contains("--pilot-replay") else { return false }
             let app = NSApplication.shared
             let delegate = AppDelegate()
@@ -191,13 +194,8 @@
                 return true
             }
             if mode == .nativeBrowserCheck {
-                #if NATIVE_CHROMIUM
                 Task { await NativeChromiumCheck.start() }
                 return true
-                #else
-                fputs("This check requires the native browser build.\n", stderr)
-                exit(2)
-                #endif
             }
             if mode == .stateMachineCheck, CommandLine.arguments.contains("--probe-command-destinations") {
                 guard CommandLine.arguments.contains("--allow-live-services") else { exit(2) }

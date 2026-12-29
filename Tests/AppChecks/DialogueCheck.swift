@@ -90,9 +90,12 @@ enum DialogueCheck {
         RequestRun.$current.withValue(run) {
             model.deliverReply("Yeast produces carbon dioxide.", kind: .information, taskID: secondThread)
         }
-        try verify(model.answerPreview.page == .answer(first.id, fromList: false) && panel.frame == readingFrame &&
-                   model.answerPreviewRows.count == 2 && model.command == "unsent draft" && model.composerMarked &&
-                   model.dialogue?.choices.first?.title == "Work" && model.commandFocusRequest == focusRequest && !focus.tookFocus,
+        try verify(model.answerPreview.page == .answer(first.id, fromList: false) && panel.frame == readingFrame,
+                   "A concurrent answer preserves the open answer and its frame")
+        try verify(model.commandFocusRequest == focusRequest && !focus.tookFocus,
+                   "A concurrent answer keeps desktop and composer focus unchanged")
+        try verify(model.answerPreviewRows.count == 2 && model.command == "unsent draft" && model.composerMarked &&
+                   model.dialogue?.choices.first?.title == "Work",
                    "A concurrent agent answer leaves the open answer, composition, and pending choice in place")
         try verify(model.copyAnswer(first.id, to: clipboard) && clipboard.string(forType: .string) == original &&
                    !model.unreadReplyIDs.contains(first.id) && model.latestUnreadReply?.taskID == secondThread,
@@ -162,6 +165,92 @@ enum DialogueCheck {
     // Fix the initial proposal so that the live decision under test is the user's reply.
     static func liveIntent() async {
         var checks = [String](), failures = [String]()
+        do {
+            let trial = FreshExperiment(), model = trial.model
+            let app = GoalProtocolCheck.launcher(model)
+            defer {
+                app.commandPanel?.orderOut(nil)
+                app.panel.orderOut(nil)
+                for id in model.detachedIDs { model.removePresentation(id) }
+                trial.finish()
+            }
+            let code = UUID(), other = UUID()
+            func save(_ id: UUID, title: String, marker: String) throws {
+                let program = CardProgram(html:"<output></output><button>Clear</button>",
+                    script:"const o=document.querySelector('output');o.textContent=state.value;document.querySelector('button').onclick=()=>{save({value:'Empty'});o.textContent=state.value}",
+                    valueKey:"value",checks:[.init(selector:"button",expect:["value":"Empty"])],testState:["value":"Example"])
+                try model.commitTaskSurface(TaskSurface(title:title,markup:try program.markup(),fields:[],actions:[],state:["value":marker]),id:id,ticket:nil)
+                model.closeTask(id)
+            }
+            try save(code,title:"二维码生成器",marker:"Pearl-784")
+            try save(other,title:"观星记录簿",marker:"Orion-321")
+            for (text,id,marker) in [("二维码生成工具",code,"Pearl-784"),("帮我调出能把链接做成二维码的那个工具",code,"Pearl-784"),
+                                     ("把我记夜空观测的本子打开",other,"Orion-321")] {
+                let artifact = model.work.view(id)?.selected
+                model.selectChat(true,restoreFocus:false,automatic:true)
+                var start = 0.0
+                try await GoalProtocolCheck.enter(text,model:model,launcher:app,onReturn:{ start = ProcessInfo.processInfo.systemUptime })
+                let elapsed = ProcessInfo.processInfo.systemUptime - start
+                let calls = Diagnostics.events.filter { $0["event"] as? String == "api" }
+                let failure = Diagnostics.events.last { $0["event"] as? String == "model_error" }
+                let quick = Diagnostics.events.last { $0["event"] as? String == "project_decision" }
+                print("Project entry", text, elapsed, "seconds, last API", calls.last?["seconds"] ?? "none",
+                      "fast", quick?["seconds"] ?? "none", quick?["reasonCode"] ?? quick?["choice"] ?? "-",
+                      "failure", failure?["reasonCode"] ?? "none")
+                guard model.work.snapshot.views.count == 2, model.work.view(id)?.selected == artifact,
+                      model.displayedProject(id) != nil else {
+                    model.cancel()
+                    failures.append(text + " did not reveal the saved project")
+                    break
+                }
+                _ = try await GoalProtocolCheck.deliveredWeb(id,model:model,launcher:app,containing:[marker])
+                checks.append(text)
+                model.closeTask(id)
+            }
+            let another = UUID()
+            try save(another,title:"二维码生成工具",marker:"Ink-468")
+            var snapshot = CommandSnapshot(model,owner:nil,forced:false)
+            snapshot.includeSavedProjects(model)
+            for (text, fresh) in [("我想用下之前生成二维码的工具",false),("保留原来的，再单独做一份全新的二维码生成器",true)] {
+                let decision = try await GoalSubmission(request:text,history:[]).firstStep(in:model,snapshot:snapshot)
+                let creation = decision.submission?.deliveries?.contains { $0.evidence == .project && $0.target == "new" } == true
+                let options = Set(decision.projectChoices?.values.map(\.id) ?? [])
+                if fresh ? creation : decision.action == .ask && options == [code,another] {
+                    checks.append(text)
+                } else { failures.append("\(text) got \(decision.action.rawValue) creation=\(creation)") }
+            }
+        } catch { failures.append("Saved project selection: " + Diagnostics.category(error)) }
+        // Exercise the same first decision as a fresh shortcut submission, including
+        // the direct tools. Stop before dispatch so live checks never play audio.
+        do {
+            let trial = FreshExperiment()
+            defer { trial.finish() }
+            let model = trial.model
+            let track = MusicTrack(id: "abcdefghijk", title: "Evening Walk")
+            var player = SideTask(kind: .web, title: track.title)
+            player.musicSessionRole = .shared
+            player.musicQueue = MusicQueue(current: track)
+            player.sourceURL = track.url
+            player.hasMedia = true
+            player.listening = true
+            model.sideTasks = [player]
+            model.commitNativeChanges()
+            model.selectChat(true, automatic: true)
+            for (text, reuse, playing) in [("放点爵士乐", true, true), ("我想听晴天", true, false), ("保留原来的，另开一个播放器放古典乐", false, true)] {
+                model.sideTasks[0].playing = playing
+                var snapshot = CommandSnapshot(model, owner: nil, forced: false)
+                snapshot.includeSavedProjects(model)
+                let goal = GoalSubmission(request: text, history: [])
+                let decision = try await goal.firstStep(in: model, snapshot: snapshot)
+                let selected = try snapshot.resolve(decision, in: model)
+                if decision.action == .task && selected == (reuse ? player.id : nil)
+                    && decision.submission?.deliveries?.first?.evidence == .effect && decision.submission?.deliveries?.first?.binding == nil {
+                    checks.append(text)
+                } else {
+                    failures.append("\(text) got \(decision.action.rawValue) target=\(decision.target ?? "none") direct=\(decision.initialCall != nil)")
+                }
+            }
+        } catch { failures.append("Shortcut activity selection: " + Diagnostics.category(error)) }
         let proposals = [
             ("开个番茄钟", "专注 25 分钟，可以吗？", "好的", 1500.0),
             ("设一个泡茶倒计时", "计时三分钟，好吗？", "按你说的来", 180.0),
@@ -195,7 +284,9 @@ enum DialogueCheck {
             else { failures.append(input + " / " + response + " did not deliver exactly one verified object") }
         }
         let report = URL(fileURLWithPath: "/tmp/orvlet-intent-live.json")
-        try? JSONSerialization.data(withJSONObject: ["checks":checks,"failures":failures,"ok":failures.isEmpty]).write(to:report)
+        if let data = try? JSONSerialization.data(withJSONObject: ["checks":checks,"failures":failures,"ok":failures.isEmpty]) {
+            do { try data.write(to:report) } catch { FileHandle.standardOutput.write(data) }
+        }
         exit(failures.isEmpty ? 0 : 1)
     }
 

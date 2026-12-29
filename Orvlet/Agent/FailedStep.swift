@@ -5,12 +5,15 @@ struct FailedStep {
     static let tools: Set<String> = ["present_ui", "query_api", "build_data_tool", "run_code", "compose_ui"]
     let name: String
     let arguments: [String: Any]
+    let callID: String?
     let cardDraft: ProgramWorkspace.CardDraft?
     private let completeArguments: [String:Any]?
     // Once the normal replan is spent, only the rejected draft can be revised.
     var draftOnly: DraftScope?
-    @MainActor init(name: String, arguments: [String: Any], cardDraft: ProgramWorkspace.CardDraft? = nil, previous: FailedStep? = nil) {
+    @MainActor init(name: String, arguments: [String: Any], callID: String? = nil,
+                    cardDraft: ProgramWorkspace.CardDraft? = nil, previous: FailedStep? = nil) {
         self.name = name
+        self.callID = callID
         self.arguments = ToolContract.normalizedCardArguments(name, arguments)
         self.cardDraft = cardDraft
         // An invalid delta may also have changed checks, bindings or options.
@@ -22,17 +25,69 @@ struct FailedStep {
         } else { completeArguments = nil }
     }
 
+    // Only the most recent tool batch is guaranteed to survive history
+    // compaction. Compare the actual provider input, including JSON types.
+    @MainActor func isInLatestBatch(_ turns: [AgentHistory.Message], endpoint: Endpoint) -> Bool {
+        guard let callID, let turn = turns.last(where: { $0["tool_calls"] != nil }),
+              turn["role"] as? String == "assistant",
+              let expected = try? JSONSerialization.data(withJSONObject: arguments, options: .sortedKeys) else { return false }
+        func sameArguments(_ value: Any?) -> Bool {
+            let decoded: Any?
+            if let raw = value as? String {
+                if raw.utf8.elementsEqual(expected) { return true }
+                decoded = try? JSONSerialization.jsonObject(with: Data(raw.utf8))
+            } else { decoded = value }
+            guard let object = decoded as? [String:Any] else { return false }
+            return (try? JSONSerialization.data(withJSONObject:object, options:.sortedKeys)) == expected
+        }
+        if let items = ModelWire.history(turn, endpoint:endpoint) {
+            return items.contains { item in
+                guard item["name"] as? String == name else { return false }
+                switch item["type"] as? String {
+                case "function_call": return item["call_id"] as? String == callID && sameArguments(item["arguments"])
+                case "tool_use": return item["id"] as? String == callID && sameArguments(item["input"])
+                default: return false
+                }
+            }
+        }
+        guard let calls = turn["tool_calls"] as? [AgentHistory.Message] else { return false }
+        return calls.contains { call in
+            guard call["id"] as? String == callID, let function = call["function"] as? AgentHistory.Message,
+                  function["name"] as? String == name else { return false }
+            return sameArguments(function["arguments"])
+        }
+    }
+
     static let schema = ToolSchema.function("repair_step",
         "Repair the retained failed tool call. Patch only the affected arguments. Use the exact reported field path as a changes key to replace one value, including a single array item. For example a key named $.actions[0].code replaces only that handler body. Nested object patches also merge. Other arguments and verified work are preserved. Send changes as an object. Set an unexpected key to null to remove it. Example: {\u{22}checks\u{22}:[...]}. The host reruns validation before publishing.",
         ["changes": ["type": ["object", "string"]]], required: ["changes"])
 
+    // A rejected full program still belongs to this proposal. An edit of a
+    // saved project has a separate, versioned base and uses changes.appEdit.
+    var retainedApp: [String:Any]? {
+        guard name == "present_ui", cardDraft == nil, arguments["appEdit"] == nil else { return nil }
+        if case .field(let key) = draftOnly, key != "app" { return nil }
+        return arguments["app"] as? [String:Any]
+    }
+
     func repaired(_ input: [String: Any], amending: () -> Void = {}) throws -> [String: Any] {
-        let changes: [String: Any]?
-        if let patch = input["changes"] as? [String: Any] { changes = patch }
+        let raw: [String: Any]?
+        if let patch = input["changes"] as? [String: Any] { raw = patch }
         else if let encoded = input["changes"] as? String, encoded.utf8.count <= 120_000 {
-            changes = try JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: Any]
-        } else { changes = nil }
-        guard let changes, JSONText.encode(changes).utf8.count <= 120_000 else { throw ToolArgumentError(path: "$.changes", issue: "supply the corrected argument(s) as a JSON object") }
+            raw = try JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: Any]
+        } else { raw = nil }
+        guard var changes = raw, JSONText.encode(changes).utf8.count <= 120_000 else { throw ToolArgumentError(path: "$.changes", issue: "supply the corrected argument(s) as a JSON object") }
+        if name == "present_ui", let edits = changes["edits"] {
+            guard let app = retainedApp, changes.count == 1,
+                  let edits = edits as? [[String:String]],
+                  edits.allSatisfy({ Set($0.keys) == ["part","find","replace"] }) else {
+                throw ToolArgumentError(path:"$.changes.edits", issue:"Use edits alone on a retained full app. Each edit needs part, find and replace.")
+            }
+            let sections = app.filter { CardProgram.editableParts.contains($0.key) }.compactMapValues { $0 as? String }
+            // Merge just the code back into the original call. All checks,
+            // state and resource bindings go through normal validation again.
+            changes = ["app":try CardProgram.applying(["edits":edits], to:sections, at:"$.changes")]
+        }
         func merge(_ previous: [String: Any], _ patch: [String: Any]) -> [String: Any] {
             var result = previous
             for (key, value) in patch {

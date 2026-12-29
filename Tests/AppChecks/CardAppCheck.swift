@@ -1192,6 +1192,119 @@ enum CardAppCheck {
         catch let error as ToolArgumentError where error.path == "$.app.checks" {}
     }
 
+    static func stateBinding(_ panel:NSPanel) async throws {
+        try await WebRenderer.shared.wait()
+        let session = CardAppSession(), size = panel.contentLayoutRect.size
+        session.privateClipboard = true
+        let web = session.makeView()
+        panel.setContentSize(NSSize(width:284,height:190))
+        panel.contentView = web
+        defer { session.invalidate(); panel.contentView = nil; panel.setContentSize(size) }
+        var writes = [String](), rejections = 0
+        session.persist = { patch in
+            guard let value = patch["trail"] else {return false}
+            writes.append(value)
+            return !value.hasSuffix("X")
+        }
+        session.onFileError = { _,_ in rejections += 1 }
+        let app = CardProgram(html:"""
+            <main class="calm-stack"><output></output><div class="calm-columns">
+            <button id="B">Birch</button><button id="C">Cedar</button></div></main>
+            """, script:"""
+            const output=document.querySelector('output');
+            const change=bindState(s=>output.textContent=s.trail);
+            window.jobs=[];
+            window.replaceTrail=trail=>jobs.push(change({trail}).then(String,e=>e.name));
+            for(const b of document.querySelectorAll('button')) b.onclick=()=>replaceTrail(state.trail+b.id);
+            """, valueKey:"trail", checks:[.init(selector:"#B",expect:["trail":"AB"],text:"AB",resultSelector:"output")])
+        session.load(try app.markup(),state:["trail":"A"])
+        try await GoalProtocolCheck.waitFor { session.ready || session.issue != nil }
+        guard session.ready else { throw PipelineFailure.presentation }
+        let seen = try await web.callAsyncJavaScript("""
+            const text=()=>document.querySelector('output').textContent;
+            const [b,c]=document.querySelectorAll('button');
+            const result=[text()];
+            b.click();c.click();
+            result.push(text(),...(await Promise.all(jobs)));
+            replaceTrail("X");
+            result.push(await jobs[2],text());
+            replaceTrail("X");replaceTrail("BC");
+            result.push(await jobs[3],await jobs[4],text());
+            const left=b.getBoundingClientRect(),right=c.getBoundingClientRect();
+            if (left.width>0 && Math.abs(left.width-right.width)<1 && left.right<right.left &&
+                Math.abs(left.top-right.top)<1 && right.right<=innerWidth) result.push("fits");
+            return result;
+            """, arguments:[:],in:nil,contentWorld:.page) as? [String]
+        guard seen == ["A","ABC","saved","saved","InvalidStateError","ABC","InvalidStateError","saved","BC","fits"],
+              session.state["trail"] == "BC", rejections == 2, writes == ["AB","ABC","X","X","BC"] else {
+            throw AppError.message("Local projections lost an edit, a save rejection or their compact layout.")
+        }
+        let toggles = try await web.callAsyncJavaScript("""
+            const [a,b]=document.querySelectorAll('button');
+            const rect=()=>JSON.stringify(a.getBoundingClientRect());
+            const fill=el=>getComputedStyle(el).backgroundColor;
+            const before=rect();
+            for(const attr of ['aria-pressed','aria-checked','aria-selected']){
+                a.setAttribute(attr,'true'); b.setAttribute(attr,'false');
+                if(fill(a)===fill(b)||fill(a)===getComputedStyle(a).color||rect()!==before)return false;
+                a.removeAttribute(attr); b.removeAttribute(attr);
+            }
+            a.setAttribute('aria-pressed','true');
+            a.style.backgroundColor='rgb(4, 32, 85)';
+            return fill(a)==='rgb(4, 32, 85)' && rect()===before;
+            """, arguments:[:],in:nil,contentWorld:.page) as? Bool
+        guard toggles == true else { throw AppError.message("Toggle states lost their feedback, layout or custom fill.") }
+    }
+
+    private static func downloadBinding(_ panel:NSPanel) async throws {
+        let session = CardAppSession()
+        session.privateClipboard = true
+        let web = session.makeView()
+        panel.contentView = web
+        defer { session.invalidate(); panel.contentView = nil }
+        let app = CardProgram(html:"""
+            <input value="data:text/plain,café">
+            <button id="save" data-download="note">Save</button>
+            <button id="binary" data-download="bytes">Bytes</button>
+            <button id="reject" data-download="unavailable">Unavailable</button>
+            """,script:"""
+            const q = key => document.querySelector(key);
+            window.reads = 0;
+            bindDownload(q('#save'),'note.txt',()=>{window.reads++;return q('input').value});
+            bindDownload(q('#binary'),'raw.bin',async()=>new Blob([new Uint8Array([0,255,65])]));
+            bindDownload(q('#reject'),'empty.txt',()=>{throw Error('no content')});
+            """,checks:[.init(selector:"#save",download:"note.txt")])
+        session.load(try app.markup(),state:[:])
+        try await GoalProtocolCheck.waitFor { session.ready || session.issue != nil }
+        let reads = try await web.evaluateJavaScript("document.querySelector('#save').click(); window.reads") as? Int
+        guard reads == 0, session.exportResult == nil else { throw AppError.message("A script triggered a download.") }
+        func press(_ button:String, filename:String, bytes:Data, cancel:Bool = false) async throws {
+            try await CardAppProbe.click(web,button)
+            try await GoalProtocolCheck.waitFor { session.exported != nil || session.issue != nil }
+            guard let output = session.exported, output.filename == filename, output.data == bytes else {
+                throw AppError.message("The download did not contain the result at the time of the click.")
+            }
+            if cancel {
+                session.finishExport(to:nil)
+                guard session.exportResult == .cancelled, session.issue == nil else { throw PipelineFailure.execution }
+                return
+            }
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "-" + filename)
+            defer { try? FileManager.default.removeItem(at:url) }
+            session.finishExport(to:url)
+            guard session.exportResult == .saved, try Data(contentsOf:url) == bytes else { throw PipelineFailure.execution }
+        }
+        try await press("#save",filename:"note.txt",bytes:Data("data:text/plain,café".utf8),cancel:true)
+        let literal = "  002 + %41 / #23 & Cafe\u{301} 记录  "
+        _ = try await web.callAsyncJavaScript("document.querySelector('input').value = literal",
+                                             arguments:["literal":literal],in:nil,contentWorld:.page)
+        try await press("#save",filename:"note.txt",bytes:Data(literal.utf8))
+        try await press("#binary",filename:"raw.bin",bytes:Data([0,255,65]))
+        try await CardAppProbe.click(web,"#reject")
+        try await GoalProtocolCheck.waitFor { session.exportResult == .failed }
+        guard session.exported == nil, session.issue != nil else { throw AppError.message("An invalid export reused old bytes.") }
+    }
+
     private static func runtimeReceipts(_ panel:NSPanel) async throws {
         var failures = [String]()
         let session = CardAppSession()
@@ -1341,6 +1454,10 @@ enum CardAppCheck {
         results.append("Reading cards use the same controls and retain the choice through follow-ups without replaying earlier inputs")
         try await cardModelSettings()
         results.append("Card generation defaults to Luna Standard and keeps per-card settings separate from response modes and custom endpoints")
+        try await stateBinding(panel)
+        results.append("Two immediate gestures persist in order, a failed save redraws the prior value and a later edit survives")
+        try await downloadBinding(panel)
+        results.append("A bound download reads the latest text or binary once per real click, supports cancellation and rejects missing output")
         try await runtimeReceipts(panel)
         results.append("Save and export receipts reflect actual outcomes, shortcuts and validity are honored, each asserted effect needs its own proof")
         try await pasteText()

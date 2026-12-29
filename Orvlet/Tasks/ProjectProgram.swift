@@ -42,16 +42,13 @@ struct ProjectProgram: Codable, Equatable {
     var expected: String?
     var format: String?
     var history: Bool?
-    enum Connection: String, Codable { case main, card }
-    var connection: Connection?
 
     var streamsText: Bool {
         steps.last?.op == .generate && steps.last?.output == nil && ["txt", "md"].contains(format ?? "txt")
     }
 
     func sharesModelContext(with prior: ProjectProgram?) -> Bool {
-        history == true && prior?.history == true && prior?.source == source && prior?.steps == steps &&
-            (prior?.connection ?? .main) == (connection ?? .main)
+        history == true && prior?.history == true && prior?.source == source && prior?.steps == steps
     }
 
     @MainActor func appendingTurn(to prior: [CardTurn], input: String, output: String) -> [CardTurn]? {
@@ -102,7 +99,6 @@ struct ProjectProgram: Codable, Equatable {
             "label":["type":"string","description":"Required when the host creates the input. Omit for an app with its own input."],
             "button":["type":"string","minLength":1,"maxLength":30,"description":"Short action name for default forms. Custom controls keep their own contents." ] as [String:Any],
             "history":["type":"boolean","description":"For field input with model steps and text output, include recent successful exchanges in each model call. Remember the original input and final text or validated JSON only. Off by default."],
-            "connection":["type":"string","enum":["main","card"],"description":"generate uses the configured main model by default. For a separate provider or the user's own API key use card. The native API control connects a saved profile or a new key on the card. No key needed to build. Do not implement credential fields or networking in the app."] as [String:Any],
             "sample":["type":"string","description":"Use a small fictional example suitable for external review, covering the requested behavior. Put private-looking boundary values in local program checks. For textFiles encode at least two distinct file texts in order as a JSON array of strings."],
             "expected":["type":"string","description":"Exact output text for the synthetic sample. For JSON use the requested top-level shape and preserve the order of inputs."],
             "format":["type":"string","description":"For text only. Use a lowercase plain text, delimited text, Markdown or JSON extension without a dot."]
@@ -117,9 +113,6 @@ struct ProjectProgram: Codable, Equatable {
         }
         if history == true && (source != .field || !usesModel || !producesText) {
             throw ToolArgumentError(path: "$.workflow.history", issue: "History needs field input, a model step and a text result.")
-        }
-        if connection != nil && !usesModel {
-            throw ToolArgumentError(path: "$.workflow.connection", issue: "A model connection needs a generate step.")
         }
         if usesModel && source == .files {
             throw ToolArgumentError(path:"$.workflow",issue:"User-selected arbitrary files are local only. Use an explicitly disclosed source for model input.")
@@ -206,7 +199,8 @@ struct ProjectProgram: Codable, Equatable {
         return true
     }
 
-    @MainActor static func expand(_ spec: inout [String: Any], model: AppModel, replacing previous: Self? = nil) throws {
+    @MainActor @discardableResult
+    static func expand(_ spec: inout [String: Any], model: AppModel, replacing previous: Self? = nil) throws -> Self? {
         let chinese = CardMarkup.localeIdentifier(for:model.settings.preferredInterfaceLanguage)?.hasPrefix("zh") == true
         if let previous, previous.usesModel, var markup = spec["markup"] as? [String:Any] {
             var document = markup["program"] as? [String:Any] ?? markup
@@ -216,9 +210,8 @@ struct ProjectProgram: Codable, Equatable {
                 spec["markup"] = markup
             }
         }
-        guard let raw = spec.removeValue(forKey:"workflow") else { return }
-        var plan = try JSONDecoder().decode(Self.self, from: JSONSerialization.data(withJSONObject:raw))
-        if plan.usesModel, plan.connection == nil { plan.connection = previous?.connection }
+        guard let raw = spec.removeValue(forKey:"workflow") else { return nil }
+        let plan = try JSONDecoder().decode(Self.self, from: JSONSerialization.data(withJSONObject:raw))
         try plan.validate()
         guard spec["preset"] == nil else {
             throw AppError.message("Use a form or markup for workflow controls. The clock preset replaces all controls.")
@@ -246,7 +239,7 @@ struct ProjectProgram: Codable, Equatable {
                 if !fields.contains("input") { fields.append("input") }
                 spec["fields"] = fields
             }
-            return
+            return plan
         }
         var form = spec["form"] as? [String:Any] ?? [:]
         var inputs = form["inputs"] as? [[String:Any]] ?? []
@@ -272,32 +265,30 @@ struct ProjectProgram: Codable, Equatable {
         form["buttons"] = buttons
         form["compactKey"] = form["compactKey"] ?? primary
         spec["form"] = form
+        return plan
     }
 
     enum Value { case artifact(WorkflowOutput), files([URL],[String],[String:String]), text(String), images([Data]), image(Data,String), multimodal(String,[Data]) }
 
     @MainActor func run(_ initial: Value, model: AppModel, testing: Bool = false, userInitiated: Bool = false,
-                        cardModel: CardModel? = nil, artifact: UUID? = nil,
+                        cardModel: CardModel? = nil,
                         history: [CardTurn] = [], onStream: ((String) -> Void)? = nil) async throws -> WorkflowOutput {
         try validate()
-        let binding = artifact.flatMap { model.work.artifact($0)?.cardConnection }
-        if !testing && connection == .card && binding == nil {
-            throw CardModelFailure.message(model.userText("请先在卡片中连接 API。", "Connect an API on this card first."))
-        }
+        let connection = model.settings.mainConnection
         let runtime = CardRuntime.shared
         try runtime.enter(model.settings.commandBarLanguage)
         defer { runtime.leave() }
-        let workload: ModelWorkload = testing ? .background : .card(cardModel ?? model.settings.defaultCardModel)
+        let workload = ModelWorkload.card(cardModel ?? model.settings.defaultCardModel)
         return try await DecisionLimit.run(seconds:90) {
             try await execute(initial, model: model, workload: workload, testing: testing, userInitiated: userInitiated && !testing,
-                              artifact: artifact, binding: binding,
+                              connection: connection,
                               history: self.history == true && !testing ? history : [],
                               onStream: streamsText && !testing ? onStream : nil)
         }
     }
 
     private func execute(_ initial: Value, model: AppModel, workload: ModelWorkload, testing: Bool, userInitiated: Bool,
-                         artifact: UUID?, binding: CardConnection?,
+                         connection: ModelConnection,
                          history: [CardTurn], onStream: ((String) -> Void)?) async throws -> WorkflowOutput {
         var value = initial
         var retained = [0:initial]
@@ -333,24 +324,14 @@ struct ProjectProgram: Codable, Equatable {
                 case (_, .python):
                     value = .artifact(try await step.process(value, joined: joined))
                 case (_, .generate):
-                    if testing, connection == .card {
-                        // Exercise the local pipeline before setup without billing
-                        // another account or claiming a provider response.
+                    if testing {
+                        // Exercise downstream steps and clipboard output locally during creation.
                         value = .text(step.output.map { JSONText.encode($0.mapValues(\.sample)) }
                                       ?? (format == "json" ? "{}" : "Sample output"))
                         break
                     }
-                    var selected: ModelConnection?
-                    if let binding {
-                        guard userInitiated, let artifact, model.work.artifact(artifact)?.cardConnection == binding,
-                              let resolved = binding.resolve(for: artifact, settings: model.settings) else {
-                            throw CardModelFailure.message(model.userText("此连接已更改，请在卡片中重新选择 API。",
-                                                                        "Connection changed. Select the API again on this card."))
-                        }
-                        selected = resolved
-                    }
                     value = .text(try await CardInference.generate(value, step: step, model: model, workload: workload, userInitiated: directSend,
-                        history: history, onStream: index == steps.count - 1 ? onStream : nil, selected: selected))
+                        history: history, onStream: index == steps.count - 1 ? onStream : nil, connection: connection))
                     directSend = false
                 case (.multimodal(let text,let images),.transform):
                     value = .multimodal(try await model.taskCode.transform(code:step.code ?? "",text:text,dependencies:step.dependencies ?? [],modules:step.scripts), images)
@@ -434,8 +415,8 @@ struct ProjectProgram: Codable, Equatable {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         let clipboard = try output.copy(to:board)
-        if connection == .card {
-            return ("Local workflow and copy checked using synthetic model output. Connect a profile or key via API on the card. No provider call was made.", nil, false, clipboard)
+        if usesModel {
+            return ("Local workflow and copy checked using synthetic model output. No provider call was made.", nil, false, clipboard)
         }
         var example: String?
         let actual = output.data.count <= 65_536 ? String(data:output.data,encoding:.utf8) : nil

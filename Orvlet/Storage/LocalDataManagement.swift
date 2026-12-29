@@ -126,7 +126,7 @@ extension AppModel {
         !busy && queuedTaskRequests.isEmpty && globalRoutingTask == nil && !buildingSurface && interfaceJobs.isEmpty
             && taskActionJobs.isEmpty
     }
-    var canClearLocalData: Bool { canClearChatMessages }
+    var canClearLocalData: Bool { canClearChatMessages && !exportingContent }
     func storedBytes(for kind: LocalDataKind) -> Int {
         switch kind {
         case .interfaces:

@@ -23,11 +23,13 @@ final class AppModel: ObservableObject {
     lazy var attachedCardSizes = AttachedCardSize.load(preferences)
     var resizingCard: (id: UUID, size: NSSize)?
     var measuredProjects: [UUID: CGFloat] = [:]
+    var pendingAttachedFit: Task<Void,Never>?
     lazy var edgeHover = EdgeStripHover(model: self)
     var onEdgeMove: ((EdgeMove) -> Void)?
     weak var activityStrip: UserActivityStrip?
     @Published var showsRequestProgress = false { didSet { refreshStackAttention() } }
-    @Published var pendingCardTrash: [UUID: CardTrashCountdown] = [:] { didSet { refreshStackAttention() } }
+    @Published var pendingCardTrash: [UUID: CardTrashRequest] = [:] { didSet { refreshStackAttention() } }
+    let operationPrompts: OperationPrompts
     var libraryUndoPanel: NSPanel?
     var cardLibraryWindow: NSWindow?
     weak var settingsWindow: NSWindow?
@@ -48,6 +50,9 @@ final class AppModel: ObservableObject {
     var taskAliases: [UUID: UUID] = [:]
     var globalRoutingTask: Task<Void, Never>?
     @Published var routingMessage = ""
+    @Published var verifiedModelKey: VerifiedModelKey?
+    @Published var modelKeyIssue: ModelKeyIssue?
+    @Published var showModelKeyPrompt = false
     @Published var mainServiceState = "unknown"
     @Published var fastServiceState = "unknown"
     var fastTriageRetryAfter = Date.distantPast
@@ -68,6 +73,8 @@ final class AppModel: ObservableObject {
         var testPointerDisplay: PresentationDisplay?
         var testMicrophoneReadiness: AccessReadiness = .permissionNeeded
         var pressedMouseButtonsOverride: Int?
+        var modelKeyProbe: ((ModelConnection, String) async throws -> [String: Any])?
+        var testCredentials: LocalCredentials?
         var readinessConnectionsOverride: (() async -> Void)?
         var readinessStorageOverride: (() throws -> Void)?
     #endif
@@ -109,6 +116,10 @@ final class AppModel: ObservableObject {
         let detail = windowSize
         return NSSize(width: detail.width, height: detail.height + (feedback == nil ? 0 : feedbackSize.height))
     }
+    weak var requestObserver: (any RequestObserver)?
+    #if FERRILA_TRACELAB
+    lazy var traceLab = TraceLabLog(model: self)
+    #endif
     lazy var barContext = BarContext(model: self)
     lazy var predictionEngine = PredictionEngine(model: self)
     lazy var presentationMemory = PresentationMemory(model: self)
@@ -152,7 +163,9 @@ final class AppModel: ObservableObject {
     lazy var interfaceMemory = InterfaceMemory(defaults: preferences)
     lazy var taskRanking = TaskRanking(model: self)
     @Published var taskOrder: [UUID] = []
-    @Published var selectedTaskID: UUID?
+    @Published var selectedTaskID: UUID? {
+        didSet { if selectedTaskID != oldValue { pendingAttachedFit?.cancel() } }
+    }
     @Published var interfaceJobs: [UUID: Task<Void, Never>] = [:]
     @Published var taskActivityReceipts: [UUID: TaskActivityReceipt] = [:] { didSet { refreshStackAttention() } }
     @Published var capsuleAttention: [UUID: CapsuleAttention] = [:]
@@ -181,7 +194,12 @@ final class AppModel: ObservableObject {
     var onCommandResize: ((Double) -> Void)?
     var onCommandPanel: ((Bool, Bool) -> Void)?
     @Published var surface = SurfacePlan.empty
-    @Published var collapsed = true { didSet { refreshStackAttention() } }
+    @Published var collapsed = true {
+        didSet {
+            if collapsed { pendingAttachedFit?.cancel() }
+            refreshStackAttention()
+        }
+    }
     var clickExpanded = false
     @Published var menuTracking = false { didSet { refreshStackAttention() } }
     @Published var chatVisible = false
@@ -197,7 +215,6 @@ final class AppModel: ObservableObject {
     private let memoryURL: URL?
     lazy var memoryDB = MemoryDatabase(url: memoryURL)
     lazy var siteMemory = SiteMemory(model: self)
-    @Published var editingCardConnection: UUID?
     lazy var work = WorkRepository(defaults: isLiveTest && preferences === UserDefaults.standard
         ? UserDefaults(suiteName:"orvlet.work.check." + UUID().uuidString)! : preferences, recoverInterrupted: true)
     var extensionStorage: AnyObject?
@@ -230,7 +247,9 @@ final class AppModel: ObservableObject {
     var restoreRevision = 0
     var lastSessionSave = Date.distantPast
     var queuedRestoreAction: (() -> Void)?
-    init(defaults: UserDefaults = .standard, memoryURL: URL? = nil) {
+    init(defaults: UserDefaults = .standard, memoryURL: URL? = nil, operationPrompts: OperationPrompts? = nil) {
+        WebRenderer.shared.start()
+        self.operationPrompts = operationPrompts ?? OperationPrompts()
         #if DEBUG
         let defaults = defaults === UserDefaults.standard && DebugHarness.selected() == .composerInputCheck
             ? UserDefaults(suiteName:FreshExperiment.newSuite())! : defaults
@@ -306,6 +325,8 @@ final class AppModel: ObservableObject {
     var attachmentRedo=[AttachmentEdit]()
     var cutBatch:(batch:AttachmentBatch,name:NSPasteboard.Name,version:Int)?
     let attachmentStore: AttachmentStore
+    @Published var exportingContent = false
+    var attachmentPicker: NSOpenPanel?
     @Published var attachmentDrafts: AttachmentStore.Index = [:]
     var commandApplication: String?
     @Published var updatingSuggestions = false
@@ -405,13 +426,20 @@ final class AppModel: ObservableObject {
     var simulatedPrivacy: [MacPrivacy:AccessReadiness] = [:]
     @Published var simulatedCameraStatus: CameraStatus?
     var commandUnderstandingCheck: (([[String: Any]]) async throws -> String)?
+    var projectDecisionCheck: (([String:Any],[String:String]) async throws -> TriageChoice)?
+    var commandToolCheck: (([[String: Any]], [[String: Any]]) throws -> [String: Any])?
     #endif
     struct PendingSource {
         let selection: String?
         let selectionID: UUID?
+        let trace = RequestTrace.current?.handoff()
         let resume: () -> Void
     }
-    var pendingSource: PendingSource?
+    var pendingSource: PendingSource? {
+        didSet {
+            if pendingSource == nil, let trace = oldValue?.trace, RequestTrace.current !== trace { trace.fail() }
+        }
+    }
     @Published var selectionConsent: SelectionConsent? {
         didSet {
             if selectionConsent == nil {
@@ -427,6 +455,7 @@ final class AppModel: ObservableObject {
     @Published var command = "" {
         didSet {
             if command != oldValue {
+                if command.isEmpty { showModelKeyPrompt = false }
                 commandRevision &+= 1
                 acceptedDialogueIndex = nil
                 if !command.isEmpty {
@@ -565,6 +594,11 @@ final class AppModel: ObservableObject {
     @Published var history: [HistoryEntry] = []
     @Published var settings: AppSettings {
         didSet {
+            if oldValue.mainConnection != settings.mainConnection {
+                connectionCheckTask?.cancel()
+                verifiedModelKey = nil
+                modelKeyIssue = nil
+            }
             if oldValue.capsuleMode != settings.capsuleMode {
                 edgeHover.reset()
                 compactSourceFrames = [:]
@@ -586,7 +620,9 @@ final class AppModel: ObservableObject {
             }
             if oldValue.inactiveStackOpacity != settings.inactiveStackOpacity { onStackOpacity?(stackOpacity) }
             if oldValue.blockAds != settings.blockAds {
-                for browser in liveBrowsers { Task { await browser.configureAdBlocking() } }
+                for browser in liveBrowsers where browser.loadedWebView != nil || browser.systemPage != nil {
+                    Task { await browser.configureAdBlocking() }
+                }
                 if let handoffSource { Task { await handoffSource.configureAdBlocking() } }
             }
         }
@@ -703,9 +739,10 @@ final class AppModel: ObservableObject {
         let continuing = conversationHistoryVisible && conversationTaskID != nil && (dialogue == nil || commandThinking)
         let extra = CommandBarLayout.draftHeight(command, continuing: continuing, lineWidth: composerTextWidth) - CommandBarLayout.editorHeight
             + commandAttachmentHeight
-        if commandThinking && continuing { return historyContentHeight + 100 + extra }
+        let keyHeight = showModelKeyPrompt ? CommandBarLayout.keyPromptHeight : 0
+        if commandThinking && continuing { return historyContentHeight + 100 + extra + keyHeight }
         var height = CommandBarLayout.inputHeight + extra
-        if let dialogue { return height + dialogue.height + (compactConversation == nil ? 0 : 30) }
+        if let dialogue { return height + keyHeight + dialogue.height + (compactConversation == nil ? 0 : 30) }
         if conversationHistoryVisible {
             height = historyContentHeight + 100 + (continuing ? extra : 0)
         } else if selectionConsent != nil {
@@ -713,9 +750,9 @@ final class AppModel: ObservableObject {
         } else if showsCommandList {
             height += 1 + CommandBarLayout.listInset * 2 + Double(commandSuggestionRows.count) * CommandBarLayout.rowHeight
         }
-        if conversationTaskID != nil && mainServiceState == "checking" { height += 32 }
+        if !showModelKeyPrompt && conversationTaskID != nil && mainServiceState == "checking" { height += 32 }
         if lastActionError != nil { height += 42 }
-        return height
+        return height + keyHeight
     }
     var onResize: ((NSSize) -> Void)?
     let presentedCapsules = NSHashTable<ProjectSurface.Marker>.weakObjects()
@@ -724,6 +761,7 @@ final class AppModel: ObservableObject {
     var onHide: (() -> Void)?
     var onShow: (() -> Void)?
     var onSettings: (() -> Void)?
+    var onModelSettings: (() -> Void)?
     var agentTask: Task<Void, Never>? {
         get { currentRun.job }
         set { currentRun.job = newValue }
@@ -806,7 +844,7 @@ final class AppModel: ObservableObject {
         if input["action"] as? String == "media", let operation = input["operation"] as? String,
             ["next", "previous"].contains(operation),
             let task = sideTasks.first(where: { $0.id == browser.id }), task.isMediaTask,
-            MusicTrack.videoID(task.sourceURL ?? "") != nil
+            MusicTrack.sourceID(task.sourceURL ?? "") != nil
         {
             try await performMusicControl(task.id, operation: operation,
                 requestedAt: agent.nativeRequestActive ? agent.requestStartedAt : Date())

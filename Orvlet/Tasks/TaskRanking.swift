@@ -142,7 +142,7 @@ final class TaskRanking {
         var judgments: [String: Double] = [:]
         let decision = model.settings
         let endpoint = decision.fast
-        if decision.useFast, !model.isLiveTest, now.timeIntervalSince(lastJev) >= 300,
+        if model.hasVerifiedModelKey, decision.useFast, !model.isLiveTest, now.timeIntervalSince(lastJev) >= 300,
             decision.decisionAPI.allowsBackground(endpoint)
         {
             lastJev = now

@@ -135,8 +135,7 @@ extension AppModel {
         guard let view = work.view(id),
               view.closed != true, view.layout != .together, view.resourceOnly != true,
               let item = work.artifact(view.selected), workJobs[item.id] == nil,
-              item.cardConnection == nil,
-              item.definition.actions.contains(where: { $0.workflow?.usesModel == true && $0.workflow?.connection != .card }) else { return nil }
+              item.definition.actions.contains(where: { $0.workflow?.usesModel == true }) else { return nil }
         return CardModelSelection(source: .workflow(item.id, revision: item.revision), pinned: item.cardModel,
             fallback: settings.defaultCardModel,
             hasOutput: item.workflowOutput != nil && item.outputPredatesWorkflow != true && item.issue == nil)
@@ -203,9 +202,8 @@ enum CardInference {
 
     static func generate(_ value: ProjectProgram.Value, step: ProjectProgram.Step, model: AppModel, workload: ModelWorkload,
                          userInitiated: Bool, history: [CardTurn], onStream: ((String) -> Void)?,
-                         selected: ModelConnection? = nil) async throws -> String {
+                         connection: ModelConnection) async throws -> String {
         try ProgramAuthority.check()
-        let connection = selected ?? model.settings.mainConnection
         let endpoint = connection.endpoint
         let language = model.settings.commandBarLanguage
         let text: String
@@ -261,21 +259,16 @@ enum CardInference {
         }
         let key: String
         do {
-            if selected != nil {
-                key = endpoint.options.authentication == .none ? "" : try SecretStore.serviceCredentials.load(connection.keyAccount)
-            } else { key = try await connection.loadKey() }
-        }
-        catch {
+            #if DEBUG
+            key = endpoint.options.authentication == .none ? "" : try SecretStore.serviceCredentials.load(connection.keyAccount)
+            #else
+            key = try model.requireVerifiedKey(for: connection)
+            #endif
+        } catch {
             try Task.checkCancellation()
-            if selected != nil {
-                throw CardModelFailure.message(language.text("无法读取卡片的 API 密钥，请检查连接。","Check the API key on this card."))
-            }
             throw CardModelFailure.message(language.text("无法读取主模型凭据，请检查设置后重试。","Check the main model credentials in Settings and retry."))
         }
         guard endpoint.options.authentication == .none || !key.isEmpty else {
-            if selected != nil {
-                throw CardModelFailure.message(language.text("该连接的密钥已移除，请重新连接。","The key was removed. Reconnect this card."))
-            }
             throw CardModelFailure.message(language.text("请在设置里填写主模型密钥后重试。","Set the main model key in Settings and retry."))
         }
         try ProgramAuthority.check()

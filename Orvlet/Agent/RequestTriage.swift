@@ -7,6 +7,17 @@ struct TriageChoice: Decodable {
     let choice: String
     let confidence: Double
     let probabilities: [String: Double]
+
+    // This preview can only open a project. A valid low-confidence answer
+    // defers to the first full decision. No plan has failed or been retried.
+    @MainActor func projectChoice(options: Set<String>) throws -> String? {
+        guard accepted(options:options, threshold:0) != nil else {
+            try DecisionLimit.claimRetry()
+            return nil
+        }
+        return accepted(options:options, threshold:JevRequestTriage.acceptanceThreshold)
+    }
+
     func accepted(options: Set<String>, threshold: Double) -> String? {
         let minimum = choice == "unsure" ? 0 : threshold
         guard type == "choice", options.contains(choice), Set(probabilities.keys) == options,
@@ -130,6 +141,7 @@ struct PreparedRequest {
             "availability": model.sideTasks.contains(where: { $0.id == id && $0.terminalLabel == nil })
                 ? "available" : "archived",
             "terminal": task.terminalLabel ?? "", "intent": task.intent ?? "",
+            "sessionRole": task.musicSessionRole?.rawValue ?? "",
             "method": SavedMethod.signature(task.taskSurface),
             "inputs": Dictionary(
                 uniqueKeysWithValues: (task.taskSurface?.fields ?? []).map {
@@ -178,6 +190,20 @@ enum JevRequestTriage {
     #endif
     static func eligible(_ text: String) -> Bool {
         !text.isEmpty && text.count <= 800 && !containsSensitiveText(text)
+    }
+
+    static func activityContext(_ task: SideTask) -> [String: Any] {
+        var context = [String: Any]()
+        let operations = AgentController.sessionOperations(task).filter(eligible).prefix(12)
+        if !operations.isEmpty { context["operations"] = operations.map { String($0.prefix(80)) } }
+        if task.isMediaTask {
+            context["activity"] = task.isMusicSession
+                ? (task.musicSessionRole == .independent ? "independent music player" : "music player") : "media playback"
+            context["playing"] = task.playing
+        } else if let activity = task.taskSurface?.apiData?.card?.kind.rawValue {
+            context["activity"] = activity
+        }
+        return context
     }
     static func containsSensitiveText(_ text: String) -> Bool {
         sensitiveContent(in: text) != nil
@@ -249,15 +275,7 @@ enum JevRequestTriage {
             if archived.contains(task.id) { candidate["availability"] = "archived" }
             if eligible(task.title) { candidate["title"] = String(task.title.prefix(80)) }
             if let purpose = task.intent, eligible(purpose) { candidate["purpose"] = String(purpose.prefix(240)) }
-            let operations = AgentController.sessionOperations(task).filter { eligible($0) }.prefix(12)
-            if !operations.isEmpty { candidate["operations"] = operations.map { String($0.prefix(80)) } }
-            if task.isMediaTask {
-                candidate["activity"] = task.isMusicSession
-                    ? (task.musicSessionRole == .independent ? "independent music player" : "music player") : "media playback"
-                candidate["playing"] = task.playing
-            } else if let activity = task.taskSurface?.apiData?.card?.kind.rawValue {
-                candidate["activity"] = activity
-            }
+            candidate.merge(activityContext(task)) { current, _ in current }
             if task.taskSurface?.runtime != nil { candidate["runtime"] = true }
             if task.id == explicit { candidate["explicit"] = true }
             candidate["recentEvents"] = events[task.id]

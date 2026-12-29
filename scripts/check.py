@@ -33,11 +33,13 @@ SUITES = {
     'webkit-session': ('--state-machine-check', 'orvlet-webkit-session-checks.json'),
     'settings-motion': ('--state-machine-check', 'orvlet-settings-motion-checks.json'),
     'core': ('--state-machine-check', 'orvlet-core-checks.json'),
+    'tracelab': ('--state-machine-check', 'orvlet-tracelab-checks.json'),
     'card-contracts': ('--state-machine-check', 'orvlet-card-contracts-checks.json'),
     'library': ('--state-machine-check', 'orvlet-library-checks.json'),
     'card-windows': ('--state-machine-check', 'orvlet-card-windows-checks.json'),
     'timer-cadence': ('--state-machine-check', 'orvlet-timer-cadence-checks.json'),
     'memory': ('--memory-check', 'orvlet-memory-checks.json'),
+    'command-intake': ('--check-card-runtime', 'orvlet-command-intake.json'),
     'confirmation': ('--composer-input-check', 'orvlet-confirmation-checks.json'),
     'composer-input': ('--composer-input-check', 'orvlet-composer-input-checks.json'),
     'state-machines': ('--state-machine-check', 'orvlet-state-machine-checks.json'),
@@ -117,6 +119,7 @@ def main() -> int:
     build_mode = parser.add_mutually_exclusive_group()
     build_mode.add_argument('--skip-build', action='store_true')
     build_mode.add_argument('--native', action='store_true', help='Build and test native Chromium in a temporary directory')
+    parser.add_argument('--experiment', action='store_true', help='Run the same WebKit checks with the private integrations enabled')
     parser.add_argument('--cef', choices=['standard', 'media'], help='Select the CEF distribution for --native')
     parser.add_argument('--app', type=Path, help='Explicit native test executable')
     parser.add_argument('--generative-latency', type=Path, metavar='REPORT_DIR',
@@ -137,22 +140,32 @@ def main() -> int:
     if args.full and args.suites:
         parser.error('Choose --full or explicit suites, not both')
     selected = select_suites(args.suites, args.full, args.show_ui)
+    if args.full and not args.experiment:
+        selected = [name for name in selected if name != 'tracelab']
+    if selected == ['tracelab']:
+        args.experiment = True
+    elif 'tracelab' in selected and not args.experiment:
+        parser.error('Pass --experiment to run other checks alongside tracelab')
+    if args.native and (args.experiment or 'tracelab' in selected):
+        parser.error('Private integrations require the WebKit build')
     if any(name not in SUITES for name in selected):
         parser.error('Only local suite names are accepted: ' + ', '.join(SUITES))
-    if not args.show_ui and any(name not in (*BACKGROUND_SUITES, *COMPOSITION_LIVE, 'host-tools', 'delivery-restart', 'confirmation', 'core', 'settings-motion', 'webkit-session', 'card-connections', 'card-connections-live', 'library', 'card-contracts', 'card-windows', 'timer-cadence', 'task-history', 'system-browser', 'native-browser', 'native-video', 'native-adguard', 'native-grouped', 'source-lookup-live', 'prediction-live', 'workflow-live', 'generalization-live', 'resources-live', 'single-image-live', 'photo-card-live', 'resource-file-live', 'project-live', 'public-assets-live', 'project-runtime', 'combinations-live', 'attachments-live', 'collection-live', 'dialogue-live', 'intent-live') for name in selected):
+    if not args.show_ui and any(name not in (*BACKGROUND_SUITES, *COMPOSITION_LIVE, 'command-intake', 'host-tools', 'delivery-restart', 'confirmation', 'core', 'tracelab', 'settings-motion', 'webkit-session', 'card-connections', 'card-connections-live', 'library', 'card-contracts', 'card-windows', 'timer-cadence', 'task-history', 'system-browser', 'native-browser', 'native-video', 'native-adguard', 'native-grouped', 'source-lookup-live', 'prediction-live', 'workflow-live', 'generalization-live', 'resources-live', 'single-image-live', 'photo-card-live', 'resource-file-live', 'project-live', 'public-assets-live', 'project-runtime', 'combinations-live', 'attachments-live', 'collection-live', 'dialogue-live', 'intent-live') for name in selected):
         parser.error('This suite may show windows. Use background suites by default; --show-ui is an explicit opt-in.')
     def interrupted(signum, frame):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupted)
     if sys.platform != 'darwin':
         parser.error('Native checks require a logged-in macOS desktop session')
-    if 'composer-input' in selected or 'core' in selected:
+    if any(name in selected for name in ('composer-input', 'core', 'command-intake')):
         subprocess.run([sys.executable, str(ROOT / 'scripts/intent_boundary.py')], check=True)
     executable = Path('Build/Products/Debug/Ferrila.app/Contents/MacOS/Ferrila')
     if args.native and args.app:
         parser.error('--native builds its own test executable')
     acquire_build_slot()
     if args.skip_build:
+        if args.experiment:
+            executable = Path('Build/Products/Debug/Ferrila 实验版.app/Contents/MacOS/Ferrila')
         app = args.app.resolve() if args.app else ROOT / '.build' / executable
         if not app.is_file():
             parser.error('Debug app missing; build a Debug app or omit --skip-build')
@@ -165,7 +178,8 @@ def main() -> int:
                             'Debug', '--build-root', temporary, *(['--cef', args.cef] if args.cef else [])],
                            cwd=ROOT, check=True)
         else:
-            subprocess.run([str(ROOT / 'scripts/build.sh'), 'Debug'], cwd=ROOT, check=True,
+            variant = ['--experiment'] if args.experiment else []
+            subprocess.run([str(ROOT / 'scripts/build.sh'), 'Debug', *variant], cwd=ROOT, check=True,
                            env={**os.environ, 'ORVLET_DERIVED_DATA': temporary})
         app = args.app.resolve() if args.app else build_root / executable
         if not app.is_file():
@@ -192,7 +206,32 @@ def experiment_state():
                         raise RuntimeError("Test preferences survived cleanup")
 
 
+def check_menu_quit(app, output):
+    # Require the final lifecycle receipt AND actual process exit. Killing a
+    # timed-out test process, or merely enabling the item, cannot satisfy this.
+    for mode in ('normal', 'stalled', 'system-normal', 'system-stalled'):
+        command = [str(app), '--state-machine-check', '--background-checks', '--check-menu-quit']
+        if mode.startswith('system-'):
+            command.append('--system-quit')
+        if mode.endswith('stalled'):
+            command.append('--stalled-cleanup')
+        log = output / f'quit-{mode}.log'
+        with experiment_state() as state, log.open('w') as stream:
+            subprocess.run(command, cwd=ROOT, env={**os.environ, 'ORVLET_CHECK_STATE': state},
+                           stdout=stream, stderr=stream, timeout=30, check=True)
+        if f'Verified menu quit {mode} in ' not in log.read_text(errors='replace'):
+            raise RuntimeError(f'Missing applicationWillTerminate receipt in {log}')
+
+
 def run_suites(args, parser, selected, app):
+    if not args.native:
+        from webkit_editions import STANDARD, EXPERIMENT
+        info = app.parent.parent / 'Info.plist'
+        identity = plistlib.loads(info.read_bytes()).get('CFBundleIdentifier') if info.is_file() else None
+        if args.experiment != (identity == EXPERIMENT):
+            parser.error('The selected Debug app does not match the requested edition')
+        if identity in (STANDARD, EXPERIMENT):
+            print('Testing', identity, flush=True)
     if args.app or args.skip_build or args.generative_latency or 'model-api' in selected or any(name.endswith('-live') for name in selected):
         require_standard_transport(app)
     if args.generative_latency:
@@ -236,7 +275,7 @@ def run_suites(args, parser, selected, app):
                     from project_test_dependencies import prepare
                     prepare(ROOT)
                 flag, filename = SUITES[name]
-                report = (output if name == 'source-lookup-live' else Path('/tmp')) / filename
+                report = (output if name in ('source-lookup-live', 'command-intake') else Path('/tmp')) / filename
                 try:
                     command = [str(app), flag] + ([] if args.show_ui else ['--background-checks'])
                     if name == 'delivery-restart':
@@ -255,6 +294,18 @@ def run_suites(args, parser, selected, app):
                         total += 2
                         print('delivery-restart: both process pairs passed', flush=True)
                         continue
+                    if name == 'command-intake':
+                        # This entry point returns its report on stdout, even in an unsigned Debug app.
+                        with experiment_state() as state, tempfile.TemporaryDirectory() as profile:
+                            env = {**os.environ, 'ORVLET_CHECK_STATE':state, 'ORVLET_NATIVE_CHECK_PROFILE':profile}
+                            started = time.time()
+                            with report.open('wb') as stream:
+                                subprocess.run([str(app),flag,'--background-checks','--command-intake-only','--isolated-web-session'],
+                                               cwd=ROOT, env=env, stdout=stream, timeout=60, check=True)
+                            count = verify_report(report, started)
+                        total += count
+                        print(f'{name}: {count} checks passed', flush=True)
+                        continue
                     if name == 'confirmation':
                         command.append('--confirmation-only')
                     if name == 'card-contracts':
@@ -269,7 +320,7 @@ def run_suites(args, parser, selected, app):
                         command.append('--timer-cadence-only')
                     if name == 'card-connections-live':
                         command.append('--allow-live-services')
-                    if name in ('core', 'settings-motion', 'webkit-session', 'card-connections', 'card-connections-live'):
+                    if name in ('core', 'tracelab', 'settings-motion', 'webkit-session', 'card-connections', 'card-connections-live'):
                         command.append(f'--{name}-only')
                     count = 0
                     native = name in ('native-browser', 'native-video', 'native-adguard', 'native-grouped')
@@ -345,6 +396,9 @@ def run_suites(args, parser, selected, app):
                                     if name == 'native-browser' and native_log.is_file():
                                         shutil.copy2(native_log, output / f'chromium{suffix}.log')
                             count += verify_report(report, phase_started)
+                    if name in ('core', 'state-machines') and not args.native and not args.show_ui:
+                        check_menu_quit(app, output)
+                        count += 2
                     total += count
                     print(f'{name}: {count} checks passed', flush=True)
                 except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
@@ -365,6 +419,12 @@ def run_suites(args, parser, selected, app):
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--windows']:
+        if os.name != 'nt':
+            use_workspace()
+        sys.exit(subprocess.call([sys.executable, str(ROOT / 'Windows/build.py'), 'check', *sys.argv[2:]]))
+    if os.name == 'nt':
+        sys.exit('Use python scripts/check.py --windows for the Windows desktop checks.')
     use_workspace()
     try:
         sys.exit(main())

@@ -11,9 +11,16 @@ struct SourceNavigationBar: View {
     @State private var canGoForward = false
     @State private var error: String?
     @State private var focused = false
+    @State private var web: WKWebView?
 
     private var browser: BrowserController? { taskBrowser ?? model.visibleSourceBrowser }
-    private var web: WKWebView? { taskBrowser?.webView ?? model.visibleHandoff?.webView ?? browser?.webView }
+    // Layout can run before navigation. Follow the bound page as it arrives
+    // without creating a blank page or borrowing a different task's source.
+    private var pageChanges: AnyPublisher<WKWebView?, Never> {
+        if let browser { return browser.$loadedWebView.eraseToAnyPublisher() }
+        if let source = model.visibleHandoff { return source.$webView.eraseToAnyPublisher() }
+        return Just(nil).eraseToAnyPublisher()
+    }
     private var currentAddress: URL? {
         if let page = browser?.systemPage { return page.currentURL }
         return web?.url
@@ -74,6 +81,7 @@ struct SourceNavigationBar: View {
             .accessibilityIdentifier("open-page-externally")
         }
         .font(.system(size: 10)).buttonStyle(.plain).padding(.horizontal, 10).frame(height: 22)
+        .onReceive(pageChanges.removeDuplicates(by: { $0 === $1 })) { web = $0 }
         .onReceive(addressChanges.removeDuplicates()) { address = $0 }
         .onReceive(historyChanges.removeDuplicates(by: { $0.0 == $1.0 && $0.1 == $1.1 })) { history in
             canGoBack = history.0

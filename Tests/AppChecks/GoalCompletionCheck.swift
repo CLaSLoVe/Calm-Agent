@@ -738,6 +738,27 @@ enum GoalCompletionCheck {
         try await GoalProtocolCheck.waitFor { try await web.evaluateJavaScript("document.querySelector('output').textContent") as? String == "7" }
         checks.append("Two rejected interactions and a missing fragment retain the last complete draft. One saved revision produces 7. Decision input bytes \(sizes) in \(Int(-started.timeIntervalSinceNow*1000)) ms.")
         checks.append("Repair present_ui schema bytes \(declarations) versus full declarations \(fullDeclarations). Diagnostics identify the failing index without source.")
+
+        // The binding is on the delivery. A restore needs no new program,
+        // explicit index or second model decision to acknowledge that receipt.
+        model.openTaskConversation(id)
+        var restores = 0
+        model.agent.completionOverride = { _ in
+            restores += 1
+            guard restores == 1 else { throw PipelineFailure.execution }
+            return ["tool_calls":[RequestStep(tool:"present_ui",arguments:#"{"title":"Calibration","restorePrevious":true}"#).call]]
+        }
+        let priorRuns = Set(model.commandRuns.map(\.runID))
+        try await GoalProtocolCheck.enter("恢复上次修改前的版本，保留当前单位",model:model,launcher:launcher)
+        let undo = model.commandRuns.first { !priorRuns.contains($0.runID) }
+        await undo?.job?.value
+        let restored = WorkRepository(defaults:model.preferences)
+        guard restores == 1, undo?.completion.goal == .completed, restored.view(id)?.selected == key,
+              restored.artifact(key)?.revision == before+2, restored.artifact(key)?.values["units"] == "mV",
+              restored.design(key)?.markup?.program?.script == start else {
+            throw AppError.message("The bound restore did not finish exactly once on the original project")
+        }
+        checks.append("A verified single-target restore without an explicit completion flag closes once and retains the live data")
     }
 
     private static func repairInheritedCheck(_ checks: inout [String]) async throws {

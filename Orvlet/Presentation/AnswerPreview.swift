@@ -232,6 +232,9 @@ final class AnswerPreviewWindow {
         hosting.autoresizingMask = [.width, .height]
         window.contentView = hosting
         panel = window
+        #if FERRILA_TRACELAB
+        model.traceLab.answerWindow = window
+        #endif
         return window
     }
 }
@@ -320,6 +323,13 @@ private struct AnswerPreviewView: View {
             .padding(.leading, 16).padding(.trailing, 10).padding(.top, 8)
             Text(excerpt(message))
                 .font(.system(size: 13)).lineSpacing(3).lineLimit(5).textSelection(.enabled)
+                #if FERRILA_TRACELAB
+                .background {
+                    if let session = model.traceLab.session, message.text.count <= 800 {
+                        TraceLabMessage(session: session, message: message.id, excerpt: excerpt(message))
+                    }
+                }
+                #endif
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16).padding(.top, 6)
             Spacer(minLength: 4)

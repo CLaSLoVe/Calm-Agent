@@ -37,17 +37,20 @@ extension AppModel {
         prompt.messageText = "Open web address"
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
         field.placeholderString = "Enter web address"
-        prompt.accessoryView = field
         prompt.addButton(withTitle: "Open")
         prompt.addButton(withTitle: "Cancel")
-        prompt.window.initialFirstResponder = field
-        while prompt.runModal() == .alertFirstButtonReturn {
-            if let url = Self.addressURL(field.stringValue) {
-                openURL(url.absoluteString)
-                onShow?()
+        let revision = browserRevision, previous = webURL, selected = selectedTaskID
+        Task { [weak self, operationPrompts] in
+            let address = await operationPrompts.edit(.address, alert: prompt, field: field) {
+                Self.addressURL($0) == nil ? "Enter a valid web address." : nil
+            }
+            guard let self, let address, let url = Self.addressURL(address) else { return }
+            guard browserRevision == revision, webURL == previous, selectedTaskID == selected else {
+                lastActionError = userText("页面已切换，请重新打开网址。", "The page changed. Open the address again.")
                 return
             }
-            prompt.informativeText = "Enter a valid web address."
+            openURL(url.absoluteString)
+            onShow?()
         }
     }
     static func externalPageURL(_ url: URL?) -> URL? {
@@ -69,7 +72,7 @@ extension AppModel {
             SurfaceCache.pageKey(previous.absoluteString) != SurfaceCache.pageKey(destination.absoluteString),
             let index = sideTasks.firstIndex(where: { $0.id == taskID }),
             sideTasks[index].musicSessionRole != nil || sideTasks[index].musicQueue != nil else { return }
-        if let track = MusicTrack.videoID(previous.absoluteString), MusicTrack.videoID(destination.absoluteString) == track { return }
+        if let track = MusicTrack.sourceID(previous.absoluteString), MusicTrack.sourceID(destination.absoluteString) == track { return }
         if let run = runOwning(taskID), run.context?.musicSessionRole != nil {
             run.context?.expectsPlayback = false
             run.context?.musicSessionRole = nil

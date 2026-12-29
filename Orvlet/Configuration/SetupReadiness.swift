@@ -167,7 +167,7 @@ extension AppModel {
     }
 
     var supportsCloudPrediction: Bool {
-        if settings.main == Endpoint() && settings.profiles.allSatisfy({ $0.endpoint == Endpoint() }) { return true }
+        if settings.needsDefaultModel { return true }
         return settings.modelProvider == .gpt && ModelProvider.provider(for: settings.mainConnection.endpoint) == .gpt
     }
 
@@ -214,7 +214,7 @@ extension AppModel {
     }
     func checkStartupReadiness() {
         #if DEBUG
-            if isLiveTest && readinessConnectionsOverride == nil { return }
+            if usesModelFixtures && readinessConnectionsOverride == nil { return }
         #else
             guard !isLiveTest else { return }
         #endif
@@ -243,11 +243,11 @@ extension AppModel {
                 if let readinessConnectionsOverride {
                     await readinessConnectionsOverride()
                 } else {
-                    checkModelConnections(notify: false)
+                    checkModelConnections()
                     await connectionCheckTask?.value
                 }
             #else
-                checkModelConnections(notify: false)
+                checkModelConnections()
                 await connectionCheckTask?.value
             #endif
             guard !Task.isCancelled else { return }

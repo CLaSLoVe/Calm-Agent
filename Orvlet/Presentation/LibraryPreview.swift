@@ -116,13 +116,14 @@ extension AppModel {
         let job = Task<NSImage?, Never> { [weak self] in
             await prior?.value
             guard !Task.isCancelled, let self else { return nil }
+            guard (try? await WebRenderer.shared.wait()) != nil else { return nil }
             let session = bundled && card.program != nil ? CardAppSession() : nil
             session?.isolated = true
             session?.accent = accent
             session?.reduceMotion = true
             let page = session?.makeView() ?? self.web
             defer { session?.invalidate() }
-            func fit(_ height: CGFloat) {
+            @MainActor func fit(_ height: CGFloat) {
                 let h = min(480, max(206, height.rounded(.up)))
                 page.setFrameSize(NSSize(width: (h * 340 / 206).rounded(), height: h))
             }

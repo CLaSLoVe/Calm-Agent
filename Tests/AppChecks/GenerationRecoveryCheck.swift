@@ -93,6 +93,34 @@
                 guard value else { throw AppError.message(label) }
                 checks.append(label)
             }
+            do {
+                let pending = FailedStep(name:"run_code", arguments:["input":["enabled":true]], callID:"A")
+                var endpoint = Endpoint(baseURL:"https://example.invalid/v1", model:"fixture")
+                for api in ModelAPI.allCases {
+                    endpoint.options.api = api
+                    func turn(_ id: String, _ value: Any) -> [String:Any] {
+                        let input = ["input":["enabled":value]]
+                        let raw = JSONText.encode(input)
+                        let call: [String:Any] = ["id":id, "function":["name":"run_code","arguments":raw]]
+                        var message: [String:Any] = ["role":"assistant", "tool_calls":[call]]
+                        if api != .chatCompletions {
+                            let item: [String:Any] = api == .responses
+                                ? ["type":"function_call","call_id":id,"name":"run_code","arguments":raw]
+                                : ["type":"tool_use","id":id,"name":"run_code","input":input]
+                            message[ModelWire.historyKey] = ["api":api.rawValue,"model":endpoint.model,
+                                "host":"example.invalid","items":[item]] as [String:Any]
+                        }
+                        return message
+                    }
+                    let same = turn("A",true)
+                    var changed = turn("A",1)
+                    if api != .chatCompletions { changed["tool_calls"] = same["tool_calls"] }
+                    try check(pending.isInLatestBatch([same],endpoint:endpoint) &&
+                              !pending.isInLatestBatch([same,turn("B",true)],endpoint:endpoint) &&
+                              !pending.isInLatestBatch([changed],endpoint:endpoint),
+                              "Keep repair data unless the current \(api.title) call contains the exact typed arguments")
+                }
+            }
             let suite = "orvlet.generation." + UUID().uuidString
             let store = UserDefaults(suiteName: suite)!
             defer { store.removePersistentDomain(forName: suite) }

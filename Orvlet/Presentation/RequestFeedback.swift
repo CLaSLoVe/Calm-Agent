@@ -49,6 +49,7 @@ extension AppModel {
             text, isUser: false, taskID: transcript,
             requestID: taskID == nil || taskID == activeRequest?.owner?.id ? activeRequest?.id : nil, verifiedMemoryResult: verifiedResult, excludedFromRecall: localOnly || RequestRun.current?.acceptedCodexDirectory != nil,
             references: kind == .information ? RequestRun.current?.answerReferences : nil, receipt: goalReceipt, replyChoices: choices)
+        if taskID == nil { RequestRun.current?.trace?.reply = messageID }
         if choices != nil { RequestRun.current?.pendingQuestionID = messageID }
         if let dir = RequestRun.current?.acceptedCodexDirectory,
            let i = messages.firstIndex(where:{ $0.id == messageID }) { messages[i].delegatedDirectory = dir }
@@ -262,7 +263,7 @@ struct RequestFeedbackView: View {
                         return
                     }
                     if feedback.kind == .authorization {
-                        model.onSettings?()
+                        model.openModelSettings()
                         return
                     }
                     if let id = feedback.taskID { model.openTaskConversation(id) } else { model.openTaskHistory() }

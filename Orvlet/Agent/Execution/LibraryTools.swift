@@ -70,7 +70,7 @@ extension AgentController {
         case "favorite", "unfavorite": model.favoriteLibraryCards(ids, operation == "favorite")
         case "rename": model.renameLibraryCard(selected[0].id, to: title)
         case "open","fold","window":
-            let deadline = ContinuousClock.now + .seconds(4)
+            let deadline = AppModel.projectDisplayDeadline(renderer:.shared)
             var versions = [UUID:UUID]()
             for item in selected {
                 try Task.checkCancellation()

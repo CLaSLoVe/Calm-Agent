@@ -13,10 +13,9 @@ enum CardConnectionCheck {
         defer { trial.finish() }
         if live {
             guard CommandLine.arguments.contains("--allow-live-services") else { throw PipelineFailure.execution }
-            let card = try await trial.submit("我想在 Ferrila 里做一个能和 AI 多轮对话的聊天卡片。接入 OpenAI API，我会在卡片里配置自己的密钥。")
-            try check(card.modelWorkflow?.connection == .card && card.modelWorkflow?.history == true &&
-                      model.connectionTarget(card.id)?.requiresSetup == true,
-                      "A real composer request creates a conversational card awaiting native API setup")
+            let card = try await trial.submit("我想在 Ferrila 里做一个用现有模型多轮对话的聊天卡片。")
+            try check(card.modelWorkflow?.usesModel == true && card.modelWorkflow?.history == true,
+                      "The composer creates a conversation using the configured model")
             return checks
         }
         guard ProcessInfo.processInfo.environment["ORVLET_CHECK_STATE"] != nil else { throw PipelineFailure.execution }
@@ -25,14 +24,17 @@ enum CardConnectionCheck {
         let profile = ModelProfile(name: "Studio", endpoint: endpoint)
         model.settings = AppSettings()
         model.settings.profiles = [profile]
-        model.settings.main = Endpoint()
+        model.settings.activeProfileID = profile.id
+        model.settings.main = profile.endpoint
         model.settings.appearance = .light
         let credentials = SecretStore.serviceCredentials
         try credentials.save("fixture-saved", account: profile.keyAccount)
-        let plan = ProjectProgram(source: .field, steps: [.init(op: .generate, instruction: "Answer briefly.")],
-                                  history: true, connection: .card)
+        let legacy = #"{"source":"field","steps":[{"op":"generate","instruction":"Answer briefly."}],"history":true,"connection":"card"}"#
+        let plan = try JSONDecoder().decode(ProjectProgram.self, from: Data(legacy.utf8))
         let receipt = try await plan.probe(model: model)
-        try check(receipt.clipboard != nil && receipt.receipt.contains("No provider call"), "Preparation works before credentials exist")
+        try check(receipt.clipboard != nil && receipt.receipt.contains("No provider call") &&
+                  !JSONText.encode(ProjectProgram.schema).contains("\"connection\""),
+                  "Old workflows load and creation checks use local samples without offering a connection")
         let app = CardProgram(html: """
             <main class="calm-stack"><textarea data-field="input"></textarea>
             <button data-action="process">发送</button><output></output></main>
@@ -43,15 +45,6 @@ enum CardConnectionCheck {
             state: ["input":"", "result":"", "workflowStatus":""])
         let id = UUID()
         let artifact = try model.commitTaskSurface(surface, id: id, ticket: nil)
-        func target() throws -> CardConnectionTarget {
-            guard let value = model.connectionTarget(id) else { throw AppError.message("Missing native connection control") }
-            return value
-        }
-        let original = try target()
-        let pending = model.performWorkAction(viewID: id, action: "process", fields: ["input":"First"])
-        try check(pending == nil && model.editingCardConnection == id && model.workflowIssue(for: id) == nil,
-                  "An unconfigured click opens setup without dispatch or failure")
-        model.editingCardConnection = nil
         let panel = NSPanel(contentRect: NSRect(x: -19000, y: -19000, width: 360, height: 270),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
@@ -62,14 +55,6 @@ enum CardConnectionCheck {
             panel.contentView?.layoutSubtreeIfNeeded()
             try await SideScreenCheck.snapshot(panel, path: "/tmp/orvlet-connection-\(name).png")
         }
-        try model.configureCard(original, choice: .personal(base: base, api: .chatCompletions,
-                                                          model: AcceptanceModel.name, key: "fixture-personal"))
-        let configured = try target()
-        let editor = NSHostingView(rootView: CardConnectionEditor(model: model, target: configured))
-        panel.contentView = editor
-        try await render("editor")
-        try check(DebugHarness.accessibleElement("card-api-key", in: editor) != nil &&
-                  DebugHarness.accessibleElement("card-api-reset", in: editor) != nil, "Native credentials can be replaced or removed")
         let card = NSHostingView(rootView: FloatingTaskCard(model: model, id: id, pinned: false))
         card.sizingOptions = []
         panel.contentView = card
@@ -78,51 +63,59 @@ enum CardConnectionCheck {
             return try await web.evaluateJavaScript("!!document.querySelector('button')") as? Bool == true
         }
         guard let web = GoalProtocolCheck.web(card) else { throw PipelineFailure.presentation }
-        for index in 1...2 {
-            _ = try await web.evaluateJavaScript("document.querySelector('textarea').value='Question \(index)'")
+        func send(_ input: String, expecting result: String) async throws {
+            _ = try await web.evaluateJavaScript("document.querySelector('textarea').value=" + JSONText.encode(input))
             try await CardAppProbe.click(web, "button")
             try await GoalProtocolCheck.waitFor {
                 if let issue = model.workflowIssue(for: id) { throw AppError.message(issue) }
-                return model.work.artifact(artifact)?.values["result"] == "personal turn \(index)" && model.workJobs[artifact] == nil
+                return model.work.artifact(artifact)?.values["result"] == result && model.workJobs[artifact] == nil
+            }
+            try await GoalProtocolCheck.waitFor {
+                try await web.evaluateJavaScript("document.querySelector('output').textContent") as? String == result
             }
         }
+        try await send("Question 1", expecting: "saved turn 1")
+        try await send("Question 2", expecting: "saved turn 2")
         try await render("result")
-        let visible = try await web.evaluateJavaScript("document.querySelector('output').textContent") as? String
-        try check(visible == "personal turn 2" && DebugHarness.accessibleElement("card-connection", in: card) != nil,
-                  "Two real WebKit sends use the private account with history and show the second answer")
         let loaded = WorkRepository(defaults: model.preferences)
-        guard let restored = loaded.artifact(artifact), let binding = restored.cardConnection,
-              let account = binding.privateAccount(for: artifact) else { throw PipelineFailure.targetUnavailable }
-        try check(try credentials.load(account) == "fixture-personal" &&
-                  binding.resolve(for: UUID(), settings: model.settings) == nil &&
-                  !String(decoding: try JSONEncoder().encode(restored), as: UTF8.self).contains("fixture-personal") &&
-                  !Diagnostics.supportSummary().contains("fixture-personal"), "Reload preserves the binding without copying its key to project data, other cards or logs")
-        do {
-            try model.configureCard(original, choice: .reset)
-            throw AppError.message("Stale editor accepted")
-        } catch PipelineFailure.targetUnavailable { checks.append("Stale editor cannot overwrite a newer binding") }
-        try model.configureCard(target(), choice: .profile(profile.id, endpoint.completionURL!))
-        try check(try credentials.load(account).isEmpty, "Changing accounts removes the old independent key")
-        await model.performWorkAction(viewID: id, action: "process", fields: ["input":"Another subject"])?.value
-        try check(model.work.artifact(artifact)?.values["result"] == "saved turn 1",
-                  "A selected profile works without resending previous account history")
-        model.settings.profiles[0].endpoint.baseURL = base + "/other"
-        try check(try target().binding?.resolve(for: artifact, settings: model.settings) == nil,
-                  "An edited endpoint cannot reuse the original grant")
-        let resetEditor = NSHostingView(rootView: CardConnectionEditor(model: model, target: try target()))
-        panel.contentView = resetEditor
-        try await Task.sleep(for: .milliseconds(150))
-        guard let reset = DebugHarness.accessibleElement("card-api-reset", in: resetEditor) else { throw PipelineFailure.presentation }
-        _ = reset.perform(#selector(NSAccessibilityProtocol.accessibilityPerformPress))
-        try await GoalProtocolCheck.waitFor { model.work.artifact(artifact)?.cardConnection == nil }
+        guard let restored = loaded.artifact(artifact) else { throw PipelineFailure.targetUnavailable }
+        try check(restored.cardConnection == nil && restored.workflowContext(for: model.settings).count == 2 &&
+                  DebugHarness.accessibleElement("card-connection", in: card) == nil &&
+                  !String(decoding: try JSONEncoder().encode(restored), as: UTF8.self).contains("fixture-saved") &&
+                  !Diagnostics.supportSummary().contains("fixture-saved"),
+                  "Two WebKit sends use the saved key and history without a card connection or copied credentials")
+        guard let destination = endpoint.completionURL, model.work.update(artifact, expecting: restored.revision, { item in
+            item.cardConnection = CardConnection(owner: artifact, source: .profile(id: profile.id, destination: destination))
+            item.contextConnection = nil
+        }) else { throw PipelineFailure.targetUnavailable }
+        let other = ModelProfile(name: "Other", endpoint: endpoint)
+        try credentials.save("fixture-personal", account: other.keyAccount)
+        model.settings.profiles.append(other)
+        try check(model.settings.selectProfile(other.id), "A different account can be selected in Settings")
+        try await send("Another subject", expecting: "personal turn 1")
+        try check(model.work.artifact(artifact)?.displayHistory?.count == 3, "An older binding cannot override Settings or forward another account's history")
+        _ = model.settings.selectProfile(profile.id)
+        try await send("New question", expecting: "saved turn 1")
+        try check(model.work.artifact(artifact)?.displayHistory?.count == 4, "Changing the active profile takes effect on the next send")
+        model.settings.selectModelProvider(.gpt)
+        func picker(_ view: NSView) -> NSPopUpButton? {
+            if let button = view as? NSPopUpButton, button.identifier?.rawValue == "card-model" { return button }
+            for child in view.subviews { if let button = picker(child) { return button } }
+            return nil
+        }
+        try await GoalProtocolCheck.waitFor { picker(card)?.title == "Luna" }
+        try await render("model")
+        for (raw, title) in [("sol","Sol"), ("default","Luna")] {
+            guard let menu = picker(card)?.menu, let index = menu.items.firstIndex(where: {
+                ($0.representedObject as? String) == raw
+            }) else { throw PipelineFailure.presentation }
+            menu.performActionForItem(at: index)
+            try await GoalProtocolCheck.waitFor { picker(card)?.title == title }
+            try check(model.cardModelSelection(id)?.pinned == CardModel(rawValue: raw),
+                      "A previously linked GPT card can choose \(title) without any connection setup")
+        }
         try check(try credentials.load(profile.keyAccount) == "fixture-saved" && !focus.tookFocus,
-                  "Disconnecting keeps shared profiles and desktop focus")
-        try model.configureCard(target(), choice: .personal(base: "https://api.openai.com/v1", api: .responses,
-                                                           model: AcceptanceModel.name, key: "fixture-untransmitted"))
-        let saved = try target().binding?.resolve(for: artifact, settings: model.settings)
-        try check(saved?.endpoint.completionURL?.absoluteString == "https://api.openai.com/v1/responses" &&
-                  saved?.endpoint.model == AcceptanceModel.name, "The native default resolves to the configured OpenAI endpoint and model")
-        try model.configureCard(target(), choice: .reset)
+                  "Card model controls preserve saved keys and desktop focus")
         try await serviceAccess(model, check)
         try await composer(check)
         return checks
@@ -140,22 +133,22 @@ enum CardConnectionCheck {
         model.settings.main = Endpoint(baseURL: "https://example.invalid/v1", model: "fixture")
         model.settings.useFast = false
         model.commandUnderstandingCheck = { _ in
-            #"{"action":"task","location":"window","deliveries":[{"result":"Conversation with user-configured API","target":"new","evidence":"project"}]}"#
+            #"{"action":"task","location":"window","deliveries":[{"result":"Conversation with the configured model","target":"new","evidence":"project"}]}"#
         }
-        let workflow: [String:Any] = ["source":"field","connection":"card","history":true,
+        let workflow: [String:Any] = ["source":"field","history":true,
             "label":"消息","button":"发送","steps":[["op":"generate","instruction":"Answer follow-up questions in Chinese."]]]
         let args: [String:Any] = ["title":"对话","workflow":workflow,"goal":0,"complete":true]
         model.agent.completionOverride = { _ in
             ["tool_calls":[RequestStep(tool: "present_ui", arguments: JSONText.encode(args)).call]]
         }
         model.selectChat(true, restoreFocus: false)
-        try await GoalProtocolCheck.enter("做一张能接着前文回答的对话卡，我会自己在卡片里设置服务和 API 密钥。", model: model, launcher: launcher)
+        try await GoalProtocolCheck.enter("做一张能接着前文回答的对话卡，直接用软件里设置的模型。", model: model, launcher: launcher)
         try await GoalProtocolCheck.waitFor { model.commandRuns.isEmpty }
         guard let task = model.sideTasks.first(where: { $0.modelWorkflow != nil }) else {
             throw AppError.message("Missing composer card. " + (model.messages.last?.text ?? ""))
         }
-        try check(task.modelWorkflow?.history == true && model.connectionTarget(task.id)?.requiresSetup == true,
-                  "The composer delivers a conversational card with setup pending from a fixture decision")
+        try check(task.modelWorkflow?.history == true && task.modelWorkflow?.usesModel == true,
+                  "The composer delivers a conversational card without asking for model setup")
     }
 
     private static func serviceAccess(_ model: AppModel, _ check: (Bool, String) throws -> Void) async throws {

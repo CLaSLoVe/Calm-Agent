@@ -89,6 +89,16 @@ enum StructuredResponse {
                 try DecisionLimit.claimRetry(or: error)
                 if let raw {
                     turns.append(["role": "assistant", "content": String(raw.prefix(36000))])
+                } else if name == "resolve_command",
+                          let calls = response["tool_calls"] as? [[String:Any]], calls.count == 1,
+                          let function = calls.first?["function"] as? [String:Any],
+                          let tool = function["name"] as? String,
+                          alternatives.contains(where:{ ($0["function"] as? [String:Any])?["name"] as? String == tool }),
+                          let arguments = try? Self.arguments(response,named:tool,allowJSON:false) {
+                    // An alternative may be missing just one field. Keep the
+                    // proposed inputs in this same decision so the model can
+                    // repair them without rediscovering a tool or executing it.
+                    turns.append(["role":"assistant","content":JSONText.encode(["tool":tool,"arguments":String(arguments.prefix(36000))])])
                 }
                 let repair: String
                 if name == "resolve_command" {
@@ -96,7 +106,9 @@ enum StructuredResponse {
                     let issue = error as? PipelineFailure == .targetUnavailable
                         ? "A selected reference or revision could not be bound. Check the listed handles and capabilities. Preserve the intended object. If the binding is unclear, ask. Showing a record cannot perform an edit."
                         : argumentError.map { $0.path + " — " + $0.issue } ?? error.localizedDescription
-                    repair = "No action ran. Correct the decision and return one complete tool call. Preserve the requested outcomes. " + issue
+                    let direct = !alternatives.isEmpty
+                        ? " If the proposed tool still fits, correct its arguments and call it directly. Choose the target explicitly. " : " "
+                    repair = "No action ran. Correct the decision and return one complete tool call. Preserve the requested outcomes." + direct + issue
                 } else {
                     let parameters = (schema["function"] as? [String: Any])?["parameters"] ?? [:]
                     repair = "Repair the previous result. Validation: " + error.localizedDescription

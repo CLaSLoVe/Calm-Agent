@@ -7,6 +7,15 @@ final class ProjectEdit {
         let revision: Int
         let program: Data
         let values: [String:String]
+
+        // A receipt for a program edit can survive typing in the same private
+        // app. Operations and assertions about the values still need equality.
+        @MainActor func matchesProgram(_ expected: Self, in work: WorkRepository) -> Bool {
+            if self == expected { return true }
+            return selected == expected.selected && program == expected.program &&
+                work.artifact(selected)?.definition.privateState == true &&
+                work.onlyAppSaves(selected, from: expected.revision, through: revision)
+        }
     }
 
     enum Outcome { case saved, executed, unchanged }
@@ -18,6 +27,17 @@ final class ProjectEdit {
     init(_ id: UUID, in work: WorkRepository) {
         self.id = id
         initial = Self.version(id, in: work.snapshot)
+    }
+
+    // A later member of a batch can receive input while an earlier one is
+    // being edited. Keep the original binding for the dispatcher's write
+    // check. Verification of existing state still requires that exact state.
+    static func canStart(_ goal: DeliveryGoal, view id: UUID, verifying: Bool, in work: WorkRepository) -> Bool {
+        guard let binding = goal.binding, let view = work.view(id), view.closed != true,
+              view.selected == binding.artifact, let item = work.artifact(binding.artifact) else { return false }
+        if item.revision == binding.revision { return true }
+        return !verifying &&
+            goal.canBind(item.id, revision: binding.revision, in: work)
     }
 
     static func version(_ id: UUID, in snapshot: WorkRepository.Snapshot) -> Version? {
@@ -40,9 +60,13 @@ final class ProjectEdit {
         return Version(selected: view.selected, revision: item.revision, program: bytes, values: item.editableValues)
     }
 
-    func published(from previous: WorkRepository.Snapshot, to current: WorkRepository.Snapshot) {
+    func published(from previous: WorkRepository.Snapshot, to current: WorkRepository.Snapshot, in work: WorkRepository) {
         guard let initial, let before = Self.version(id, in: previous), let after = Self.version(id, in: current),
-              before == (operation ?? publication ?? initial), after.selected == initial.selected, after != before else { return }
+              after.selected == initial.selected, after != before else { return }
+        let expected = operation ?? publication ?? initial
+        guard before == expected || (operation == nil && after.program != before.program &&
+              previous.artifacts[before.selected]?.definition.privateState == true &&
+              before.matchesProgram(expected, in: work)) else { return }
         operation = nil
         publication = after
     }
@@ -60,8 +84,12 @@ final class ProjectEdit {
             guard current == operation else { throw EffectUnconfirmed() }
             return .executed
         }
+        if let publication, publication.program != initial.program {
+            guard current.matchesProgram(publication, in: work) else { throw EffectUnconfirmed() }
+            return .saved
+        }
         guard current == (publication ?? initial) else { throw EffectUnconfirmed() }
-        return current.program == initial.program ? .unchanged : .saved
+        return .unchanged
     }
 }
 
@@ -131,10 +159,9 @@ extension AgentController {
             try Task.checkCancellation()
             guard steeringRevision == revision else { throw CancellationError() }
             let title = model.sideTasks.first { $0.id == id }?.title ?? model.userText("已关闭的卡片", "Closed card")
-            guard let binding = members[index].binding, model.work.view(id)?.selected == binding.artifact,
-                model.work.artifact(binding.artifact)?.revision == binding.revision,
-                let card = model.sideTasks.first(where: { $0.id == id }),
-                model.work.view(id)?.closed != true else {
+            let verifying = scope.verifyExisting.contains(id)
+            guard ProjectEdit.canStart(members[index], view: id, verifying: verifying, in: model.work),
+                  let card = model.sideTasks.first(where: { $0.id == id }) else {
                 failures.append(title)
                 continue
             }
@@ -143,7 +170,7 @@ extension AgentController {
             context.submittedTaskID = id
             model.activeRequest = context
             let edit = ProjectEdit(id, in: model.work)
-            if scope.verifyExisting.contains(id) {
+            if verifying {
                 guard (try? edit.outcome(in:model.work)) == .unchanged else { failures.append(title); continue }
                 var data = AgentContext.task(model.modelTaskDescription(card), definition:true)
                 data["verificationOnly"] = true
@@ -186,7 +213,8 @@ extension AgentController {
             try Task.checkCancellation()
             guard revision == steeringRevision else { throw CancellationError() }
             for (index, receipt, edit, title, outcome, observed, _) in candidates {
-                guard observed == ProjectEdit.version(edit.id, in: model.work.snapshot),
+                guard let observed, let now = ProjectEdit.version(edit.id, in: model.work.snapshot),
+                      now == observed || (outcome == .saved && now.matchesProgram(observed, in: model.work)),
                       (try? edit.outcome(in: model.work)) == outcome else { failures.append(title); continue }
                 guard confirmed.contains(edit.id.uuidString) else {
                     if outcome == .saved { saved.append(title) }
@@ -195,7 +223,7 @@ extension AgentController {
                 }
                 if let receipt, let evidence = receipt.outcome {
                     group.record(receipt,for:[index],outcomes:[evidence],existing:[])
-                } else if scope.verifyExisting.contains(edit.id), let observed, outcome == .unchanged {
+                } else if scope.verifyExisting.contains(edit.id), outcome == .unchanged {
                     let proof = RequestExecutionLedger.Receipt(result:[:],verification:.init(reply:title))
                     group.record(proof,for:[index],outcomes:[.existingState(observed.selected,revision:observed.revision)],existing:[])
                 }
@@ -370,6 +398,20 @@ struct LocalCardVersion: Codable {
     let preset: String?
     var protectedInputs: [String:String]?
     var retiredValues: [String:String]?
+
+    // A local program undo can keep every current value, including saves
+    // made while its checks were running. Restoring snapshots or changing
+    // host bindings still requires the exact revision.
+    func preservesPrivateSaves(in view: UUID, from item: WorkArtifact) -> Bool {
+        guard viewID == view, markup.program != nil,
+              protectedInputs == nil, retiredValues == nil,
+              item.definition.privateState == true, definition.privateState == true,
+              item.definition.boundInputKey == definition.boundInputKey,
+              markup.program?.sources?.isEmpty != false else { return false }
+        return [item.definition, definition].allSatisfy {
+            $0.actions.isEmpty && $0.runtime == nil && $0.journal == nil && $0.apiData == nil
+        }
+    }
 
     mutating func preserveData(from item: WorkArtifact, replacingWith surface: TaskSurface) {
         if (item.definition.privateState == true) != (surface.markup.program != nil || surface.privateState == true) {
@@ -549,8 +591,10 @@ struct LocalCardPatch {
               model.workJobs[item.id] == nil, model.journalQueue[item.id] == nil else {
             throw AppError.message("The card changed or is still processing. Inspect its current state and retry the edit.")
         }
+        let restored = restoring ? originalDesign.previousLocalVersion : nil
         guard item.revision == original.revision ||
-                (!restoring && original.definition.privateState == true && surface.markup.program != nil &&
+                ((!restoring || restored?.preservesPrivateSaves(in:view.id, from:item) == true) &&
+                 original.definition.privateState == true && surface.markup.program != nil &&
                  model.work.completionRevision(for:original) == item.revision) else {
             throw ToolArgumentError(path:"$.goal", issue:"The card changed while checking this edit. The edit was not applied.",reasonCode:"project_version_changed")
         }
@@ -580,7 +624,6 @@ struct LocalCardPatch {
         var state = surface.state
         let oldWorkflow = original.definition.actions.compactMap(\.workflow).first
         let workflow = surface.actions.compactMap(\.workflow).first
-        let restored = restoring ? originalDesign.previousLocalVersion : nil
         if let saved = restored?.protectedInputs {
             state = saved
         } else {
@@ -664,8 +707,10 @@ struct LocalCardPatch {
         var restored = publication.before
         let installed = publication.installed.values
         let samePrivacy = (restored.definition.privateState == true) == (item.definition.privateState == true)
-        for key in Set(installed.keys).union(item.values.keys) where samePrivacy && installed[key] != item.values[key] {
-            guard restored.values[key] != nil else {
+        // Never drop a concurrent private save or copy it into a public field
+        // with the same name. The previous version is still available for undo.
+        for key in Set(installed.keys).union(item.values.keys) where installed[key] != item.values[key] {
+            guard samePrivacy, restored.values[key] != nil else {
                 throw AppError.message("New input belongs to this version. Keep it and review the edit before restoring.")
             }
             if changesRuntime && item.definition.runtime?.keys.contains(key) == true { continue }

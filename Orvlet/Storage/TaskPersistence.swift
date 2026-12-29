@@ -156,12 +156,14 @@ extension AppModel {
 
     private func publishNativeResources() {
         let run = RequestRun.current
+        var changed = Set<UUID>()
         for task in sideTasks where work.isNativeOwner(task) {
             let relevant = work.view(task.id) == nil || run?.owns(task.id) == true
             let id = work.syncNative(task, goalID: relevant ? run?.goalID : nil)
             if relevant { run?.retainResult(id) }
-            projectWorkResult(id)
+            changed.insert(id)
         }
+        projectWorkResults(changed)
     }
 
     private var preparingTaskIDs: Set<UUID> {

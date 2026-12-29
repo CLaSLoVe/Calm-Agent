@@ -6,7 +6,84 @@ import WebKit
 /// Export the synthetic artifacts themselves so a separate reader can verify the signed build.
 @MainActor
 enum CardRuntimeDiagnostic {
+    // Validate the actual status menu while a synthetic running card is awaiting
+    // consent. This host never registers a status item or orders a window.
+    private static func checkTrashControl(in model: AppModel) async throws -> String {
+        guard model.isLiveTest, model.sideTasks.isEmpty, model.pendingCardTrash.isEmpty, model.collapsed,
+              NSApp.activationPolicy() == .prohibited, !NSApp.isActive else { throw PipelineFailure.presentation }
+        let timer = try SideTask.countdown(seconds: 600, title: "Kiln", receivedAt: Date())
+        model.sideTasks = [timer]
+        defer {
+            model.pendingCardTrash.removeAll()
+            model.sideTasks.removeAll()
+        }
+        CardCommands(model: model, id: timer.id).delete.perform()
+        guard let request = model.pendingCardTrash[timer.id], case .confirm(true, _) = request.phase,
+              request.owner == timer.id, request.title == timer.title else { throw PipelineFailure.presentation }
+        let delegate = AppDelegate(model: model)
+        let menu = delegate.makeStatusMenu()
+        menu.update()
+        guard NSApp.modalWindow == nil, menu.items.contains(where: { $0.action == #selector(AppDelegate.quit) }),
+              menu.items.allSatisfy({ $0.isEnabled && $0.target === delegate }) else { throw PipelineFailure.presentation }
+        let view = NSHostingView(rootView: TaskTrashControl(model: model, task: timer, request: request)
+            .frame(width: CalmVisualStyle.rowWidth, height: CalmVisualStyle.rowHeight)
+            .background(CalmVisualStyle.windowFill(.light)).environment(\.colorScheme, .light))
+        view.frame.size = NSSize(width: CalmVisualStyle.rowWidth, height: CalmVisualStyle.rowHeight)
+        await Task.yield()
+        view.layoutSubtreeIfNeeded()
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw PipelineFailure.presentation }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        model.undoCardTrash(timer.id, countdown: request)
+        guard model.pendingCardTrash.isEmpty, model.sideTasks.first?.deadline == timer.deadline,
+              view.window == nil, !NSApp.isActive, let png = bitmap.representation(using: .png, properties: [:])
+        else { throw PipelineFailure.presentation }
+        return png.base64EncodedString()
+    }
+
+    private static func dataSettingsPreview(_ model: AppModel, root: URL, board: NSPasteboard) async throws -> String {
+        let host = FerrilaEdition.identifier
+        guard Bundle.main.bundleIdentifier == host, AgentMemoryReset.desktop.domain == host,
+              model.settings.shortcut == .optionSpace, model.edgeParking == EdgeParking(),
+              model.requestObserver == nil else { throw PipelineFailure.execution }
+        #if FERRILA_TRACELAB
+        let log = model.traceLab
+        guard log.directory.pathComponents.contains(host), log.session == nil else { throw PipelineFailure.execution }
+        log.directory = root.appendingPathComponent("TraceLab")
+        log.start(.standard)
+        guard let session = log.session, model.requestObserver === session else { throw PipelineFailure.execution }
+        let request = model.requestObserver?.send("Question fixture")
+        request?.ready(text: "Answer fixture")
+        await log.stopAndWait()
+        guard model.requestObserver == nil, let url = log.lastChat, await log.copy(to: board),
+              let events = board.string(forType: .string), !events.contains("fixture"),
+              try String(contentsOf: url, encoding: .utf8).contains("Answer fixture") else { throw PipelineFailure.execution }
+        #endif
+        // Render the signed candidate's own settings without registering a
+        // panel or participating in desktop focus and window ordering.
+        guard NSApp.activationPolicy() == .prohibited, !NSApp.isActive else { throw PipelineFailure.presentation }
+        let view = NSHostingView(rootView: SettingsView(model: model, initialTab: 2))
+        view.frame = NSRect(x: 0, y: 0, width: 520, height: 710)
+        view.layoutSubtreeIfNeeded()
+        await Task.yield()
+        view.layoutSubtreeIfNeeded()
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw PipelineFailure.presentation }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        guard view.window == nil, !NSApp.isActive,
+              let png = bitmap.representation(using: .png, properties: [:]) else { throw PipelineFailure.presentation }
+        return png.base64EncodedString()
+    }
+
     static func run(live: Bool) async throws -> [String:Any] {
+        #if DEBUG
+        if !live && CommandLine.arguments.contains("--command-intake-only") {
+            guard CommandLine.arguments.contains("--background-checks"), NSApp.activationPolicy() == .prohibited,
+                  !NSApp.isActive else { throw PipelineFailure.presentation }
+            var checks = try await CommandIntakeCheck.run()
+            checks += try await CardGestureCheck.run()
+            guard !NSApp.isActive, NSApp.windows.allSatisfy({ !$0.isVisible }) else { throw PipelineFailure.presentation }
+            return ["ok":true,"checks":checks]
+        }
+        #endif
         let suite = "orvlet.experiment." + UUID().uuidString
         guard let defaults = UserDefaults(suiteName:suite) else { throw CocoaError(.fileWriteUnknown) }
         Diagnostics.storage = defaults
@@ -52,11 +129,49 @@ enum CardRuntimeDiagnostic {
         }
         var evidence: [String:Any] = ["suite":suite,"directory":root.path]
         if !live && CommandLine.arguments.contains("--check-composition") {
+            evidence["commandIntake"] = try await CommandIntakeCheck.contract(in:model)
+            evidence["trashControl"] = try await checkTrashControl(in: model)
+            evidence["cardGestures"] = try await CardGestureCheck.run()
+            #if FERRILA_JAMENDO
+            let included = JamendoAccess.bundled(in:.main)
+            do {
+                let folder = root.appendingPathComponent("test-services",isDirectory:true)
+                func credentials() -> JamendoAccess {
+                    JamendoAccess(store:LocalCredentials(directory:folder),included:included)
+                }
+                guard credentials().current.id == included else { throw PipelineFailure.execution }
+                try credentials().save("LocalFixture")
+                guard credentials().current.source == .saved, credentials().current.id == "LocalFixture" else {
+                    throw PipelineFailure.execution
+                }
+                try credentials().save("")
+                guard credentials().current.id == included else { throw PipelineFailure.execution }
+                if included != nil {
+                    try credentials().enableIncluded(false)
+                    guard credentials().current.source == .disabled else { throw PipelineFailure.execution }
+                    try credentials().enableIncluded(true)
+                    guard credentials().current.source == .included else { throw PipelineFailure.execution }
+                }
+            }
+            evidence["includesJamendoClient"] = included != nil
+            #endif
+            #if canImport(Sparkle)
+            model.updates.start(model)
+            let automatic = model.updates.automatic
+            model.updates.automatic = false
+            guard !model.updates.automatic else { throw PipelineFailure.execution }
+            model.updates.automatic = automatic
+            guard automatic, model.updates.automatic else { throw PipelineFailure.execution }
+            evidence["automaticUpdates"] = true
+            #endif
+            evidence["settingsPreview"] = try await dataSettingsPreview(model, root: root, board: board)
             evidence["composition"] = try await ProjectBoundaryCheck.composition(in:model)
             let saved = WorkRepository(defaults:defaults)
             if let view = saved.view(model.agent.activeTaskID) {
                 evidence["boundState"] = saved.artifact(view.selected)?.values
             }
+            guard NSApp.activationPolicy() == .prohibited, !NSApp.isActive,
+                  NSApp.windows.allSatisfy({ !$0.isVisible }) else { throw PipelineFailure.presentation }
             return evidence
         }
         if CommandLine.arguments.contains("--check-folder-workspace") {

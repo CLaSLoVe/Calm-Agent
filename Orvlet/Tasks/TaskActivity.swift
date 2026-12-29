@@ -140,6 +140,7 @@ extension AppModel {
         let ids = Set(removed.map(\.activityID))
         queuedTaskRequests.removeAll { ids.contains($0.activityID) }
         for request in removed {
+            request.trace?.fail()
             if request.isNewTask, let i = sideTasks.firstIndex(where: { $0.id == request.taskID }) {
                 sideTasks[i].status = "Stopped"
             }
@@ -314,7 +315,9 @@ extension AppModel {
     }
     func loadModelKey(for connection: ModelConnection? = nil) async throws -> String {
         let selected = connection ?? settings.mainConnection
-        let key = try await selected.loadKey()
+        let key: String
+        if usesModelFixtures { key = try await selected.loadKey() }
+        else { key = try requireVerifiedKey(for: selected) }
         if modelAccessIssue != nil { removeReminders { $0.opensSettings } }
         modelAccessIssue = nil
         if feedback?.kind == .authorization { dismissFeedback() }
@@ -454,50 +457,44 @@ struct TaskActivityGlyph: View {
 }
 
 extension AppModel {
-    func checkModelConnections(notify: Bool = true, taskID: UUID? = nil) {
-        guard !isLiveTest else { return }
+    func checkModelConnections() {
+        guard !usesModelFixtures else { return }
         connectionCheckTask?.cancel()
         let connection = settings.mainConnection
         let fast = settings.fast
         let decisionAPI = settings.decisionAPI
         let fastAccount = settings.fastKeyAccount
         let fastEnabled = settings.useFast
-        mainServiceState = connection.endpoint.isConfigured ? "checking" : "unconfigured"
-        if notify && !connection.endpoint.isConfigured {
-            showConnectionNotice(
-                "Connect a model in Settings to start new tasks. Existing local controls remain available.")
+        guard connection.endpoint.isConfigured else {
+            verifiedModelKey = nil
+            mainServiceState = "unconfigured"
+            fastServiceState = "unconfigured"
+            return
         }
+        if !hasVerifiedModelKey { mainServiceState = "checking" }
         connectionCheckTask = Task {
-            if connection.endpoint.isConfigured {
-                do {
-                    let key = try await connection.loadKey()
-                    let tool = ToolSchema.function(
-                        "connection_check", "Confirm availability", ["ok": ["type": "boolean"]], required: ["ok"])
-                    let response = try await ModelClient.complete(
-                        endpoint: connection.endpoint, key: key,
-                        messages: [["role": "user", "content": "Call connection_check with ok=true."]], tools: [tool],
-                        reasoning: false, requiredTool: "connection_check", timeout: 12)
-                    try Task.checkCancellation()
-                    let raw = try StructuredResponse.arguments(response, named: "connection_check")
-                    guard let value = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
-                        value["ok"] as? Bool == true
-                    else { throw AppError.message("The model didn't confirm tool support.") }
-                    mainServiceState = "ready"
-                    removeReminders { $0.opensSettings }
-                    if feedback?.kind == .authorization { dismissFeedback() }
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    mainServiceState = "unavailable"
-                    if notify {
-                        if error is ModelAccessError {
-                            reportModelAccessIssue(error)
-                        } else {
-                            deliverReply(error.localizedDescription, kind: .failure, taskID: taskID)
-                        }
-                    }
+            do {
+                try Task.checkCancellation()
+                let key = try storedModelKey(connection)
+                if verifiedModelKey != VerifiedModelKey(connection, key: key) {
+                    verifiedModelKey = nil
+                    mainServiceState = "checking"
+                    let verified = try await verifyModelKey(key, for: connection)
+                    guard try storedModelKey(connection) == key else { throw ModelKeyIssue.changed }
+                    acceptVerifiedKey(verified)
                 }
+            } catch {
+                guard !Task.isCancelled, settings.mainConnection == connection else { return }
+                verifiedModelKey = nil
+                modelKeyIssue = error as? ModelKeyIssue ?? .unavailable
+                mainServiceState = "unavailable"
+                fastServiceState = "unconfigured"
+                return
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, hasVerifiedModelKey else { return }
+            #if DEBUG
+            if isLiveTest { fastServiceState = "ready"; return }
+            #endif
             if fastEnabled && fast.isConfigured {
                 fastServiceState = "checking"
                 do {
@@ -516,9 +513,5 @@ extension AppModel {
                 fastServiceState = fastEnabled ? "unconfigured" : "off"
             }
         }
-    }
-    private func showConnectionNotice(_ text: String) {
-        guard !reminders.contains(where: { $0.opensSettings && $0.message == text }) else { return }
-        deliverReply(text, kind: .authorization)
     }
 }

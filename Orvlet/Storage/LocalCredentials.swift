@@ -4,7 +4,8 @@ import Foundation
 nonisolated enum ModelAccessError: LocalizedError {
     case authorizationRequired, authorizationPending
     var errorDescription: String? {
-        "Ferrila couldn’t access its local key storage. Check access to its app data, then retry."
+        if case .authorizationPending = self { return "Local key storage is busy. Try saving again shortly." }
+        return "Ferrila couldn’t access its local key storage. Check access to its app data, then retry."
     }
 }
 
@@ -19,7 +20,29 @@ nonisolated final class LocalCredentials: @unchecked Sendable {
     }
 
     func save(_ value: String, account: String) throws {
-        try update { entries in entries[account] = value.isEmpty ? nil : value }
+        try save([account: value])
+    }
+
+    func save(_ edits: [String: String]) throws {
+        guard !edits.isEmpty else { return }
+        try update { entries in
+            for (account, value) in edits { entries[account] = value.isEmpty ? nil : value }
+        }
+    }
+
+    // Only lock acquisition can return authorizationPending. No write has
+    // started then. Revalidate after yielding and never replay a failed write.
+    @MainActor func saveWhenReady(_ edits:[String:String], validate:() throws -> Void = {}) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while true {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw ModelAccessError.authorizationPending }
+            try validate()
+            do { try save(edits); return }
+            catch ModelAccessError.authorizationPending {
+                try await Task.sleep(for:.milliseconds(25))
+            }
+        }
     }
 
     func importMissing(_ recovered: [String: String]) throws {
@@ -60,7 +83,12 @@ nonisolated final class LocalCredentials: @unchecked Sendable {
     }
 
     private func access<T>(exclusive: Bool = true, _ body: (Int32) throws -> T) throws -> T {
-        if exclusive { lock.lock() }
+        let deadline = ContinuousClock.now + .seconds(2)
+        if exclusive {
+            guard Thread.isMainThread ? lock.try() : lock.lock(before: Date().addingTimeInterval(2)) else {
+                throw ModelAccessError.authorizationPending
+            }
+        }
         defer { if exclusive { lock.unlock() } }
         do {
             try FileManager.default.createDirectory(
@@ -79,11 +107,9 @@ nonisolated final class LocalCredentials: @unchecked Sendable {
                 gate = openat(dir, ".credentials.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
                 guard gate >= 0 else { throw ModelAccessError.authorizationRequired }
                 try validateFile(gate)
-                let deadline = ProcessInfo.processInfo.systemUptime + 2
                 while flock(gate, LOCK_EX | LOCK_NB) != 0 {
-                    if errno == EINTR { continue }
-                    guard errno == EWOULDBLOCK || errno == EAGAIN else { throw ModelAccessError.authorizationRequired }
-                    guard ProcessInfo.processInfo.systemUptime < deadline else { throw ModelAccessError.authorizationPending }
+                    guard errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR else { throw ModelAccessError.authorizationRequired }
+                    guard !Thread.isMainThread, .now < deadline else { throw ModelAccessError.authorizationPending }
                     usleep(10_000)
                 }
             }

@@ -115,6 +115,16 @@
             try StateMachineCheck.require(displays("Finding playback",in:host),
                 "The activity disclosure opens from the rendered conversation", &checks)
             try await pressButton("conversation-activity")
+            // Keep real history persistence. Live-test mode disables it, so use
+            // a temporary verified credential with the offline model response.
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let credentials = LocalCredentials(directory: directory)
+            let token = UUID().uuidString
+            let connection = model.settings.mainConnection
+            try credentials.save(token, account: connection.keyAccount)
+            model.testCredentials = credentials
+            model.verifiedModelKey = VerifiedModelKey(connection, key: token)
             model.commandUnderstandingCheck = { _ in #"{"action":"ask","message":"Which movement?","options":[{"title":"First movement","detail":"Use the first movement"}]}"# }
             model.command = "Play a movement"
             model.sendCommand()

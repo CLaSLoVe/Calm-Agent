@@ -30,7 +30,7 @@ struct ModelAdvancedSettings: View {
                             .font(.system(size: 10)).foregroundStyle(.secondary)
                     }
                     Picker("Authentication", selection: $endpoint.options.authentication) {
-                        ForEach(ModelAuthentication.allCases, id: \.self) { Text($0.title).tag($0) }
+                        ForEach(ModelAuthentication.allCases.filter { $0 != .none }, id: \.self) { Text($0.title).tag($0) }
                     }
                     if endpoint.options.authentication == .custom {
                         field("Key header", placeholder: "api-key", value: $endpoint.options.authHeader)

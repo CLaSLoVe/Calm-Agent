@@ -161,14 +161,24 @@ enum EdgeStripCheck {
             let monitor = delegate.makeLocalDismissalMonitor()
             defer { if let monitor { NSEvent.removeMonitor(monitor) } }
             func press(_ button: CapsuleTool) async throws {
+                // Enter the visible strip before aiming at a toolbar item. Its
+                // layout coordinates still exist when the button is folded away.
+                if !model.edgeRevealed, let row = model.ambientTasks.first {
+                    try hover(try point(row.id))
+                    try await GoalProtocolCheck.waitFor { model.edgeRevealed }
+                }
+                try await GoalProtocolCheck.waitFor {
+                    host.layoutSubtreeIfNeeded()
+                    let p = panel.convertPoint(fromScreen:tool(button))
+                    guard model.edgeStripExpanded, let hit = container.hitTest(p) as? WindowDragArea.DragView else { return false }
+                    return hit.enabled && hit.onClick != nil
+                }
                 let target = tool(button)
+                try hover(target)
                 NSApp.sendEvent(event(.leftMouseDown, target))
                 NSApp.sendEvent(event(.leftMouseUp, target))
                 try await settle()
             }
-            try hover(try point(music.id))
-            try await GoalProtocolCheck.waitFor { model.edgeRevealed }
-            try await settle()
             try await press(.windows)
             let ids = [music.id, harbor.id, forest.id, tea.id]
             try check(model.taskShelfVisible && model.cardLibraryWindow == nil &&
@@ -177,17 +187,35 @@ enum EdgeStripCheck {
                       ids.allSatisfy { DebugHarness.accessibleElement("shelf-row-" + $0.uuidString, in: host) != nil } &&
                       model.shellLayout.content.maxX < model.shellLayout.compact.minX,
                       "The edge button lists every active window beside the strip, even with a one-window limit")
-            guard let row = DebugHarness.accessibleElement("shelf-row-" + forest.id.uuidString, in: host),
-                  let rect = (row.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue,
-                  !rect.isEmpty else { throw AppError.message("Missing overflow window in the rendered list") }
-            click(NSPoint(x: rect.midX, y: rect.midY))
-            try await settle(180)
+            // SwiftUI can expose an accessibility row before its AppKit
+            // interaction overlay is laid out. Send exactly one click, only
+            // when the visible row's center hits the matching task.
+            var center: NSPoint?
+            try await GoalProtocolCheck.waitFor {
+                host.layoutSubtreeIfNeeded()
+                guard let row = DebugHarness.accessibleElement("shelf-row-" + forest.id.uuidString, in: host),
+                      let rect = (row.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue,
+                      !rect.isEmpty else { return false }
+                let point = NSPoint(x:rect.midX, y:rect.midY)
+                guard let hit = container.hitTest(panel.convertPoint(fromScreen:point)) as? WindowDragArea.DragView,
+                      hit.enabled, hit.identifier?.rawValue == forest.id.uuidString else { return false }
+                center = point
+                return true
+            }
+            guard let center else { throw AppError.message("Missing overflow window in the rendered list") }
+            click(center)
+            try await GoalProtocolCheck.waitFor { !model.taskShelfVisible }
             try check(!model.taskShelfVisible && !model.collapsed && model.selectedTaskID == forest.id &&
                       model.selectedSideTask?.scratchpad == forest.scratchpad,
                       "Clicking an overflow row opens the intended note even when two notes have the same status")
+            // Leave the strip to dismiss the detail, then return for a new draft.
+            try hover(nil)
+            try await GoalProtocolCheck.waitFor { !model.edgeRevealed }
             delegate.dismissDetails(at: display.visible.origin)
             try await settle()
             try await press(.add)
+            try check(model.commandPanelVisible && model.barMode == .newTask,
+                      "A single press after the toolbar folds and reopens starts a new draft")
             model.command = "Unfinished draft"
             try await press(.windows)
             try check(!model.commandPanelVisible && model.taskShelfVisible && model.suspendedBar != nil,

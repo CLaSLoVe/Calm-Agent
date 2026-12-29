@@ -132,6 +132,17 @@ class Handler(BaseHTTPRequestHandler):
    self.send_response(202);self.send_header('Location','/conversion/status');self.send_header('Retry-After','0')
    self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
   request=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+  if self.path == '/key-check/v1/chat/completions' or (self.path == '/api-wire/task-memory/v1/chat/completions'
+      and [t['function']['name'] for t in request.get('tools', [])] == ['connection_check']):
+   if self.headers.get('Authorization') != 'Bearer fixture-verified':
+    self.send_error(401);return
+   if ('fixture-' in json.dumps(request) or request.get('model') != 'gpt-6.2-sol'
+       or request.get('service_tier') != 'default' or request['tools'][0]['function']['name'] != 'connection_check'):
+    self.send_error(422);return
+   call={'id':'probe','type':'function','function':{'name':'connection_check','arguments':json.dumps({'ok':True})}}
+   data=json.dumps({'choices':[{'message':{'role':'assistant','tool_calls':[call]},'finish_reason':'tool_calls'}]}).encode()
+   self.send_response(200);self.send_header('Content-Type','application/json')
+   self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
   if self.path == '/card-provider/v1/chat/completions':
    account={'Bearer fixture-personal':'personal','Bearer fixture-saved':'saved'}.get(self.headers.get('Authorization'))
    if not account or 'fixture-' in json.dumps(request) or request['model'] != 'gpt-6.2-sol':

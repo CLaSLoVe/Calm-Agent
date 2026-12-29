@@ -7,6 +7,20 @@ extension AgentController {
         switch name {
         case "find_music":
             let music = try JSONDecoder().decode(MusicRequest.self, from: JSONSerialization.data(withJSONObject: input))
+            #if FERRILA_JAMENDO
+            if music.provider == .jamendo, !Jamendo.configured {
+                if Jamendo.source == .disabled {
+                    throw try TaskBlocker(reply: model.userText(
+                        "Jamendo 已停用。请在设置 → General → Advanced → Search & MCP → Jamendo 点 Enable。",
+                        "Jamendo is off. Select Enable in Settings → General → Advanced → Search & MCP → Jamendo."))
+                }
+                if Jamendo.source == .inaccessible { throw ModelAccessError.authorizationRequired }
+                Diagnostics.record("music_unavailable", ["reasonCode":"client_missing"])
+                throw try TaskBlocker(reply: model.userText(
+                    "这台 Mac 还没配置 Jamendo。请在设置 → General → Advanced → Search & MCP → Jamendo 保存 Client ID。",
+                    "Jamendo isn’t set up on this Mac. Save your Client ID in Settings → General → Advanced → Search & MCP → Jamendo."))
+            }
+            #endif
             try bindMusicRequest(independentPlayer: music.independentPlayer == true)
             if music.placement == .replace { model.activeRequest?.expectsPlayback = true }
             do {
@@ -14,9 +28,13 @@ extension AgentController {
                     music, key: try await model.loadModelKey(for: requestConnection), revision: revision)
                 return ["verified": true, "reply": reply]
             } catch is MusicDiscoveryUnavailable {
-                return try await recoverMusicSearch(music)
+                Diagnostics.record("music_unavailable", ["reasonCode":"service_unavailable"])
+                throw try TaskBlocker(reply: model.userText("音乐服务暂时无法返回可播放的结果，请稍后再试。",
+                    "The music service couldn’t return playable results. Please try again later."))
             } catch is MusicSelectionUnavailable {
-                return try await recoverMusicSearch(music)
+                Diagnostics.record("music_unavailable", ["reasonCode":"no_match"])
+                throw try TaskBlocker(reply: model.userText("没找到匹配的录音。可以补充歌手、曲名或版本后再试。",
+                    "No matching recording was found. Try specifying the artist, title or version."))
             }
         case "screenshot": return try await reviewPage(revision:revision)
         case "observe":
@@ -212,29 +230,4 @@ extension AgentController {
         default: throw AppError.message("Unsupported browser tool.")
         }
     }
-
-    private func recoverMusicSearch(_ request: MusicRequest) async throws -> [String: Any] {
-        guard request.placement == .replace else { throw MusicSelectionUnavailable() }
-        try DecisionLimit.claimRetry(or: MusicSelectionUnavailable())
-        let revision = steeringRevision
-        if let owner = model.requestPageID {
-            try await model.prepareTaskSource(owner, replacingMedia: true)
-            preparedBrowser = true
-        }
-        var search = URLComponents(string: "https://www.youtube.com/results")!
-        search.queryItems = [URLQueryItem(name: "search_query", value: request.query)]
-        Diagnostics.record("music_search_fallback")
-        var result = try await executeBrowserTool(
-            "navigate", ["url": search.url!.absoluteString], revision: revision)
-        try Task.checkCancellation()
-        guard revision == steeringRevision, model.requestPageID == model.browser.id else { throw CancellationError() }
-        if model.browser.userPausedPlayback {
-            try model.browser.authorizePlayback(requestedAt: requestStartedAt, origin: "music_selection")
-            await model.browser.applyPlaybackPolicy()
-        }
-        result["next_step"] =
-            "The initial music selection was inconclusive. Inspect real search results, refine if needed, and verify playback. Matching music radio is valid for a general style. Preserve the artist/title/version constraints."
-        return result
-    }
-
 }

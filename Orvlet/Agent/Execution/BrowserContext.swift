@@ -100,7 +100,7 @@ extension AgentController {
         if nativeRequestActive, !(observation["url"] as? String ?? "").isEmpty { ownCurrentPage() }
         if !model.externalBrowser,
             let task = model.sideTasks.first(where: { $0.id == model.browser.id }), task.isMediaTask,
-            let queue = task.musicQueue, MusicTrack.videoID(task.sourceURL ?? "") != nil,
+            let queue = task.musicQueue, MusicTrack.sourceID(task.sourceURL ?? "") != nil,
             let data = try? JSONEncoder().encode(queue),
             let value = try? JSONSerialization.jsonObject(with: data)
         {

@@ -19,7 +19,8 @@ import tempfile
 import urllib.request
 import zipfile
 
-from build_workspace import RUN_ENV, keep_debug_app, use_workspace
+from build_workspace import RUN_ENV, acquire_build_slot, keep_debug_app, use_workspace
+from release_signing import release_identity
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 VERSION = '156.0.32+g3d1f4ab+chromium-156.0.8078.109'
@@ -121,6 +122,7 @@ def main():
     parser.add_argument('--cef', choices=DISTRIBUTIONS, default='standard',
                         help='CEF distribution. The media build enables H.264/AAC on Chromium 156.0.8078.48.')
     args = parser.parse_args()
+    acquire_build_slot()
     keep_debug = args.build_root is None and args.configuration == 'Debug'
     with tempfile.TemporaryDirectory(prefix='native-', dir=os.environ[RUN_ENV]) as temporary:
         scratch = pathlib.Path(temporary)
@@ -163,17 +165,18 @@ def build_app(args, parser, scratch, keep_debug):
     run(*flags, '-c', loader, '-o', build / 'Loader.o')
     library = build / 'libOrvletChromium.a'
     run('xcrun', 'libtool', '-static', '-o', library, build / 'Runtime.o', build / 'Loader.o')
-    helper = build / 'Orvlet Helper.app'
+    helper = build / 'Ferrila Helper.app'
     (helper / 'Contents/MacOS').mkdir(parents=True, exist_ok=True)
     run(*flags, '-framework', 'Cocoa', ROOT / 'NativeChromium/Helper.mm', loader,
         dep / 'libcef_dll/wrapper/cef_scoped_library_loader_mac.mm',
         dep / 'libcef_dll/wrapper/cef_scoped_sandbox_context_mac.mm',
-        '-o', helper / 'Contents/MacOS/Orvlet Helper')
+        '-o', helper / 'Contents/MacOS/Ferrila Helper')
     with (helper / 'Contents/Info.plist').open('wb') as file:
-        plistlib.dump(dict(CFBundleExecutable='Orvlet Helper', CFBundleIdentifier='app.orvlet.chromium.helper',
-                          CFBundleName='Orvlet Helper', CFBundlePackageType='APPL', LSUIElement=True,
+        plistlib.dump(dict(CFBundleExecutable='Ferrila Helper', CFBundleIdentifier='app.orvlet.chromium.helper',
+                          CFBundleName='Ferrila Helper', CFBundlePackageType='APPL', LSUIElement=True,
                           NSHighResolutionCapable=True), file)
-    run('xcodebuild', '-quiet', '-project', 'Orvlet.xcodeproj', '-scheme', 'Orvlet',
+    run('xcodebuild', '-jobs', '4', 'SWIFT_USE_PARALLEL_WHOLE_MODULE_OPTIMIZATION=NO',
+        '-quiet', '-project', 'Orvlet.xcodeproj', '-scheme', 'Orvlet',
         '-configuration', args.configuration, '-destination', 'platform=macOS,arch=arm64',
         '-derivedDataPath', args.build_root, 'ARCHS=arm64', 'ONLY_ACTIVE_ARCH=YES',
         'CODE_SIGNING_ALLOWED=NO', 'ENABLE_APP_SANDBOX=NO',
@@ -181,7 +184,18 @@ def build_app(args, parser, scratch, keep_debug):
         'SWIFT_ACTIVE_COMPILATION_CONDITIONS=' + ('DEBUG ' if args.configuration == 'Debug' else '') + 'NATIVE_CHROMIUM',
         'SWIFT_OBJC_BRIDGING_HEADER=' + str(ROOT / 'NativeChromium/Runtime.h'),
         'OTHER_LDFLAGS=' + str(library) + ' -lc++ -ObjC', 'build')
-    app = args.build_root / 'Build/Products' / args.configuration / 'Orvlet.app'
+    app = args.build_root / 'Build/Products' / args.configuration / 'Ferrila.app'
+    # Calendar Apple Events and EventKit consult different purpose strings.
+    with (app / 'Contents/Info.plist').open('rb') as file:
+        info = plistlib.load(file)
+    for key in ('CFBundleName', 'CFBundleExecutable', 'CFBundleDisplayName'):
+        if info.get(key) != 'Ferrila':
+            raise SystemExit(f'Unexpected {key} in the built Ferrila.app')
+    if info.get('CFBundleIdentifier') != 'app.orvlet.desktop':
+        raise SystemExit('The existing application identity must be preserved')
+    for key in ('NSAppleEventsUsageDescription', 'NSCalendarsUsageDescription', 'NSCalendarsFullAccessUsageDescription'):
+        if not info.get(key, '').strip():
+            raise SystemExit(f'Missing {key} in the built Ferrila.app')
     frameworks = app / 'Contents/Frameworks'
     framework = frameworks / 'Chromium Embedded Framework.framework'
     if framework.exists():
@@ -196,13 +210,16 @@ def build_app(args, parser, scratch, keep_debug):
     licenses.mkdir(parents=True, exist_ok=True)
     run('cp', dep / 'LICENSE.txt', licenses / 'CEF.txt')
     bundle_check(app, archive, distribution.directory)
-    run('codesign', '--force', '--deep', '--sign', os.environ.get('ORVLET_SIGNING_IDENTITY', '-'),
+    identity = release_identity() if args.configuration == 'Release' else os.environ.get('ORVLET_SIGNING_IDENTITY', '-')
+    run('codesign', '--force', '--deep', '--sign', identity,
         '--entitlements', ROOT / 'Orvlet/OrvletBrowserHost.entitlements', app)
     run('codesign', '--verify', '--deep', '--strict', app)
     if args.configuration == 'Release':
-        default_name = 'Orvlet-Chromium.app' if args.cef == 'standard' else 'Orvlet-Chromium-Media.app'
+        default_name = 'Ferrila-Chromium.app' if args.cef == 'standard' else 'Ferrila-Chromium-Media.app'
         destination = args.output or ROOT / 'dist' / default_name
-        if destination.resolve() == ROOT / 'dist/Orvlet.app' and destination.exists():
+        if destination.resolve() == ROOT / 'dist/Orvlet.app':
+            parser.error('Use dist/Ferrila.app to keep the prior Orvlet release intact')
+        if destination.resolve() == ROOT / 'dist/Ferrila.app' and destination.exists():
             from app_backup import rotate
             rotate(ROOT, destination)
         old_extensions = destination / 'Contents/Resources/ChromiumExtensions'
@@ -212,7 +229,7 @@ def build_app(args, parser, scratch, keep_debug):
         run('codesign', '--verify', '--deep', '--strict', destination)
         app = destination
     elif keep_debug:
-        destination = ROOT / '.build-native/Build/Products/Debug/Orvlet.app'
+        destination = ROOT / '.build-native/Build/Products/Debug/Ferrila.app'
         keep_debug_app(app, destination)
         app = destination
     print('Built (not launched):', app)

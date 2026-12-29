@@ -71,7 +71,11 @@ final class BrowserExtensions: NSObject, ObservableObject, WKWebExtensionControl
     private func save() throws {
         try JSONEncoder().encode(entries).write(to: root.appendingPathComponent("extensions.json"), options: .atomic)
     }
-    static func fingerprint(_ input: URL) throws -> String {
+    @concurrent static func fingerprint(_ input: URL) async throws -> String {
+        try scanPackage(input)
+    }
+    nonisolated private static func scanPackage(_ input: URL) throws -> String {
+        try Task.checkCancellation()
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
         let rootValues = try input.resourceValues(forKeys: keys)
         let directory = input.standardizedFileURL.resolvingSymlinksInPath()
@@ -86,6 +90,7 @@ final class BrowserExtensions: NSObject, ObservableObject, WKWebExtensionControl
         var paths: [URL] = []
         var total = 0
         for case let file as URL in walker {
+            try Task.checkCancellation()
             let values = try file.resourceValues(forKeys: keys)
             guard values.isSymbolicLink != true, values.isDirectory == true || values.isRegularFile == true else {
                 throw AppError.message("Extension folders cannot contain links or special files.")
@@ -103,34 +108,35 @@ final class BrowserExtensions: NSObject, ObservableObject, WKWebExtensionControl
         }
         var hash = SHA256()
         for file in paths.sorted(by: { $0.path < $1.path }) {
+            try Task.checkCancellation()
             hash.update(data: Data(file.path.dropFirst(directory.path.count).utf8))
             hash.update(data: Data([0]))
             hash.update(data: Data(SHA256.hash(data: try Data(contentsOf: file))))
         }
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
+    @concurrent private static func stage(_ source: URL, at target: URL) async throws -> (URL, Bool) {
+        try Task.checkCancellation()
+        let archive = try source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
+        let resource = archive ? target.appendingPathComponent("package.zip") : target
+        if archive { try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true) }
+        try FileManager.default.copyItem(at: source, to: resource)
+        return (resource, archive)
+    }
     func prepareImport(_ source: URL) async throws {
         guard !busy, pending == nil else { throw AppError.message("Finish the current extension change first.") }
         busy = true
         issue = nil
         defer { busy = false }
-        let digest = try Self.fingerprint(source)
+        let digest = try await Self.fingerprint(source)
         guard !entries.contains(where: { $0.digest == digest }) else {
             throw AppError.message("This extension is already installed.")
         }
         let id = UUID()
         let target = directory(id)
         do {
-            let archive = try source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
-            let resource: URL
-            if archive {
-                try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
-                resource = target.appendingPathComponent("package.zip")
-            } else {
-                resource = target
-            }
-            try FileManager.default.copyItem(at: source, to: resource)
-            guard try Self.fingerprint(resource) == digest else {
+            let (resource, archive) = try await Self.stage(source, at: target)
+            guard try await Self.fingerprint(resource) == digest else {
                 throw AppError.message("The extension changed during import. Try again.")
             }
             let ext = try await WKWebExtension(resourceBaseURL: resource)
@@ -151,11 +157,15 @@ final class BrowserExtensions: NSObject, ObservableObject, WKWebExtensionControl
         try? FileManager.default.removeItem(at: pending.directory)
         self.pending = nil
     }
-    func approveImport() throws {
+    func approveImport() async throws {
         guard !busy, let pending else { return }
-        guard try Self.fingerprint(resourceURL(pending.entry)) == pending.entry.digest else {
+        busy = true
+        defer { busy = false }
+        guard try await Self.fingerprint(resourceURL(pending.entry)) == pending.entry.digest,
+              self.pending?.entry.id == pending.entry.id else {
             throw AppError.message("The extension changed while awaiting approval. Import it again.")
         }
+        try Task.checkCancellation()
         let context = makeContext(pending.webExtension, id: pending.entry.id)
         try controller.load(context)
         entries.append(pending.entry)
@@ -180,7 +190,7 @@ final class BrowserExtensions: NSObject, ObservableObject, WKWebExtensionControl
     }
     private func load(_ entry: Entry) async throws {
         let path = resourceURL(entry)
-        guard try Self.fingerprint(path) == entry.digest else {
+        guard try await Self.fingerprint(path) == entry.digest else {
             throw AppError.message("Extension files changed. Remove and import again to review permissions.")
         }
         let ext = try await WKWebExtension(resourceBaseURL: path)

@@ -98,9 +98,11 @@ struct DeliveryGoal: Codable, Equatable {
         let binding = try lookup(target)
         // A nonexistent operation would lock every subsequent edit to an impossible
         // action. Return the declaration for correction before installing that lock.
-        if let operation, evidence == .project, let item = work.artifact(binding.artifact),
+        if let operation, evidence == .project || evidence == .effect,
+           let item = work.artifact(binding.artifact),
            item.native == nil, item.definition.apiData == nil,
            !item.definition.actions.contains(where:{ $0.id == operation }),
+           !(item.definition.privateState == true && ObservedCardObject.fields[operation] != nil),
            !AgentToolRegistry.projectOperations.contains(operation) {
             throw ToolArgumentError(path:"$.deliveries.operation",issue:"No such registered operation on the selected project. Use an available action ID to invoke a control. Omit operation for a program or design edit. Keep the requested result and target.",reasonCode:"unavailable_project_operation")
         }
@@ -117,7 +119,8 @@ struct DeliveryGoal: Codable, Equatable {
     static let instruction = """
     When asked both to change something and to explain it, deliver the change and answer the question. On a card edit, include both in editReply. If a separate answer needs evidence or further work, declare an answer goal last and deliver it with finish(answer) after the other confirmed results.
     Choose app behavior, defaults and evidence from the request and professional practice. Optional signals declare observable outputs to check. Omit for unchanged requirements or instant results. Use [] to clear.
-    For custom apps and edits, give each distinct requested interaction a short ID in deliveries[].interactions. Use that exact string as goal on the app.checks step that produces the change. Displaying and automatically saving the same result is one interaction: check text and expect together on the triggering step. Test independent effects separately. Omit setup, static content and unchanged behavior from interactions.
+    For a first result with a reusable tool, prefer one present_ui project. Start with the real input. Run the same local logic on load and on edits. An immediately working export can deliver that first result. Check it before and after editing. Use one direct control per purpose. Add other handoffs only when wanted. A requested separate file still needs its own delivery.
+    Describe the project change itself in result. In deliveries[].interactions list only new or changed behaviors a person can trigger in the delivered app. Omit setup, appearance, version changes, removed controls and unchanged behavior. Give each distinct interaction a short ID and use it as goal on the app.checks step that produces the change. For one result displayed and saved together, check text and expect on that step.
     In resolve_command, only action=task without resumeGoal takes deliveries. Otherwise declare them once on the first direct tool call. One item per independent output, not per feature or preparation. Combine conversational replies into one final answer. Use project with target new or an explicit handle/ID, file with requested filename, effect for other operations. Set operation for a registered action ID. For required copy MIME use clipboard for a tested app button or outputClipboard for a workflow output. On delivery set goal (zero-based), plus additionalGoals only for separate results with independent readback. Leave preparation unnumbered. Set complete:true on the final delivery itself to avoid another round. Use complete:false for further steps. Single final goal 0 is implicit.
     """
 
@@ -127,7 +130,7 @@ struct DeliveryGoal: Codable, Equatable {
             "properties":["result":["type":"string","minLength":1],
                           "signals":["type":"array","items":["type":"string","enum":ProjectSignal.allCases.map(\.rawValue)] as [String:Any]] as [String:Any],
                           "interactions":["type":"array","items":["type":"string","minLength":1] as [String:Any],
-                                          "description":"Distinct requested app effects. Verify each ID in app.checks[].goal."] as [String:Any],
+                                          "description":"New or changed interactions in the finished app. Verify each ID in app.checks[].goal. Omit for structural edits."] as [String:Any],
                           "target":["type":"string","minLength":1],
                           "operation":["type":"string","minLength":1,"description":"Existing action ID to invoke. Omit when changing a project's code or design."],
                           "filename":["type":"string","minLength":1,"description":"Exact filename if specified for this file output."],
@@ -223,7 +226,12 @@ struct GoalSubmission {
         return result
     }
 
-    static let initialTools: Set<String> = ["load_tools", "inspect_results", "search_public", "read_public", "write_document", "present_ui"]
+    static let initialTools: Set<String> = ["load_tools", "inspect_results", "search_public", "read_public",
+                                            "run_code", "run_python", "write_document", "present_ui"]
+
+    // These first-step tools deliver one verified activity effect. A compound
+    // request uses the normal planner, which declares all of its outputs.
+    static let directActivityTools: Set<String> = [AgentToolName.findMusic.rawValue]
 
     static func answerCall(_ reply:String,authoredLinks:[String]? = nil) -> [String:Any] {
         var arguments:[String:Any] = ["outcome":"answer","reply":reply]

@@ -38,6 +38,7 @@ enum CardAppProbe {
     // This private probe returns a boolean only. No DOM, error text,
     // screenshots, output or changed state cross back to the model.
     static func verifyInput(_ surface:TaskSurface, key:String) async throws {
+        try await WebRenderer.shared.wait()
         let session = CardAppSession()
         session.isolated = true
         session.observeInputRead = key
@@ -79,6 +80,7 @@ enum CardAppProbe {
     // Cards saved before paste checks existed can still demonstrate the
     // exact control-to-field binding without access to the real pasteboard.
     static func insertsSample(_ surface:TaskSurface, binding:CardAppSession.PasteBinding) async -> Bool {
+        guard (try? await WebRenderer.shared.wait()) != nil else { return false }
         let session = CardAppSession()
         session.isolated = true
         let web = session.makeView(explicitActions:surface.explicitActions)
@@ -92,7 +94,7 @@ enum CardAppProbe {
                     if session.issue != nil { return false }
                     try await Task.sleep(for:.milliseconds(20))
                 }
-                session.beginFileProbe()
+                session.beginProbeStep()
                 let sample = UUID().uuidString
                 try session.prepareSample(name:"sample.txt",value:sample)
                 _ = try await web.callAsyncJavaScript("window.fileProbeStep=step",arguments:["step":session.probeStep],in:nil,contentWorld:world)
@@ -139,7 +141,19 @@ enum CardAppProbe {
         return result.observation.merging(["published":false]) { _, new in new }
     }
 
+    // macOS WebKit reads the system button mask even for a local NSEvent.
+    // With another button held, it delivers mouse-up as pointermove. That
+    // leaves pointer capture active and swallows the next pointerdown.
+    private static func waitForPointerRelease() async throws {
+        try Task.checkCancellation()
+        // The enclosing verification owns the deadline and cancels this wait.
+        while NSEvent.pressedMouseButtons != 0 {
+            try await Task.sleep(for:.milliseconds(16))
+        }
+    }
+
     static func click(_ web: WKWebView, _ selector: String, x: Double = 0.5, y: Double = 0.5) async throws {
+        try await waitForPointerRelease()
         guard let panel = web.window, let box = try await web.callAsyncJavaScript("""
             const el = document.querySelector(selector);
             if (!el) return null;
@@ -148,32 +162,44 @@ enum CardAppProbe {
             return [r.x+Math.min(r.width-0.01,r.width*x),r.y+Math.min(r.height-0.01,r.height*y)];
             """,arguments:["selector":selector,"x":x,"y":y],in:nil,contentWorld:world) as? [Double], box.count == 2
         else { throw AppError.message("Missing mounted control " + selector) }
-        let point = web.convert(NSPoint(x:box[0],y:web.isFlipped ? box[1] : web.bounds.height-box[1]),to:nil)
-        for type in [NSEvent.EventType.leftMouseDown,.leftMouseUp] {
-            guard let e = NSEvent.mouseEvent(with:type, location:point, modifierFlags:[], timestamp:ProcessInfo.processInfo.systemUptime,
-                windowNumber:panel.windowNumber, context:nil, eventNumber:1, clickCount:1, pressure:1) else { throw PipelineFailure.execution }
-            if type == .leftMouseDown { web.mouseDown(with:e) } else { web.mouseUp(with:e) }
-        }
+        try await gesture(web, in:panel, from:NSPoint(x:box[0],y:box[1]))
+    }
+
+    static func drag(_ web: WKWebView, points: [Double]) async throws {
+        guard let window=web.window, points.count==4 else { throw PipelineFailure.presentation }
+        try await gesture(web, in:window, from:NSPoint(x:points[0],y:points[1]), to:NSPoint(x:points[2],y:points[3]))
     }
 
     // Send directly to the isolated WebKit view. DOM dispatchEvent cannot
     // exercise pointer capture or the host's trusted-gesture handlers.
-    private static func drag(_ web: WKWebView, points: [Double]) async throws {
-        guard let window=web.window, points.count==4 else { throw PipelineFailure.presentation }
-        func event(_ type:NSEvent.EventType,_ t:Double) throws -> NSEvent {
-            let x=points[0]+(points[2]-points[0])*t, y=points[1]+(points[3]-points[1])*t
-            let p=web.convert(NSPoint(x:x,y:web.isFlipped ? y : web.bounds.height-y),to:nil)
+    private static func gesture(_ web: WKWebView, in window: NSWindow, from start: NSPoint, to end: NSPoint? = nil) async throws {
+        func event(_ type:NSEvent.EventType, at point:NSPoint) throws -> NSEvent {
+            guard web.window === window else { throw CancellationError() }
+            let p=web.convert(NSPoint(x:point.x,y:web.isFlipped ? point.y : web.bounds.height-point.y),to:nil)
             guard let e=NSEvent.mouseEvent(with:type,location:p,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,
                 windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1) else { throw PipelineFailure.execution }
             return e
         }
-        web.mouseDown(with:try event(.leftMouseDown,0))
-        defer { if let up=try? event(.leftMouseUp,1) { web.mouseUp(with:up) } }
-        _ = try await web.evaluateJavaScript("true")
-        for index in 1...8 {
-            web.mouseDragged(with:try event(.leftMouseDragged,Double(index)/8))
+        try await waitForPointerRelease()
+        web.mouseDown(with:try event(.leftMouseDown,at:start))
+        var released = false
+        defer {
+            if !released, let up = try? event(.leftMouseUp,at:end ?? start) { web.mouseUp(with:up) }
         }
-        _ = try await web.evaluateJavaScript("true")
+        if let end {
+            _ = try await web.evaluateJavaScript("true")
+            for index in 1...8 {
+                try Task.checkCancellation()
+                let t = CGFloat(index) / 8
+                let point = NSPoint(x:start.x+(end.x-start.x)*t, y:start.y+(end.y-start.y)*t)
+                web.mouseDragged(with:try event(.leftMouseDragged,at:point))
+                // Let WebKit handle each point before it coalesces the next one.
+                _ = try await web.evaluateJavaScript("true")
+            }
+        }
+        try await waitForPointerRelease()
+        web.mouseUp(with:try event(.leftMouseUp,at:end ?? start))
+        released = true
     }
 
     static func press(_ web: WKWebView, key: String = "\r", code: UInt16 = 36, flags: NSEvent.ModifierFlags = []) throws {
@@ -254,6 +280,7 @@ enum CardAppProbe {
                 throw ToolArgumentError(path:"$.app.testState", issue:"Use fictional, non-sensitive values for preview.",observationUnavailable:true)
             }
         }
+        try await WebRenderer.shared.wait()
         let session = CardAppSession()
         session.isolated = true
         session.probeSignals = required
@@ -276,10 +303,11 @@ enum CardAppProbe {
                 // Measure the first render before the test changes it. The body itself fills the viewport.
                 var height = surface.markup.height
                 if mode == .verify, app.height == nil, let panel,
-                   let content = try? await web.callAsyncJavaScript("return (\(CardAppSession.measureContent))()?.height ?? 0",
-                       arguments:[:],in:nil,contentWorld:world) as? Double,
-                   content > 0, content.isFinite {
-                    height = min(720, max(160,content))
+                   let size = try? await web.callAsyncJavaScript("return (\(CardAppSession.measureContent))()",
+                       arguments:[:],in:nil,contentWorld:world) as? [String:Any],
+                   let content = size["height"] as? Double, content > 0, content.isFinite {
+                    let floor: Double = size["viewport"] as? Bool == true ? AttachedCardSize.stage.height : 100
+                    height = min(720, max(floor,content))
                     panel.setContentSize(NSSize(width:web.bounds.width, height:height))
                 }
                 let initial = session.state
@@ -296,11 +324,15 @@ enum CardAppProbe {
                 var exercisedLocal = false
                 var activatedHost = false
                 var displayedContent = false
+                var preceding: CardProgram.Check?
                 for (index, check) in steps.enumerated() {
                     try Task.checkCancellation()
                     let outcome: Outcome
+                    let pair = mode == .verify ? pairedCheck(check, after: preceding) : nil
+                    preceding = nil
                     do {
-                        outcome = try await perform(check, on:web, session:session, mode:mode, surface:surface, label:"Step \(index + 1)")
+                        outcome = try await perform(check, on:web, session:session, mode:mode, surface:surface,
+                                                    label:"Step \(index + 1)", hasNext:index + 1 < steps.count, pair:pair)
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {
@@ -328,7 +360,7 @@ enum CardAppProbe {
                         goals.insert(goal)
                         switch outcome {
                         case .display where !interactions.contains(goal): verifiedGoals.insert(goal)
-                        case .local(true), .copy(true), .host(true): verifiedGoals.insert(goal)
+                        case .local(true), .changedReading, .confirmedRepeat, .copy(true), .host(true): verifiedGoals.insert(goal)
                         default: break
                         }
                     }
@@ -336,6 +368,12 @@ enum CardAppProbe {
                     case .local(let changed):
                         exercisedLocal = true
                         localProof = localProof || changed
+                    case .changedReading(let labelGoal):
+                        if let labelGoal { verifiedGoals.insert(labelGoal) }
+                        preceding = check
+                        exercisedLocal = true
+                        localProof = true
+                    case .controlLabel: preceding = check
                     case .copy(let verified):
                         if verified, let id = session.copyControl, let format = session.clipboardReceipt?.format {
                             testedCopies.insert(id)
@@ -343,7 +381,7 @@ enum CardAppProbe {
                         }
                     case .host: activatedHost = true
                     case .display: displayedContent = true
-                    case .field, .controlLabel: break
+                    case .field, .confirmedRepeat: break
                     }
                 }
                 if mode == .edit && !steps.isEmpty {
@@ -455,7 +493,23 @@ enum CardAppProbe {
         }
     }
 
-    private enum Outcome { case display, controlLabel, local(Bool), copy(Bool), host(Bool), field }
+    private enum Outcome { case display, controlLabel, local(Bool), changedReading(labelGoal: String?), confirmedRepeat, copy(Bool), host(Bool), field }
+    private enum Pair { case label(String,String), repeated }
+
+    // Compare the asserted effects here. Only the isolated observer can
+    // establish that two selectors actually reached the same live control.
+    private static func pairedCheck(_ step: CardProgram.Check, after previous: CardProgram.Check?) -> Pair? {
+        guard let previous,
+              let expected = step.expect, !expected.isEmpty, let text = step.text, let output = step.resultSelector,
+              step == .init(selector:step.selector,x:step.x,y:step.y,expect:expected,text:text,goal:step.goal,resultSelector:output)
+        else { return nil }
+        if let label = previous.visibleText, let goal = previous.goal, !goal.isEmpty, step.goal == nil {
+            return .label(goal, label.trimmingCharacters(in:.whitespacesAndNewlines))
+        }
+        guard previous == .init(selector:previous.selector,x:step.x,y:step.y,expect:expected,text:text,
+                                goal:previous.goal,resultSelector:output) else { return nil }
+        return .repeated
+    }
 
     private struct Activation {
         let action: String
@@ -621,13 +675,138 @@ enum CardAppProbe {
     }
     """
 
-    private static func scopedText(_ web: WKWebView, selector:String) async throws -> String? {
+    private static let visibility = """
+    function visibilityIssue(el) {
+      if (!cardVisible(el)) return 'hidden_target';
+      const r=el.getBoundingClientRect();
+      const left=Math.max(0,r.left), right=Math.min(innerWidth,r.right);
+      const top=Math.max(0,r.top), bottom=Math.min(innerHeight,r.bottom);
+      if (!(left<right && top<bottom)) return 'offscreen_target';
+      const target=document.elementFromPoint((left+right)/2,(top+bottom)/2);
+      if (target !== el && !el.contains(target)) return 'covered_target';
+      return null;
+    }
+    """
+
+    // Convert the model's display values into ordinary literal edits only when
+    // they describe whole, unique text nodes. Compare the parsed trees too:
+    // literal HTML alone cannot distinguish text from attributes or comments.
+    static func textEdits(_ changes:[[String:String]], in app:CardProgram, state:[String:String]) async throws -> [[String:String]]? {
+        guard !changes.isEmpty, ProgramWorkspace.CardDraft.canInline(app.sections),
+              app.resources?.isEmpty != false, app.testState != nil, CardProgram.fits(state) else { return nil }
+        let assertions = Set(app.checks.flatMap { [$0.visibleText, $0.text, $0.copied].compactMap { $0 } })
+        let otherParts = app.sections.filter { $0.key != "html" }.values
+        var edits = [[String:String]]()
+        for change in changes {
+            guard let old = change["find"], let new = change["replace"], !old.isEmpty, old != new,
+                  !assertions.contains(old), !assertions.contains(new),
+                  !new.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return nil }
+            // This operation can only update one HTML node. An occurrence in
+            // another section (e.g. a redraw or compact view) needs inspection.
+            let escaped = BuiltinCards.escape(old)
+            guard !otherParts.contains(where: { $0.contains(old) || $0.contains(escaped) }) else { return nil }
+            edits.append(["part":"html","find":">" + escaped + "<",
+                          "replace":">" + BuiltinCards.escape(new) + "<"])
+        }
+        guard let updated = try? CardProgram.applying(["edits":edits],to:app.sections)["html"] else { return nil }
+        var candidate = app
+        candidate.html = updated
+        let after = candidate
+        guard ProgramWorkspace.CardDraft.canInline(after.sections) else { return nil }
+        do {
+            try await WebRenderer.shared.wait()
+            let verified = try await DecisionLimit.run(seconds:1) {
+                for version in [app,after] {
+                    let session = CardAppSession()
+                    session.isolated = true
+                    // Read-only local copies verify what this user would see.
+                    // The normal interaction checks still use fictional values.
+                    session.readOnly = Set(state.keys)
+                    let web = session.makeView()
+                    defer { session.invalidate() }
+                    let markup = try version.markup()
+                    web.frame = CGRect(x:0,y:0,width:300,height:min(900,max(160,markup.height)))
+                    session.load(markup, state:state)
+                    while !session.ready && session.issue == nil { try await Task.sleep(for:.milliseconds(20)) }
+                    guard session.issue == nil else { return false }
+                    let result = try await web.callAsyncJavaScript(renderedValue + visibility + """
+                        const tree = html => {
+                          const template = document.createElement('template');
+                          template.innerHTML = html;
+                          return template.content;
+                        };
+                        const texts = root => {
+                          const walker = document.createTreeWalker(root,NodeFilter.SHOW_TEXT), nodes = [];
+                          while (walker.nextNode()) nodes.push(walker.currentNode);
+                          return nodes;
+                        };
+                        const original = tree(before), revised = tree(after), live = texts(document.body);
+                        const labels = [];
+                        for (const {find,replace} of changes) {
+                          const nodes = texts(original).filter(n=>n.data===find);
+                          if (nodes.length!==1 || texts(original).some(n=>n.data===replace)) return false;
+                          const word = editing ? replace : find;
+                          const hits = live.filter(n=>n.data===word);
+                          if (hits.length!==1) return false;
+                          // The same text in another control is not evidence of this edit.
+                          let source = nodes[0], actual = hits[0];
+                          while (source !== original) {
+                            if (!actual?.parentNode || (source.nodeType!==Node.TEXT_NODE &&
+                                !actual.cloneNode(false).isEqualNode(source.cloneNode(false)))) return false;
+                            if (Array.prototype.indexOf.call(source.parentNode.childNodes,source)!==
+                                Array.prototype.indexOf.call(actual.parentNode.childNodes,actual)) return false;
+                            source=source.parentNode; actual=actual.parentNode;
+                          }
+                          if (actual!==document.body) return false;
+                          labels.push([hits[0],word]);
+                          nodes[0].data = replace;
+                        }
+                        if (!original.isEqualNode(revised)) return false;
+                        const displayed = () => labels.every(([node,word]) => {
+                          const el = node.parentElement;
+                          if (!el || el.closest('textarea,select,output,[contenteditable],[data-bind],[aria-label],[aria-labelledby],[aria-hidden=true]') ||
+                              visibilityIssue(el) || renderedValue(el)!==word) return false;
+                          for (let n=el; n && n!==document.body; n=n.parentElement) {
+                            if (n.clientWidth && n.scrollWidth>n.clientWidth+1 ||
+                                n.clientHeight && n.scrollHeight>n.clientHeight+1) return false;
+                          }
+                          return true;
+                        });
+                        if (!displayed()) return false;
+                        if (editing) await new Promise(done=>setTimeout(done,150));
+                        return displayed();
+                        """,arguments:["before":app.html,"after":updated,"editing":version.html == updated,
+                                      "changes":changes],in:nil,contentWorld:world)
+                    guard result as? Bool == true, session.issue == nil else { return false }
+                }
+                return true
+            }
+            return verified ? edits : nil
+        } catch {
+            try Task.checkCancellation()
+            return nil
+        }
+    }
+
+    private static func scopedText(_ web: WKWebView, selector:String, clearing:Bool = false, before:Bool = false) async throws -> String? {
         let result = try await web.callAsyncJavaScript(renderedValue + """
+            if (clearing && before) window.clearingTarget=null;
             let nodes;
             try { nodes=document.querySelectorAll(selector); } catch { return false }
             if (nodes.length!==1) return null;
-            return renderedValue(nodes[0])?.slice(0,64000) ?? null;
-            """, arguments:["selector":selector],in:nil,contentWorld:world)
+            const node=nodes[0], value=renderedValue(node)?.slice(0,64000) ?? null;
+            if (!clearing || node.matches('input,textarea,select')) return value;
+            if (before) {
+              if (value) window.clearingTarget=node;
+              return value;
+            }
+            // A result styled with :empty can lose its box when cleared.
+            // Never credit a missing node, a hidden ancestor or concealed text.
+            if (value==='' && node.textContent.trim()) return null;
+            if (value===null && node===window.clearingTarget && node.matches(':empty') &&
+                getComputedStyle(node).display==='none' && cardVisible(node.parentElement)) return '';
+            return value;
+            """, arguments:["selector":selector,"clearing":clearing,"before":before],in:nil,contentWorld:world)
         if result is Bool {
             throw failure("Use a valid CSS selector for the output.",.layout,reason:"invalid_result_selector")
         }
@@ -635,7 +814,7 @@ enum CardAppProbe {
     }
 
     private static func perform(_ step: CardProgram.Check, on web: WKWebView, session: CardAppSession,
-                                mode: Mode, surface: TaskSurface, label: String) async throws -> Outcome {
+                                mode: Mode, surface: TaskSurface, label: String, hasNext: Bool = false, pair: Pair? = nil) async throws -> Outcome {
         if mode == .verify && step.visibleText == nil && step.visibleResource == nil && step.waitForChange == nil {
             try await awaitControl(step,on:web,session:session)
         }
@@ -686,7 +865,7 @@ enum CardAppProbe {
             var seen:String?
             repeat {
                 try Task.checkCancellation()
-                seen = try await web.callAsyncJavaScript(renderedValue + """
+                seen = try await web.callAsyncJavaScript(renderedValue + visibility + """
                     let el;
                     try { el = document.querySelector(selector); } catch { return 'invalid_selector'; }
                     if (!el) return 'missing_selector';
@@ -703,13 +882,9 @@ enum CardAppProbe {
                         try { await probe.decode() } catch { return false }
                       }
                     } else if (renderedValue(el) !== text) return 'text_mismatch';
-                    if (!cardVisible(el)) return 'hidden_target';
-                    const r=el.getBoundingClientRect();
-                    const left=Math.max(0,r.left), right=Math.min(innerWidth,r.right);
-                    const top=Math.max(0,r.top), bottom=Math.min(innerHeight,r.bottom);
-                    if (!(left<right && top<bottom)) return 'offscreen_target';
-                    const target=document.elementFromPoint((left+right)/2,(top+bottom)/2);
-                    if (target !== el && !el.contains(target)) return 'covered_target';
+                    const obstacle = visibilityIssue(el);
+                    if (obstacle) return obstacle;
+                    window.cardProbeTarget = control && document.querySelectorAll(selector).length===1 ? control : null;
                     return control ? 'control' : 'content';
                     """, arguments:["selector":step.selector,"text":text,"source":resource?.dataURL ?? ""],
                     in:nil,contentWorld:world) as? String
@@ -730,6 +905,7 @@ enum CardAppProbe {
         let initial = session.state
         let expected = step.expect ?? [:]
         let text = step.text
+        let clearing = mode == .verify && text == ""
         if let seconds = step.waitForChange {
             let bounds = try await web.callAsyncJavaScript("""
                 let node;
@@ -744,7 +920,7 @@ enum CardAppProbe {
             config.rect = CGRect(x:bounds[0],y:bounds[1],width:bounds[2],height:bounds[3]).intersection(web.bounds).integral
             guard !config.rect.isEmpty else { throw failure("\(label) observation target is out of view.",.layout,reason:"offscreen_target") }
             let visual = step.visual == true || (text == nil && expected.isEmpty)
-            let before = text == nil ? nil : try await scopedText(web,selector:step.selector)
+            let before = text == nil ? nil : try await scopedText(web,selector:step.selector,clearing:clearing,before:true)
             let prior = visual ? try await web.takeSnapshot(configuration:config).tiffRepresentation : nil
             if visual && prior == nil {
                 throw failure("\(label) could not capture the target.",.layout,reason:"observation_target")
@@ -754,7 +930,7 @@ enum CardAppProbe {
                 try await Task.sleep(for:.milliseconds(100))
                 if let issue = session.issue { throw failure(issue,session.issueKind) }
                 guard expected.allSatisfy({ session.state[$0.key] == $0.value }) else { continue }
-                if let text, try await scopedText(web,selector:step.selector) != text { continue }
+                if let text, try await scopedText(web,selector:step.selector,clearing:clearing) != text { continue }
                 if let prior {
                     if let current = try await web.takeSnapshot(configuration:config).tiffRepresentation, current != prior { return .local(true) }
                 } else if before != text || expected.contains(where:{ initial[$0.key] != $0.value }) {
@@ -768,14 +944,14 @@ enum CardAppProbe {
         }
         // A second result can legitimately repeat text already shown elsewhere.
         // A scoped output still needs an exact match, never a substring.
-        func matches() async throws -> Int {
+        func matches(before:Bool = false) async throws -> Int {
             guard let text else { return 0 }
             if let selector = step.resultSelector {
-                return try await scopedText(web,selector:selector) == text ? 1 : 0
+                return try await scopedText(web,selector:selector,clearing:clearing,before:before) == text ? 1 : 0
             }
             return try await visibleText(web).ranges(of:text).count
         }
-        let priorMatches = try await matches()
+        let priorMatches = try await matches(before:true)
         if step.visual == true {
             _ = try await web.callAsyncJavaScript("""
                 document.querySelector(selector)?.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
@@ -787,14 +963,17 @@ enum CardAppProbe {
         let expectedBytes:Data?
         do { expectedBytes = try clipboardReference.map { try format.decode($0) } }
         catch { throw failure("The reference does not match copiedType.",.clipboard,reason:"copy_format") }
-        session.beginFileProbe()
-        let arguments: [String:Any] = [
+        session.beginProbeStep()
+        var arguments: [String:Any] = [
             "importing":step.sampleFile != nil,
+            "testedLabel":NSNull(), "repeated":false,
             "probeStep":session.probeStep,"selector":step.selector, "px":step.x ?? 0.5, "py":step.y ?? 0.5,
             "value":step.value as Any? ?? NSNull(), "key":step.key as Any? ?? NSNull(),
             "toX":step.toX as Any? ?? NSNull(), "toY":step.toY as Any? ?? NSNull(),
             "copying":clipboardReference != nil, "editing":mode == .edit, "verifying":mode == .verify, "downloading":step.download != nil, "fields":surface.fields
         ]
+        if case .label(_, let text) = pair { arguments["testedLabel"] = text }
+        if case .repeated = pair { arguments["repeated"] = true }
         var activated = [Activation]()
         session.action = { name,fields in activated.append(Activation(action:name,fields:fields)) }
         session.stop = { activated.append(Activation(action:"$stop",fields:[:])) }
@@ -811,7 +990,10 @@ enum CardAppProbe {
             interaction=name
         } else { throw failure("\(label) could not interact with this control") }
         let bound = interaction.hasPrefix("host:") ? String(interaction.dropFirst(5)) : nil
-        var kind = bound == nil ? interaction : "host"
+        let labelGoal: String?
+        if interaction == "labeled", case .label(let goal, _) = pair { labelGoal = goal }
+        else { labelGoal = nil }
+        var kind = bound != nil ? "host" : (interaction == "labeled" ? "local" : interaction)
         guard ["local","host","copy","field","keyboard","download","import"].contains(kind) else {
             throw failure("\(label) " + interaction,.layout)
         }
@@ -874,11 +1056,31 @@ enum CardAppProbe {
         } else if kind == "host", mode != .verify {
             throw failure("\(label) requires a separate host action.")
         }
+        // Between local steps a changed save and an exact visible output
+        // provide independent evidence. Observe them early, keeping the full
+        // timeout and the settling interval for the last step and host actions.
+        let paired = hasNext && mode == .verify && kind == "local"
+            && step.resultSelector != nil && text != nil && priorImage == nil
+            && expected.contains { initial[$0.key] != $0.value }
         let deadline = ContinuousClock.now + .seconds(1)
+        let settleRepeat = ContinuousClock.now + .milliseconds(250)
+        var delay = paired ? 24 : 45
         while true {
-            try await Task.sleep(for: .milliseconds(45))
+            try await Task.sleep(for: .milliseconds(delay))
+            delay = 45
             if let issue = session.issue { throw failure("\(label) \(issue)",session.issueKind) }
             let currentMatches = try await matches()
+            if case .repeated = pair {
+                guard kind == "local", priorMatches == 1, currentMatches == 1, !session.probeStateChanged, initial == session.state,
+                      expected.allSatisfy({ initial[$0.key] == $0.value }) else {
+                    throw failure("\(label) did not preserve the preceding saved and displayed result.",.result,reason:"repeat_mismatch")
+                }
+                if ContinuousClock.now < settleRepeat { continue }
+                guard session.probeSavedKeys.isSuperset(of:expected.keys) else {
+                    throw failure("\(label) requires a fresh save of the asserted keys from the same control.",.coverage,reason:"unchanged_result")
+                }
+                return .confirmedRepeat
+            }
             let error: String
             var reason: String?
             if kind == "import" && session.pendingSample != nil {
@@ -914,7 +1116,7 @@ enum CardAppProbe {
                     // The expected text may already be visible when a delayed
                     // update starts. Poll the result, never replay the action.
                     if text != nil && step.resultSelector == nil && ContinuousClock.now < deadline { continue }
-                    throw failure("\(label) already matched before this action. Target the changed output with resultSelector and exact text, assert a changed saved value with expect, or use a separate setup step. Keep required goals.",.coverage,reason:"unchanged_result")
+                    throw failure("\(label) already matched before this action. Assert a change on the step that caused it. Use selector and visibleText alone for an existing result. Keep required goals on their triggering actions.",.coverage,reason:"unchanged_result")
                 }
                 if kind == "host" {
                     return .host(changed)
@@ -923,10 +1125,20 @@ enum CardAppProbe {
                 if !changed && picker != nil && priorImage != nil {
                     throw failure("\(label) set resultSelector to the output changed by the import. The picker itself displays a filename.",.coverage,reason:"picker_only")
                 }
+                if mode == .verify, kind == "local", step.resultSelector != nil,
+                   currentMatches > priorMatches, expected.contains(where: { initial[$0.key] != $0.value }) {
+                    return .changedReading(labelGoal:labelGoal)
+                }
                 return .local(changed)
             }
             if ContinuousClock.now >= deadline {
                 let kind:CardCheckFailure = clipboardReference != nil ? .clipboard : step.download != nil ? .download : .result
+                // A card may catch an import error itself. Report only a boolean
+                // observation on an already failed check. Optional imports can fail.
+                if surface.markup.program?.dependencies?.contains(where:{ $0.package != nil }) == true,
+                   (try? await web.evaluateJavaScript("globalThis.require?.missingRelative === true")) as? Bool == true {
+                    throw failure("\(label) \(error). A relative module was unavailable. Use a single-file CommonJS library or a self-contained implementation",kind,reason:reason)
+                }
                 throw failure("\(label) \(error)",kind,reason:reason)
             }
         }
@@ -1062,8 +1274,17 @@ enum CardAppProbe {
     if (!target || !el.contains(target)) return {reason:'covered_target',issue:'targets a clipped or covered point'};
     """
 
-    private static let interact = locate + """
+    private static let interact = renderedValue + locate + """
 
+    const clickable='button,[role=button],input[type=button]';
+    const localControl=verifying && el.matches(clickable) && target.closest(clickable)===el &&
+      !el.closest('[data-action],[data-stop],[data-device-preview],[data-copy],[data-download]') &&
+      document.querySelectorAll(selector).length===1;
+    const same=localControl && el===window.cardProbeTarget;
+    const labeled=testedLabel!==null && same && renderedValue(el)===testedLabel;
+    if (repeated && !same)
+      return {reason:'changed_control',issue:'requires the same visible control as the preceding check'};
+    if (verifying) window.cardProbeTarget=localControl ? el : null;
     window.fileProbeStep = probeStep;
     const drag = toX !== null || toY !== null;
     if ([px,py,toX,toY].some(v => v !== null && (!Number.isFinite(v) || v<0 || v>1))) return 'needs relative coordinates between 0 and 1';
@@ -1116,9 +1337,15 @@ enum CardAppProbe {
         }
       }
       fire('pointerup',end,0); fire('mouseup',end,0);
-      if (!drag) fire('click',end,0);
+      if (!drag) {
+        // Only saves issued by this dispatch get its identifier. A delayed
+        // callback from another operation cannot acknowledge this gesture.
+        if (localControl) window.activeSaveProbe=probeStep;
+        try { fire('click',end,0); }
+        finally { if (localControl) delete window.activeSaveProbe; }
+      }
     }
-    return copy ? 'copy' : fields.includes(el.dataset.field) ? 'field' : 'local';
+    return copy ? 'copy' : fields.includes(el.dataset.field) ? 'field' : labeled ? 'labeled' : 'local';
     """
 }
 
@@ -1149,6 +1376,7 @@ enum CardPreview {
         try Task.checkCancellation()
         let design = try markup.validated()
         try checkPrivacy(design)
+        try await WebRenderer.shared.wait()
         let session = CardAppSession()
         session.isolated = true
         session.accent = settings.theme.hex

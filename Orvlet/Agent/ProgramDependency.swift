@@ -21,7 +21,7 @@ struct ProgramDependency: Codable, Hashable, Sendable {
         let locked: [String:Any] = ["type":"object","required":["url","sha256"],
             "properties":["url":["type":"string"],"sha256":["type":"string","minLength":64,"maxLength":64] as [String:Any],
                           "package":["type":"string"],"version":["type":"string"]]]
-        return ["type":"array","description":"Omit for standard libraries. Use objects with name and optional constraint for PyPI (PEP 440) or npm (single-file CommonJS). Omitted or empty constraint selects the latest compatible version. Dependencies resolve transitively and pin on save. Alternatively supply only observed HTTPS url and sha256 pairs for macOS \(arch) CPython 3.13 wheels or ordered global JS scripts.",
+        return ["type":"array","description":"Omit for standard libraries. Use objects with name and optional constraint for PyPI (PEP 440) or npm (single-file CommonJS via require(name), no global or relative files). Empty constraint selects the latest compatible version. Transitive dependencies pin on save. Alternatively supply only observed HTTPS url and sha256 pairs for macOS \(arch) CPython 3.13 wheels or ordered global JS scripts.",
                 "items":["anyOf":[named,locked]]]
     }
 
@@ -98,9 +98,13 @@ struct ProgramDependency: Codable, Hashable, Sendable {
                 (()=>{const loaders=new Map([\(factories.joined(separator:","))]),cache=new Map();
                 globalThis.require=function require(name){
                   if(cache.has(name))return cache.get(name).exports;
-                  if(!loaders.has(name))throw Error('Unavailable module: '+name);
+                  if(!loaders.has(name)){
+                    if(typeof name==='string'&&(name.startsWith('./')||name.startsWith('../')))require.missingRelative=true;
+                    throw Error('Unavailable module: '+name);
+                  }
                   const module={exports:{}};cache.set(name,module);
-                  loaders.get(name)(module,module.exports,require);return module.exports;
+                  try{loaders.get(name)(module,module.exports,require);return module.exports}
+                  catch(error){cache.delete(name);throw error}
                 }})();
                 """,at:0)
         }

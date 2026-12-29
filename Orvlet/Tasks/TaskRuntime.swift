@@ -495,15 +495,12 @@ final class TaskRuntimeEngine {
         store.checkpointRuntime()
     }
     @discardableResult
-    func control(_ id: UUID, operation: String) -> Bool {
+    func control(_ id: UUID, operation: String, at now:Date = Date()) -> Bool {
         guard let task = store.runtimeTask(id) else { return false }
         let old = task.state
         let operation =
             operation == "toggle" ? (old.phase == .paused || old.phase == .stopped ? "resume" : "pause") : operation
-        guard ["pause", "stop", "resume", "restart", "refresh"].contains(operation) else { return false }
-        if ["resume","restart","refresh"].contains(operation), task.spec.refresh?.events?.file != nil,
-           task.state.access?.selection == nil { return false }
-        let now = Date()
+        guard task.allowsControl(operation) else { return false }
         guard store.updateRuntimeTask(id, persist: true, { task in
             task.resumeOnHistoryRestore = nil
             switch operation {

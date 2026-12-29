@@ -2,9 +2,16 @@ import AppKit
 import UniformTypeIdentifiers
 import WebKit
 
+// A card stays usable while a different window is key. Let AppKit deliver
+// the original press, including its modifiers and pointer capture, once.
+@MainActor class CardContentView: WKWebView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+}
+
 // Only the mounted view owns a drag. The document can supply bytes, never
 // a filesystem destination, a global clipboard read, or a synthetic event.
-@MainActor final class CardObjectView: WKWebView {
+@MainActor final class CardObjectView: CardContentView {
     let objects = CardObjects()
     private(set) var dragEvent: NSEvent?
     private(set) var pressID = 0
@@ -181,6 +188,19 @@ import WebKit
             return
         }
         guard let binding=binding(), let model else { return }
+        #if FERRILA_TRACELAB
+        if let tag = body["trace"] as? String {
+            if let session = model.traceLab.session, tag == session.token.uuidString,
+               let start = body["start"] as? Int64, let end = body["end"] as? Int64,
+               (1_000_000_000_000...9_999_999_999_999).contains(start), end >= start,
+               end < 10_000_000_000_000 {
+                let id = UUID()
+                session.record(.init(ts_ms: start, event: .reuse, id: id))
+                if body["image"] as? Bool == true { session.record(.init(ts_ms: end, event: .imageReady, id: id)) }
+            }
+            return
+        }
+        #endif
         if let key=body["reading"] as? String {
             guard model.cardLinks.contains(where:{ $0.source.endpoint.view==binding.view && $0.source.endpoint.key==key }) else { return }
             publishedReadings[key]=body["value"] as? String

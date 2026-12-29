@@ -134,6 +134,7 @@ struct CardScene: Codable, Equatable {
 extension CardMarkup {
     @MainActor func probeScene(state: [String:String]) async throws -> String {
         guard let scene else { throw CardScene.invalid("No scene") }
+        try await WebRenderer.shared.wait()
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         let web = WKWebView(frame:CGRect(x:0,y:0,width:300,height:320),configuration:config)

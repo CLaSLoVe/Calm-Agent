@@ -132,6 +132,18 @@ enum AttachedCardSizeCheck {
         try await settle(260)
         try check(model.shellLayout.content == original && model.measuredProjects[project] == initial.height,
                   "A normal-flow caption does not shrink a viewport-sized graphic to the caption's height")
+        do {
+            let resize = model.onResize
+            var resizes = 0
+            model.onResize = { size in resizes += 1; resize?(size) }
+            for extra:CGFloat in [1,0,145,1,0] {
+                model.measureAttachedProject(project, height:initial.height + extra, viewport:false)
+            }
+            try await settle(160)
+            model.onResize = resize
+            try check(resizes == 0 && model.shellLayout.content == original,
+                      "Transient height spikes and one-point rounding cannot move the visible card")
+        }
         _ = try await page.evaluateJavaScript("document.querySelector('small').remove()")
         let strip = model.shellLayout.compact
         try FloatingTaskWindowsCheck.hover(panel, true)

@@ -23,13 +23,15 @@ enum CalmVisualStyle {
     static let firstUse = """
         Design for the first two real uses. After the first action, show enough evidence to tell what changed. On returning, the person should be able to continue, check the result, or correct the last action as appropriate. Choose the smallest interaction that supports that use with the available data. If a single reading answers the request, keep it simple.
         """
+    static let editDesign = """
+        Keep the result and frequent actions together. Pin controls beside a flexible reading or in their own row. Reserve space for changing values. Keep labels and units short. Leave titles and help to the host.
+        """
     // Both the initial compact tool and the expanded tool need the same design brief.
     static let toolDesign = """
-        Use one main element for the whole tool. Its background fills the card edge to edge. Keep text and controls inset. For a drawing, game or editor, set main padding to zero and inset the controls inside. Let new results grow in normal flow. Reserve internal scrolling for long lists and editors.
-        Make the card a working tool. Let the object or activity determine the layout. Make the frequent gesture direct and its result prominent. Use spacing, alignment, type and one purposeful accent. The host supplies frame and title. Omit decorative outlines, nested panels, repeated headings, badges and tutorial copy. Keep units, input labels, consequences and actionable errors visible. Supply concise top-level usage for the host's How to use menu item. Update it when gestures change.
-        Walk through input, correction and handoff. Let people work on the visible object, correct an automatic proposal locally, and take the current result with them. Preserve other edits when switching items. Where useful let the result itself serve as the selector. Separate editing gestures from dragging a finished result. Exercise the real effect after a correction, including an alternative object when there are several.
-        For familiar actions declare an empty button in the HTML, e.g. <button data-symbol="arrow.uturn.backward" aria-label="Undo"></button>. Choose a relevant SF Symbol and localized name. The host supplies icon, tooltip and text fallback. For ambiguous actions use a short visible verb. Use --ink, --muted, --tint, --soft and --line in both themes. Keep the native background or give the whole surface a purposeful color that supports both themes. Keep feedback local and neighboring controls still.
-        Before committing, walk through each requested outcome from launch to the next use. Wire real gestures, keyboard handling and persistence as applicable. In app.checks give each distinct behavior a goal. Exercise a changed input and a follow-up or correction. Calculate expected results independently. Prefer resultSelector with exact text on the affected output, plus expect for saved data. Preview intricate spatial interactions with fictional data if needed. Keep simple tools on the direct path.
+        Use the shortest complete implementation. Design from 284px wide. \(editDesign) One main has a built-in inset. Use .calm-stack for a column, .calm-columns for equal responsive columns, .calm-row for a wrapping row, .calm-value for a reading and .calm-actions for buttons. Keep built-in button colors, including aria-pressed toggle states. Labeled inputs have built-in layout. Use --ink on --paper or --soft, --muted for secondary text and --line for dividers. Omit redundant CSS. Omit decorative panels, badges, instructions and success banners. Keep gesture help in usage brief. Keep actionable errors local.
+        Share handlers and loops across repeated controls. Use short IDs and only necessary fields. Persist useful inputs and results in declared state. Restore them on load.
+        Let content set height. Avoid centering the whole page vertically. Keep a stable viewport for graphics and editors. Prefer a labeled SF Symbol for familiar actions, e.g. <button data-symbol="arrow.uturn.backward" aria-label="Undo"></button>. Otherwise use a short verb.
+        Check input, correction, persistence and handoff. Exercise each requested effect in app.checks with its goal on the triggering step. Start fictional testState near the change. Assert the change on the gesture that produces it. Use resultSelector with exact text and expect for saved state. Use visibleText for an already displayed result. Preview intricate spatial interactions when needed.
         """
     static let taskHierarchy = """
         \(firstUse)
@@ -62,15 +64,37 @@ enum CalmVisualStyle {
         }
         """
 
+    // The card paints to the edge even when its content is short. For flex
+    // and grid the browser can distribute that spare height between items,
+    // inside items or above them. Measure one layout without the host floor.
+    // Leave the author's CSS, DOM, scroll position and input bindings intact.
+    static let surfaceSizing = "min-height:var(--ferrila-floor,100%);align-content:start"
+    private static let measureStack = """
+          if (css.display==='flex' || css.display==='grid') {
+            const sheet=document.head.querySelector('style')?.sheet;
+            if (sheet && !sheet.disabled) {
+              let index;
+              try {
+                index=sheet.insertRule(':root{--ferrila-floor:0px}',sheet.cssRules.length);
+                const natural=extent(box,css);
+                if (natural>0) return natural;
+              } catch {} finally { if (index!==undefined) sheet.deleteRule(index); }
+            }
+          }
+        """
+
     // Measure layout rather than the current viewport. A fixed wrapper can
     // overflow, and a surface stretched by the host must still be able to shrink.
     static let flowHeight = """
         (box,css) => {
+          // scrollHeight rounds fractional CSS pixels. Allow one pixel at
+          // an overflowing edge without growing viewport-sized surfaces.
           const extent=(el,style)=>style.overflowY==='visible' && el.scrollHeight>el.clientHeight+1
-            ? Math.max(el.offsetHeight, el.clientTop+el.scrollHeight) : el.offsetHeight;
+            ? Math.max(el.offsetHeight, el.clientTop+el.scrollHeight+1) : el.offsetHeight;
           const height=extent(box,css);
           if (css.getPropertyValue('--ferrila-surface').trim()!=='1' || css.overflowY!=='visible' ||
               Math.abs(box.offsetHeight-innerHeight)>1 || css.minHeight!=='100%') return height;
+          \(measureStack)
           let bottom=0;
           for (const el of box.childNodes) {
             if (el.nodeType===3 && el.textContent.trim()) return height;
@@ -84,26 +108,56 @@ enum CalmVisualStyle {
         }
         """
 
+    // Share the space left by controls, in either writing direction.
+    // Reserve one line so a blank result cannot move the next control.
+    private static let stableReadings = """
+        .calm-row:has(> :is(button,[role=button],input[type=button],.calm-actions))>:where(output,.calm-value){
+          flex:1 1 3ch;min-block-size:1lh;overflow-wrap:anywhere
+        }
+        :is(.calm-stack,.calm-surface)>:where(output,.calm-value){min-block-size:1lh}
+        """
+
+    private static let compactRows = """
+        .calm-stack,.calm-surface{gap:10px}
+        :is(.calm-stack,.calm-surface,.calm-row,.calm-columns)>label:has(> :is(input:not([type]),input:is([type=text],[type=number],[type=search],[type=email],[type=url],[type=tel],[type=password],[type=date],[type=time]),select,textarea)){
+          display:grid;grid-template-columns:minmax(0,1fr);align-content:start;gap:4px;
+          font-size:11.5px;font-weight:500;line-height:1.3;color:var(--muted);
+          flex:1 1 96px;
+          &>:is(input,select,textarea){width:100%;font-size:13px;font-weight:400;line-height:1.4;color:var(--ink);padding-block:6px}
+        }
+        """
+
     // Keep the familiar content inset inside the outer surface. Its paint
     // reaches the window edges, while individual controls retain their size.
     static let programCSS = """
         body:has(> :is(main,article,section,form,div):only-child){padding:0}
         :where(body > :is(main,article,section,form,div):only-child){
-          padding:12px 14px;min-height:100%;--ferrila-surface:1
+          padding:12px 14px;\(surfaceSizing);--ferrila-surface:1
         }
         body{line-height:1.42;-webkit-font-smoothing:antialiased;--tint:light-dark(color-mix(in srgb,var(--accent) 68%,black),color-mix(in srgb,var(--accent) 65%,white))}
         :where(img,video,canvas,svg){max-width:100%}
+        :where(output,time,button,input[type=number]){font-variant-numeric:tabular-nums}
         button{font-weight:500;min-height:30px;padding:6px 11px}
         button:not(:disabled):hover{background-color:color-mix(in srgb,var(--accent) 19%,transparent)}
         button:disabled{opacity:.5;cursor:default}
+        button:is([aria-pressed],[aria-checked],[aria-selected]){
+          --soft:color-mix(in srgb,var(--accent) 12%,var(--paper));transition-property:opacity
+        }
+        button:is([aria-pressed=true],[aria-checked=true],[aria-selected=true]){
+          border-color:var(--tint);background-color:color-mix(in srgb,var(--accent) 22%,var(--paper));color:var(--ink)
+        }
         .calm-value{font-size:clamp(24px,10vw,42px);font-weight:600;letter-spacing:-.035em;line-height:1.12;font-variant-numeric:tabular-nums}
         .calm-label{font-size:11px;color:var(--muted);font-weight:500}
         .calm-primary{background:var(--soft);color:var(--tint);font-weight:600}
         .calm-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+        :where(.calm-columns){display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,116px),1fr));gap:10px}
+        :where(.calm-columns)>*{min-width:0;overflow-wrap:anywhere}
         .calm-surface,.calm-stack{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;align-content:start}
         .calm-row>*,.calm-actions>*,.calm-stack>*,.calm-surface>*{min-width:0}
         .calm-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
         .calm-actions>button{flex:1 1 5.5em;min-width:min-content}
+        \(stableReadings)
+        \(compactRows)
         :where(h1,h2,h3,p,figure,fieldset,dl){margin:0}
         :where(h1,h2,h3){line-height:1.22;letter-spacing:-.016em;font-weight:600;text-wrap:balance}
         :where(h1){font-size:20px}
@@ -116,8 +170,8 @@ enum CalmVisualStyle {
         :where(input[type=range],input[type=checkbox],input[type=radio],select){cursor:pointer}
         :where(input:disabled,textarea:disabled,select:disabled){opacity:.6;cursor:default}
         :where([data-region]){touch-action:none;user-select:none;-webkit-user-select:none;cursor:crosshair}
-        :where([data-export],[data-ferrila-grab],canvas[data-region-for],img:not([data-region],[data-source],[draggable=false])){cursor:grab}
-        :where([data-export]:active,[data-ferrila-grab]:active,canvas[data-region-for]:active){cursor:grabbing}
+        :where([data-export]:not(canvas,[draggable=false]),[data-ferrila-grab],img:not([data-region],[data-source],[draggable=false])){cursor:grab}
+        :where([data-export]:not(canvas,[draggable=false]):active,[data-ferrila-grab]:active){cursor:grabbing}
         :where(canvas[data-region-for][data-selected]){outline:2px solid var(--tint);outline-offset:2px}
         :where([data-ferrila-drop],[data-ferrila-pick]){outline:2px solid var(--tint);outline-offset:2px}
         :where([data-ferrila-pick]){cursor:copy}
@@ -207,6 +261,7 @@ enum CalmVisualStyle {
         #surface table{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}#surface th,#surface td{text-align:start;padding:5px 4px;overflow-wrap:anywhere}#surface th{color:var(--muted);font-size:10px;font-weight:600}#surface tbody tr+tr{border-top:1px solid var(--line)}#surface caption{text-align:start;font-weight:600;margin-bottom:4px}#surface figure{margin:0;min-width:0}#surface figure[data-series] svg{display:block;width:100%;height:auto;color:var(--tint)}#surface .visual-range{padding-inline:18.5% 2%;display:flex;justify-content:space-between;gap:8px;color:var(--muted);font-size:10px;font-variant-numeric:tabular-nums}#surface .visual-heading{font-size:12px;font-weight:550}
         html[data-compact=false] #surface { max-width: 1024px; margin-inline: auto; overflow-wrap: anywhere }
         html[data-compact=false] .calm-row { flex-wrap: wrap }
+        html[data-compact=false] { \(stableReadings) }
         @media (min-width: 460px) {
             #surface :is(.calm-label, .clock-label) { font-size: 12px }
             #surface :is(.calm-description, .calm-field input, .calm-field textarea, button, th, td) { font-size: 13px }

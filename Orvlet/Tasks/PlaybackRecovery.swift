@@ -13,7 +13,7 @@ extension AppModel {
     }
 
     @discardableResult
-    func recoverPlayback(_ id: UUID) -> Bool {
+    func recoverPlayback(_ id: UUID, trace: RequestTrace? = nil) -> Bool {
         guard let player = playbackTarget(id) else { return false }
         if !sideTasks.contains(where: { $0.id == player.id }) {
             var resource = player
@@ -21,7 +21,7 @@ extension AppModel {
             sideTasks.append(resource)
         }
         recordTaskEvent(id, "playback recovery requested")
-        musicControl(player.id, operation: "play", origin: id, recovering: true)
+        musicControl(player.id, operation: "play", origin: id, recovering: true, trace: trace)
         return true
     }
 

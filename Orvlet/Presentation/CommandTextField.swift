@@ -110,6 +110,9 @@ final class CommandTextField: NSTextField, NSTextFieldDelegate {
                 window.makeFirstResponder(self)
                 (self.currentEditor() as? NSTextView)?.setSelectedRange(NSRange(location: (self.stringValue as NSString).length, length: 0))
             }
+            #if FERRILA_TRACELAB
+            self.model?.traceLab.session?.observeCommand()
+            #endif
             if let model = self.model, let range = model.restoredEditorSelection,
                let editor = self.currentEditor() as? NSTextView {
                 model.restoredEditorSelection = nil

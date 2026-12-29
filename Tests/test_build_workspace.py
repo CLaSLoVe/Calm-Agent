@@ -1,6 +1,7 @@
 """Exercise workspace ownership using real short-lived build processes."""
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import signal
 import subprocess
@@ -33,6 +34,31 @@ class BuildWorkspaceTests(unittest.TestCase):
                 return
             time.sleep(.02)
         self.fail(f'Worker did not create {path.name}')
+
+    def test_experiment_rotates_its_own_completed_backups_only(self):
+        tool = self.tool.with_name('app_backup.py')
+        shutil.copy2(ROOT / 'scripts' / tool.name, tool)
+        experiments = self.root / '.local/experiment-backups'
+        standard = self.root / '.local/build-backups'
+        app = 'app.orvlet.desktop'
+
+        def bundle(folder, name, identifier):
+            path = folder / name
+            (path / 'Contents').mkdir(parents=True)
+            (path / 'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': identifier}))
+            return path
+
+        old, middle, latest = [bundle(experiments, f'Ferrila-实验版-{i}-20261209-01020{i}.app', app + '.experiment')
+                               for i in (1, 2, 3)]
+        other = bundle(experiments, 'Ferrila-实验版-4-20261209-010204.app', app)
+        original = bundle(standard, 'Ferrila-backup-20261209-010200.app', app)
+        external = bundle(self.root, 'Test.app', app + '.experiment')
+        link = experiments / 'Ferrila-实验版-0-20261209-010200.app'
+        link.symlink_to(external, target_is_directory=True)
+        for _ in range(2):
+            subprocess.run([sys.executable, tool, '--experiment', '--prune'], cwd=self.root, check=True)
+        self.assertFalse(old.exists())
+        self.assertTrue(all(p.exists() for p in (middle, latest, other, original, external, link)))
 
     def test_build_slot_queues_other_workspaces_and_allows_nested_build(self):
         setup = ("import sys,time,pathlib; sys.path.insert(0,'scripts'); import build_workspace as w; "

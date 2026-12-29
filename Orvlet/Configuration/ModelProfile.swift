@@ -62,7 +62,7 @@ struct ModelProfile: Codable, Identifiable {
     var keyAccount: String { credentialID.map { "main.profile." + $0 } ?? "main" }
 }
 
-struct ModelConnection {
+struct ModelConnection: Equatable {
     let endpoint: Endpoint
     let keyAccount: String
     func loadKey() async throws -> String {
@@ -72,6 +72,21 @@ struct ModelConnection {
 }
 
 extension AppSettings {
+    var needsDefaultModel: Bool {
+        main == Endpoint() && profiles.allSatisfy { $0.endpoint == Endpoint() }
+    }
+
+    var modelSettingsDraft: Self {
+        var draft = self
+        if needsDefaultModel {
+            draft.selectModelProvider(.gpt)
+        } else {
+            draft.ensureProfiles()
+            draft.configureModelProvider()
+        }
+        return draft
+    }
+
     var modelProvider: ModelProvider { ModelProvider.provider(for: main) }
     mutating func selectModelProvider(_ provider: ModelProvider) {
         storeActiveProfile()
@@ -94,6 +109,7 @@ extension AppSettings {
         configureModelProvider()
     }
     mutating func configureModelProvider() {
+        if main.options.authentication == .none { main.options.authentication = .automatic }
         storeActiveProfile()
         preferredModelProfiles[modelProvider.rawValue] = activeProfileID
         selectDecisionAPI(modelProvider == .gpt ? .openAI : .jev)

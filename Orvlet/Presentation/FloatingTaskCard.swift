@@ -144,7 +144,7 @@ struct FloatingTaskCard: View {
     }
 
     var body: some View {
-        let folding = model.pendingCardTrash[id]?.presentation == .floating && model.pendingCardTrash[id]?.deadline == nil
+        let folding = model.pendingCardTrash[id]?.presentation == .floating && model.pendingCardTrash[id]?.phase == .arriving
         // Trim only the painted window. Moving the WebKit viewport on hover
         // would change responsive output and feed a new size into the panel.
         let outline = ShellOutline(topTrim: title.visible || folding ? 0 : 34)
@@ -267,7 +267,7 @@ struct FloatingTaskCard: View {
             VStack(spacing: 3) {
                 if visible { SourceNavigationBar(model: model, taskBrowser: browser) }
                 if let page = browser.systemPage { BrowserPageSurface(page: page, visible: visible) }
-                else { WebSurface(webView: browser.webView) }
+                else { BrowserSurface(browser: browser) }
             }
             .id(ObjectIdentifier(browser))
             .padding(.horizontal, 4).padding(.bottom, 4)
@@ -451,7 +451,7 @@ struct CardDocument: View {
     var program: CardProgram? { task.taskSurface?.markup.program }
 
     var body: some View {
-        CardDocumentHost(document: self).id(program)
+        WebRendererContent { CardDocumentHost(document: self).id(program) }
             .onDisappear { interaction(false) }
     }
 

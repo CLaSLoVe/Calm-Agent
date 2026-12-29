@@ -12,7 +12,34 @@ struct MusicTrack: Codable, Equatable, Identifiable {
     var isLive: Bool? = nil
     var searchQuery: String?
     var styleSelection: Bool?
-    var url: String { "https://www.youtube.com/watch?v=" + id }
+    #if FERRILA_JAMENDO
+    var jamendoID: String? {
+        guard id.hasPrefix("jamendo:") else { return nil }
+        return JamendoTrack.number(String(id.dropFirst("jamendo:".count)))
+    }
+    #endif
+    var providerName: String {
+        #if FERRILA_JAMENDO
+        if jamendoID != nil { return "jamendo" }
+        #endif
+        return "youtube"
+    }
+
+    var isSupported: Bool { Self.sourceID(url) == id }
+
+    var url: String {
+        #if FERRILA_JAMENDO
+        if let jamendoID { return JamendoTrack.page(jamendoID) }
+        #endif
+        return "https://www.youtube.com/watch?v=" + id
+    }
+
+    static func sourceID(_ raw: String) -> String? {
+        #if FERRILA_JAMENDO
+        if let number = JamendoTrack.pageNumber(raw) { return "jamendo:" + number }
+        #endif
+        return videoID(raw)
+    }
 
     static func videoID(_ raw: String) -> String? {
         guard let url = URL(string: raw), let host = url.host?.lowercased(),
@@ -65,7 +92,7 @@ final class PlaybackSourceMemory {
     }
     func recordPlayerFailure(_ observation: [String: Any]) {
         guard observation["playbackFailed"] as? Bool == true, let page = observation["url"] as? String else { return }
-        if MusicTrack.videoID(page) == nil, let file = observation["activeMediaSource"] as? String, SessionStore.validURL(file) {
+        if MusicTrack.sourceID(page) == nil, let file = observation["activeMediaSource"] as? String, SessionStore.validURL(file) {
             record(file)
         } else {
             record(page)
@@ -167,11 +194,29 @@ struct MusicQueue: Codable, Equatable {
     var volume: Double = 1
     var muted = false
 
-    mutating func append(_ tracks: [MusicTrack], next: Bool = false) {
-        var seen = Set(upcoming.map(\.id))
+    @discardableResult
+    mutating func append(_ tracks: [MusicTrack], next: Bool = false) -> Bool {
+        var retained = upcoming
+        if next {
+            let requested = Set(tracks.map(\.id))
+            retained.removeAll { requested.contains($0.id) }
+        }
+        var seen = Set(retained.map(\.id))
         if let current { seen.insert(current.id) }
         let additions = tracks.filter { seen.insert($0.id).inserted }
-        upcoming = Array((next ? additions + upcoming : upcoming + additions).prefix(Self.upcomingLimit))
+        let result = next ? additions + retained : retained + additions
+        // Going back may have put a previously playing track on top of a
+        // full queue. Reordering is still safe. Never evict the user's tail.
+        guard result.count <= max(Self.upcomingLimit, upcoming.count) else { return false }
+        upcoming = result
+        return true
+    }
+    mutating func stageSelection(_ track: MusicTrack, following tracks: [MusicTrack]) -> Bool {
+        var proposed = self
+        proposed.select(track)
+        guard tracks.isEmpty || proposed.append(tracks, next: true) else { return false }
+        self = proposed
+        return true
     }
     mutating func select(_ track: MusicTrack) {
         if let current, current.id != track.id { previous = Array((previous + [current]).suffix(Self.historyLimit)) }
@@ -180,6 +225,8 @@ struct MusicQueue: Codable, Equatable {
     }
     mutating func back() -> MusicTrack? {
         guard let track = previous.popLast() else { return nil }
+        let priorID = current?.id
+        upcoming.removeAll { $0.id == track.id || $0.id == priorID }
         if let current { upcoming.insert(current, at: 0) }
         current = track
         return track
@@ -202,6 +249,7 @@ struct MusicPlayback: Equatable {
     var ended = false
     var live = false
     var videoID: String?
+    var trackID: String?
     var sourceURL: String?
 
     init(_ data: [String: Any] = [:]) {
@@ -209,8 +257,8 @@ struct MusicPlayback: Equatable {
         subtitle = data["artist"] as? String ?? data["channel"] as? String ?? ""
         position = max(0, data["currentTime"] as? Double ?? 0)
         duration = max(0, data["duration"] as? Double ?? 0)
-        if !position.isFinite { position = 0 }
-        if !duration.isFinite { duration = 0 }
+        if !Self.validTime(position) { position = 0 }
+        if !Self.validTime(duration) { duration = 0 }
         volume = min(1, max(0, data["volume"] as? Double ?? 1))
         muted = data["muted"] as? Bool == true
         looping = data["looping"] as? Bool == true
@@ -225,6 +273,15 @@ struct MusicPlayback: Equatable {
         seekable = data["seekable"] as? Bool == true && duration > 0 && !ad
         sourceURL = data["url"] as? String
         videoID = MusicTrack.videoID(sourceURL ?? "")
+        // During a page transition the URL can describe the next recording
+        // while the player still reports the previous one.
+        trackID = data["mediaMismatch"] as? Bool == true ? nil : videoID
+        #if FERRILA_JAMENDO
+        if let number = JamendoTrack.pageNumber(sourceURL ?? ""),
+           let stream = data["activeMediaSource"] as? String, JamendoTrack.validStream(stream, for: number) {
+            trackID = "jamendo:" + number
+        }
+        #endif
     }
     static func advances(from before: [String: Any], to after: [String: Any], minimum: Double = 0) -> Bool {
         guard let url = before["url"] as? String, !url.isEmpty, url == after["url"] as? String,
@@ -242,10 +299,16 @@ struct MusicPlayback: Equatable {
         return "−" + Self.time(ceil(max(0, duration - position)))
     }
 
+    private static func validTime(_ seconds: Double) -> Bool {
+        seconds.isFinite && seconds >= 0 && seconds < Double(Int.max)
+    }
+
     static func time(_ seconds: Double) -> String {
-        let n = Int(max(0, seconds.isFinite ? seconds : 0))
+        // Media metadata comes from the page. Even a finite Double may
+        // overflow Int, and long durations must not wrap a 32-bit formatter.
+        let n = validTime(seconds) ? Int(seconds) : 0
         return n >= 3600
-            ? String(format: "%d:%02d:%02d", n / 3600, n / 60 % 60, n % 60)
+            ? String(format: "%ld:%02ld:%02ld", n / 3600, n / 60 % 60, n % 60)
             : String(format: "%d:%02d", n / 60, n % 60)
     }
 }

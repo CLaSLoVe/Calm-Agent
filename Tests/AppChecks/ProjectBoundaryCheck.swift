@@ -447,22 +447,22 @@ enum ProjectBoundaryCheck {
         let export = AgentMemoryReset(root:root,defaults:model.preferences,domain:trial.suite)
         let other = UUID()
         try model.commitTaskSurface(item.make(), id:other, ticket:nil)
-        let folder = try export.userContent(model)
+        let folder = try await export.userContent(model)
         let cards = folder.appendingPathComponent("Cards")
         func filenames() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath:cards.path) }
         guard try filenames().count == 2 else { throw AppError.message("User export must separate two identical cards and omit installed originals") }
         model.renameLibraryCard(copy,to:"Fabric lots")
-        _ = try export.userContent(model)
+        _ = try await export.userContent(model)
         let handEdited = cards.appendingPathComponent("Fabric lots.json")
         let marker = Data("Manual document".utf8)
         try marker.write(to:handEdited)
         model.renameLibraryCard(copy,to:"Finished lots")
-        _ = try export.userContent(model)
+        _ = try await export.userContent(model)
         guard try Data(contentsOf:handEdited) == marker, try filenames().count == 3 else { throw AppError.message("Manual files were overwritten") }
         let long = Data(String(repeating:"long content",count:2000).utf8)
         let file = try model.publishWorkFile(name:"Record.txt",content:String(decoding:long,as:UTF8.self),id:UUID(),ticket:nil)
         defer { file.discardUnpublished() }
-        _ = try export.userContent(model)
+        _ = try await export.userContent(model)
         guard try Data(contentsOf:folder.appendingPathComponent("Documents/Record.txt")) == long else { throw AppError.message("Missing document body") }
         results.append("Finder separates same-name cards, preserves manual edits, excludes built-ins and copies complete documents")
         model.work.removeView(item.id)

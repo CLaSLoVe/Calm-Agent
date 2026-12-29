@@ -64,7 +64,7 @@ extension AppModel {
                 let source = replacement?.selected.url ?? raw
                 try Task.checkCancellation()
                 guard !restored.disposed else { throw CancellationError() }
-                var page = try await restored.action(["action": "navigate", "url": source])
+                var page = try await restored.navigatePlayback(source, music: task.musicQueue != nil)
                 try Task.checkCancellation()
                 restored.restoredPlaybackReplacement = replacement
                 if var saved {
@@ -112,11 +112,22 @@ extension AppModel {
     }
 
     func prepareTaskSource(_ id: UUID, replacingMedia: Bool = false) async throws {
+        try Task.checkCancellation()
         guard let task = sideTasks.first(where: { $0.id == id }), task.kind == .web else { throw CancellationError() }
         if let job = browserSessions.restorations[id] {
             try await job.value
         } else if dormantLaunchSession?.taskID == id || browserSessions.page(id) == nil {
-            try await beginTaskSourceRestore(task, replacingMedia: replacingMedia).value
+            if replacingMedia, task.isMediaTask {
+                // A replacement needs the existing page identity, not the old stream.
+                // Resuming the original still restores its position and playback settings.
+                if browserSessions.page(id) == nil {
+                    _ = try browserSessions.openBackground(id:id)
+                    browserRevision += 1
+                }
+                if dormantLaunchSession?.taskID == id { dormantLaunchSession = nil }
+            } else {
+                try await beginTaskSourceRestore(task, replacingMedia: replacingMedia).value
+            }
         }
         try Task.checkCancellation()
         try activateTaskSource(id)

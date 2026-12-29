@@ -70,6 +70,8 @@ final class WebKitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate {
     private weak var model: AppModel?
     private lazy var controller = SPUStandardUpdaterController(startingUpdater:true,updaterDelegate:self,userDriverDelegate:nil)
     private var schedule: Task<Void,Never>?
+    private var reviewingRestart = false
+    private var installing = false
     private let automaticKey = "WebKitUpdates.automatic"
     private let betaKey = "WebKitUpdates.beta"
     private var betaFeed: String?
@@ -100,7 +102,8 @@ final class WebKitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate {
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
         betaFeed = nil
-        checking = false
+        if error != nil { installing = false }
+        if !reviewingRestart { checking = false }
     }
     var automatic: Bool {
         get { model?.preferences.object(forKey:automaticKey) as? Bool ?? true }
@@ -135,8 +138,11 @@ final class WebKitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate {
     }
 
     func check(manual:Bool) {
-        guard let model, !checking, !offline else { return }
-        if let deferred { resume(deferred); return }
+        guard let model, !checking, !installing, !model.operationPrompts.isClosing, !offline else { return }
+        if let deferred {
+            if manual { resume(deferred) }
+            return
+        }
         checking = true
         notice = nil
         Task {
@@ -160,7 +166,7 @@ final class WebKitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate {
                 let release: WebKitRelease = try await fetch("/latest")
                 let candidates: [WebKitRelease] = beta ? try await fetch("?per_page=100") : []
                 let status = try release.choose(installed:version, build:build, includeBeta:beta, releases:candidates)
-                guard manual || automatic else { return }
+                guard !model.operationPrompts.isClosing, manual || automatic else { return }
                 model.preferences.set(Date(),forKey:"WebKitUpdates.checked")
                 switch status {
                 case .current:
@@ -187,16 +193,28 @@ final class WebKitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate {
             model.sideTasks.contains(where: { $0.kind == .timer && $0.deadline != nil && !$0.hidden })
     }
 
-    private func resume(_ install: @escaping () -> Void) {
-        guard let model else { return }
-        if working {
-            let alert = NSAlert()
-            alert.messageText = model.userText("仍有任务在运行", "Tasks are still running")
-            alert.informativeText = model.userText("重启会中断正在运行的任务。可以稍后在设置中继续更新。", "Restarting interrupts active tasks. You can resume the update later in Settings.")
-            alert.addButton(withTitle:model.userText("稍后", "Later"))
-            alert.addButton(withTitle:model.userText("更新并重启", "Update and restart"))
-            guard alert.runModal() == .alertSecondButtonReturn else { deferred = install; return }
+    func resume(_ install: @escaping () -> Void) {
+        guard let model, !reviewingRestart, !installing, !model.operationPrompts.isClosing else { return }
+        deferred = install
+        guard working else { installDeferred(); return }
+        reviewingRestart = true
+        checking = true
+        let alert = NSAlert()
+        alert.messageText = model.userText("仍有任务在运行", "Tasks are still running")
+        alert.informativeText = model.userText("重启会中断正在运行的任务。可以稍后在设置中继续更新。", "Restarting interrupts active tasks. You can resume the update later in Settings.")
+        alert.addButton(withTitle:model.userText("稍后", "Later"))
+        alert.addButton(withTitle:model.userText("更新并重启", "Update and restart"))
+        Task {
+            let response = try? await model.operationPrompts.answer(alert, until: .now + .seconds(90))
+            reviewingRestart = false
+            checking = false
+            if response == .alertSecondButtonReturn { installDeferred() }
         }
+    }
+
+    private func installDeferred() {
+        guard let model, let install = deferred, !installing, !model.operationPrompts.isClosing else { return }
+        installing = true
         deferred = nil
         model.saveSession(force:true)
         model.commitTaskChanges()

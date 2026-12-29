@@ -212,19 +212,31 @@ extension AppModel {
         }
         guard selectTask(id,expanded:true) else { throw PipelineFailure.presentation }
         let location:TaskLocation = detachedIDs.contains(id) ? .window : .attached
-        confirmed = try await waitForProject(id,version:expected,at:location,until:.now + .seconds(4),requireCommandDismissal:true)
+        confirmed = try await waitForProject(id,version:expected,at:location,until:Self.projectDisplayDeadline(renderer:.shared),requireCommandDismissal:true)
         guard confirmed else { throw PipelineFailure.presentation }
     }
 
+    // Share one wall-clock limit across the whole presentation, even for a group
+    // of windows. A cold WebKit process can still be preparing its first page.
+    static func projectDisplayDeadline(renderer:WebRenderer) -> ContinuousClock.Instant {
+        .now + .seconds(renderer.ready ? 4 : 10)
+    }
+
     func waitForProject(_ id:UUID, version:UUID?, at location:TaskLocation, until deadline:ContinuousClock.Instant, requireCommandDismissal:Bool = false) async throws -> Bool {
+        let capsule = location == .capsule
+        var limit = deadline
         repeat {
             try Task.checkCancellation()
-            guard work.view(id)?.selected == version, libraryQuickTask(id) != nil else { return false }
-            let capsule = location == .capsule
+            guard work.view(id)?.selected == version, let task = libraryQuickTask(id) else { return false }
+            // Only a web-backed surface waits for the renderer. Once it is
+            // available, allow the usual four seconds for layout and readback.
+            if capsule || task.taskSurface == nil || WebRenderer.shared.ready {
+                limit = min(limit, .now + .seconds(4))
+            }
             if (!requireCommandDismissal || !commandPanelVisible), (location == .window) == (windowOwner(for:id) != nil),
                displayedProject(id,capsule:capsule) != nil { return true }
             try await Task.sleep(for:.milliseconds(25))
-        } while ContinuousClock.now < deadline
+        } while ContinuousClock.now < limit
         return false
     }
 

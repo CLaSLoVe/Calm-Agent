@@ -9,7 +9,7 @@ struct AgentMemoryReset {
     static let marker = "agentMemoryReset.pending.v1"
     static var desktop: Self {
         Self(root: URL.applicationSupportDirectory.appendingPathComponent("Orvlet", isDirectory: true),
-             defaults: .standard, domain: "app.orvlet.desktop")
+             defaults: .standard, domain: FerrilaEdition.identifier)
     }
 
     private static let keys: Set<String> = [
@@ -54,20 +54,88 @@ struct AgentMemoryReset {
         return filtered
     }
 
-    @MainActor func userContent(_ model:AppModel) throws -> URL {
+    private typealias ExportIndex = [String:[String:String]]
+    nonisolated private enum Item: Sendable {
+        case attachment(LocalAttachment)
+        case document(WorkFile)
+        case card(Data, String, UUID)
+    }
+
+    @MainActor func userContent(_ model: AppModel) async throws -> URL {
+        guard !model.exportingContent, !pending, !model.operationPrompts.isClosing else { throw CancellationError() }
+        model.exportingContent = true
+        defer { model.exportingContent = false }
+        // Freeze identities before yielding. No background operation reads a live model.
+        let installed = InstalledProject.ids
+        let tasks = model.sideTasks + model.archivedTaskHistory
+        let names = model.libraryMetadata
+        var items = [Item]()
+        var nextYield = ContinuousClock.now + .milliseconds(12)
+        let snapshot = model.work.snapshot
+        let protected = Set(installed.compactMap { snapshot.views[$0] }.flatMap(\.artifacts))
+        for view in snapshot.views.values where !installed.contains(view.id) && view.resourceOnly != true {
+            try Task.checkCancellation()
+            if ContinuousClock.now >= nextYield {
+                await Task.yield()
+                nextYield = .now + .milliseconds(12)
+            }
+            let artifacts = view.artifacts.filter { !protected.contains($0) }.compactMap { snapshot.artifacts[$0] }
+            guard !artifacts.isEmpty else { continue }
+            for artifact in artifacts {
+                if let file = artifact.file { items.append(.document(file)) }
+                if let output = artifact.workflowOutput { items.append(.attachment(output)) }
+            }
+            var record = [String:Any]()
+            let display = names[view.id]?.name ?? view.title
+            record["title"] = display
+            record["items"] = try artifacts.map { artifact in
+                let data = try JSONEncoder().encode(artifact)
+                guard let row = try JSONSerialization.jsonObject(with:data) as? [String:Any] else { throw CocoaError(.fileReadCorruptFile) }
+                return row.filter { ["title","definition","values","file","journalHistory"].contains($0.key) }
+            }
+            let data = try JSONSerialization.data(withJSONObject:record,options:[.prettyPrinted,.sortedKeys])
+            let title = String(display.filter { $0.isLetter || $0.isNumber || $0 == " " }.prefix(32))
+            items.append(.card(data, (title.isEmpty ? "Card" : title) + ".json", view.id))
+        }
+        for task in tasks where !installed.contains(task.id) {
+            if let file = task.workFile { items.append(.document(file)) }
+        }
+        let key = "contentExport.v1"
+        let previous = defaults.dictionary(forKey:key) as? ExportIndex ?? [:]
+        let (result, index) = await Self.materialize(root:root, retainedFolders:finderLocations,
+            items:items, store:model.attachmentStore, ignored:installed.union(protected), previous:previous)
+        // Preserve completed files on a partial failure, without re-encoding the
+        // entire growing index for every file.
+        if index != previous { defaults.set(index,forKey:key) }
+        return try result.get()
+    }
+
+    @concurrent private static func materialize(root:URL, retainedFolders:[URL], items:[Item],
+        store:AttachmentStore, ignored:Set<UUID>, previous:ExportIndex) async -> (Result<URL, Error>, ExportIndex) {
+        var index = previous
+        let result = Result {
+            try writeFiles(root:root, retainedFolders:retainedFolders, items:items,
+                           store:store, ignored:ignored, index:&index)
+        }
+        return (result, index)
+    }
+
+    nonisolated private static func writeFiles(root:URL, retainedFolders:[URL], items:[Item],
+        store:AttachmentStore, ignored:Set<UUID>, index:inout ExportIndex) throws -> URL {
+        try Task.checkCancellation()
         let folder = root.appendingPathComponent("User Content",isDirectory:true)
         try ensureDirectory(root)
         try ensureDirectory(folder)
         let fm = FileManager.default
         var included = Set<UUID>()
-        let indexKey = "contentExport.v1"
-        var index = defaults.dictionary(forKey:indexKey) as? [String:[String:String]] ?? [:]
+        var nextSuffix = [URL:Int]()
         func digest(_ data:Data) -> String { SHA256.hash(data:data).map { String(format:"%02x",$0) }.joined() }
         func safe(_ name:String) -> Bool {
             !name.isEmpty && !name.hasPrefix(".") && name.utf8.count <= 230 && !name.contains("/")
                 && !name.contains(":") && !name.contains("\\") && name.rangeOfCharacter(from:.controlCharacters) == nil
         }
         func publish(_ data:Data, group:String, name:String, id:String) throws {
+            try Task.checkCancellation()
             guard safe(name) else { throw CocoaError(.fileWriteInvalidFileName) }
             let directory = folder.appendingPathComponent(group)
             try ensureDirectory(directory)
@@ -85,20 +153,21 @@ struct AgentMemoryReset {
                     }
                 }
             }
-            var target = directory.appendingPathComponent(name)
-            var n = 1
+            let base = directory.appendingPathComponent(name)
+            var n = owned == nil ? nextSuffix[base,default:1] : 1
+            var target = n == 1 ? base : directory.appendingPathComponent(String(n) + " " + name)
             while try target != owned && exists(target) {
                 n += 1
                 target = directory.appendingPathComponent(String(n) + " " + name)
             }
             if let owned, owned != target { try fm.moveItem(at:owned,to:target) }
             try data.write(to:target,options:owned == nil ? .withoutOverwriting : .atomic)
+            if owned == nil { nextSuffix[base] = n + 1 }
             index[token] = ["requested":name,"name":target.lastPathComponent,"digest":hash]
-            defaults.set(index,forKey:indexKey)
         }
         func export(_ file:LocalAttachment) throws {
             guard included.insert(file.id).inserted else { return }
-            let original = try model.attachmentStore.url(file)
+            let original = try store.url(file)
             try publish(Data(contentsOf:original,options:.mappedIfSafe),group:file.produced == true ? "Outputs":"Attachments",
                         name:file.name,id:file.id.uuidString)
         }
@@ -106,36 +175,18 @@ struct AgentMemoryReset {
             guard included.insert(file.directoryID).inserted else { return }
             try publish(Data(contentsOf:file.existingURL(),options:.mappedIfSafe),group:"Documents",name:file.name,id:file.directoryID.uuidString)
         }
-        let snapshot = model.work.snapshot
-        let protected = Set(InstalledProject.ids.compactMap { snapshot.views[$0] }.flatMap(\.artifacts))
-        for view in snapshot.views.values where !InstalledProject.ids.contains(view.id) && view.resourceOnly != true {
-            let artifacts = view.artifacts.filter { !protected.contains($0) }.compactMap { snapshot.artifacts[$0] }
-            guard !artifacts.isEmpty else { continue }
-            for artifact in artifacts {
-                if let file = artifact.file { try document(file) }
-                if let output = artifact.workflowOutput { try export(output) }
+        for item in items {
+            try Task.checkCancellation()
+            switch item {
+            case .document(let file): try document(file)
+            case .attachment(let file): try export(file)
+            case .card(let data, let name, let id): try publish(data, group:"Cards", name:name, id:id.uuidString)
             }
-            let cards = folder.appendingPathComponent("Cards")
-            try ensureDirectory(cards)
-            var record = [String:Any]()
-            let display = model.libraryMetadata[view.id]?.name ?? view.title
-            record["title"] = display
-            record["items"] = try artifacts.map { artifact in
-                let data = try JSONEncoder().encode(artifact)
-                guard let row = try JSONSerialization.jsonObject(with:data) as? [String:Any] else { throw CocoaError(.fileReadCorruptFile) }
-                return row.filter { ["title","definition","values","file","journalHistory"].contains($0.key) }
-            }
-            let data = try JSONSerialization.data(withJSONObject:record,options:[.prettyPrinted,.sortedKeys])
-            let title = String(display.filter { $0.isLetter || $0.isNumber || $0 == " " }.prefix(32))
-            try publish(data,group:"Cards",name:(title.isEmpty ? "Card" : title) + ".json",id:view.id.uuidString)
         }
-        for task in model.sideTasks + model.archivedTaskHistory where !InstalledProject.ids.contains(task.id) {
-            if let file = task.workFile { try document(file) }
-        }
-        for (owner,files) in try model.attachmentStore.load() where !InstalledProject.ids.contains(owner) && !protected.contains(owner) {
+        for (owner,files) in try store.load() where !ignored.contains(owner) {
             for file in files { try export(file) }
         }
-        for retained in finderLocations {
+        for retained in retainedFolders {
             for batch in try fm.contentsOfDirectory(at:retained,includingPropertiesForKeys:nil) {
                 guard UUID(uuidString:batch.lastPathComponent) != nil else { continue }
                 try ensureDirectory(batch)
@@ -144,6 +195,7 @@ struct AgentMemoryReset {
                     guard try exists(base), base.resolvingSymlinksInPath().path == batch.resolvingSymlinksInPath().appendingPathComponent(path).path,
                           let enumerator = fm.enumerator(at:base,includingPropertiesForKeys:[.isRegularFileKey,.isSymbolicLinkKey],options:.skipsHiddenFiles) else { continue }
                     for case let file as URL in enumerator {
+                        try Task.checkCancellation()
                         let info = try file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey])
                         guard info.isSymbolicLink != true, info.isRegularFile == true else { continue }
                         try publish(Data(contentsOf:file,options:.mappedIfSafe),group:"Retained Files",name:file.lastPathComponent,id:file.path)
@@ -166,20 +218,6 @@ struct AgentMemoryReset {
         defaults.set(token, forKey:Self.marker)
         try sync()
     }
-    private func exists(_ url: URL) throws -> Bool {
-        var info = stat()
-        if lstat(url.path, &info) == 0 { return true }
-        if errno == ENOENT { return false }
-        throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO)
-    }
-    private func ensureDirectory(_ url: URL) throws {
-        if !(try exists(url)) {
-            try FileManager.default.createDirectory(at:url, withIntermediateDirectories:false, attributes:[.posixPermissions:0o700])
-        }
-        let values = try url.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey])
-        guard values.isDirectory == true, values.isSymbolicLink != true else { throw CocoaError(.fileWriteNoPermission) }
-    }
-
     func finish() throws {
         guard pending else { return }
         guard let rawID = defaults.string(forKey:Self.marker), let id = UUID(uuidString:rawID) else { throw CocoaError(.fileReadCorruptFile) }
@@ -304,11 +342,16 @@ struct AgentMemoryReset {
         if decodedManifest { try FileManager.default.removeItem(at:manifest) }
     }
 
-    func acquire(exclusive: Bool, wait: Bool) throws -> Int32 {
+    func acquire(exclusive: Bool) throws -> Int32 {
         try ensureDirectory(root)
-        let fd = open(root.appendingPathComponent("agent-memory.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        let fd = open(root.appendingPathComponent("agent-memory.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
-        guard flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | (wait ? 0 : LOCK_NB)) == 0 else {
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            close(fd)
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        guard flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0 else {
             let code = errno
             close(fd)
             throw POSIXError(POSIXErrorCode(rawValue:code) ?? .EIO)
@@ -317,27 +360,41 @@ struct AgentMemoryReset {
     }
 
     func enter() throws -> Int32 {
-        while true {
-            let shared = try acquire(exclusive:false, wait:true)
-            _ = defaults.synchronize()
-            guard pending else { return shared }
-            close(shared)
-            try finishWhenIdle()
+        // Only the reset helper may wait for other processes. A launching app
+        // has no menu yet. Never open a profile while its reset is unresolved.
+        do {
+            let fd = try acquire(exclusive: false)
+            do {
+                try sync()
+                if pending {
+                    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw POSIXError(.EAGAIN) }
+                    // The shared lock can be dropped during conversion.
+                    try sync()
+                    try finish()
+                    guard !pending, flock(fd, LOCK_SH | LOCK_NB) == 0 else { throw POSIXError(.EAGAIN) }
+                }
+                return fd
+            } catch {
+                close(fd)
+                throw error
+            }
+        } catch let error as POSIXError where error.code.rawValue == EWOULDBLOCK {
+            throw AppError.message("Another Ferrila process is using the local data. Reopen Ferrila when it has finished.")
         }
     }
 
     func finishWhenIdle() throws {
-        let deadline = Date().addingTimeInterval(30)
+        let deadline = ContinuousClock.now + .seconds(30)
         while true {
             try sync()
             guard pending else { return }
             do {
-                let lock = try acquire(exclusive:true, wait:false)
+                let lock = try acquire(exclusive: true)
                 defer { close(lock) }
                 try sync()
                 try finish()
                 return
-            } catch let error as POSIXError where error.code.rawValue == EWOULDBLOCK && Date() < deadline {
+            } catch let error as POSIXError where error.code.rawValue == EWOULDBLOCK && .now < deadline {
                 Thread.sleep(forTimeInterval:0.1)
             }
         }
@@ -352,4 +409,18 @@ struct AgentMemoryReset {
         try helper.run()
         NSApp.terminate(nil)
     }
+}
+
+nonisolated private func exists(_ url: URL) throws -> Bool {
+    var info = stat()
+    if lstat(url.path, &info) == 0 { return true }
+    if errno == ENOENT { return false }
+    throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO)
+}
+nonisolated private func ensureDirectory(_ url: URL) throws {
+    if !(try exists(url)) {
+        try FileManager.default.createDirectory(at:url, withIntermediateDirectories:false, attributes:[.posixPermissions:0o700])
+    }
+    let values = try url.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey])
+    guard values.isDirectory == true, values.isSymbolicLink != true else { throw CocoaError(.fileWriteNoPermission) }
 }

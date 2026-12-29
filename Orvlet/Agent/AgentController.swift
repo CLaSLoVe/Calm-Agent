@@ -320,7 +320,10 @@ final class AgentController {
                 requestIntent = owner
                 if let id = owner.targetTaskID.flatMap(UUID.init(uuidString:)) {
                     if let existing = model.runOwning(id), let incoming = RequestRun.current, existing !== incoming {
-                        model.submitTaskRequest(currentRequest, taskID: id, messageID: model.activeRequest?.messageID)
+                        RequestTrace.$current.withValue(incoming.trace) {
+                            model.submitTaskRequest(currentRequest, taskID: id, messageID: model.activeRequest?.messageID)
+                        }
+                        incoming.trace = nil
                         if let draft = model.requestCardID { model.sideTasks.removeAll { $0.id == draft } }
                         model.activeRequest = nil
                         completed = true
@@ -481,6 +484,7 @@ final class AgentController {
                decisionTurns.indices.contains(savedAppContext.index) {
                 decisionTurns[savedAppContext.index]["content"] = savedAppContext.compact
             }
+            let inspected = savedAppContext?.id
             let decision = Task { @MainActor in
                 guard revision == self.steeringRevision else { throw CancellationError() }
                 if let proposal { return proposal.response }
@@ -488,7 +492,7 @@ final class AgentController {
                 try Task.checkCancellation()
                 guard revision == self.steeringRevision else { throw CancellationError() }
                 return try await DecisionLimit.run(seconds:remainingTime) {
-                    try await self.decide(decisionTurns, key:key, using:tools)
+                    try await self.decide(decisionTurns, key:key, using:tools, inspectedProgram:inspected)
                 }
             }
             decisionTask = decision
@@ -616,7 +620,8 @@ final class AgentController {
                     if let proof = lastToolVerification {
                         if proof.needsInput || step.action.tool.declaresCompletion(input) {
                             terminal = proof
-                        } else if input["complete"] == nil, step.action.goal != nil,
+                        } else if input["complete"] == nil,
+                                  step.action.goal != nil || (proof.cardEdit && executionLedger.deliveries.count == 1),
                                   index == batch.steps.count - 1, member == nil,
                                   (try? HostOperation.resolve(step.action.tool,arguments:input,agent:self).writes) == true, previews.isEmpty {
                             terminal = verifiedLocalDelivery
@@ -664,7 +669,7 @@ final class AgentController {
                     ])
                     if executionLedger.hasUnconfirmed || name == "control_media" { throw error }
                     failedStep = FailedStep.tools.contains(name) || check?.rejectedDraft != nil
-                        ? FailedStep(name:name,arguments:input,cardDraft:check?.cardDraft,previous:failedStep) : nil
+                        ? FailedStep(name:name,arguments:input,callID:id,cardDraft:check?.cardDraft,previous:failedStep) : nil
                     if check?.cardDraft != nil {
                         AgentHistory.retainCardEdit(in:&turns[assistantIndex],id:id)
                     }

@@ -88,7 +88,7 @@ enum ToolContract {
 
     static func arguments(_ name: String, _ input: [String: Any]) throws -> [String: Any] {
         let input = normalizedCardArguments(name, input)
-        try validate(name, input)
+        try validateNormalized(name, input)
         guard let schema = AgentToolRegistry.parameters[name],
               var arguments = omittingNullOptions(input, schema: schema) as? [String: Any] else {
             throw ToolArgumentError(path: "$", issue: "unknown tool")
@@ -169,13 +169,46 @@ enum ToolContract {
             }
             result["checks"] = checks
         }
+        for field in ["app","appEdit"] {
+            guard var app = result[field] as? [String:Any] else { continue }
+            if let sample = app["testState"] as? [String:Any] {
+                app["testState"] = sample.mapValues(cardScalar)
+            }
+            if var checks = app["checks"] as? [[String:Any]] {
+                for index in checks.indices {
+                    for key in ["expect","submitted"] {
+                        if let values = checks[index][key] as? [String:Any] {
+                            checks[index][key] = values.mapValues(cardScalar)
+                        }
+                    }
+                    if checks[index]["sampleFile"] == nil, let value = checks[index]["value"] {
+                        checks[index]["value"] = cardScalar(value)
+                    }
+                }
+                app["checks"] = checks
+            }
+            result[field] = app
+        }
         return result
     }
 
+    // Match the JSON scalar representation used by state and save(). Keep
+    // labels, identifiers, actions, file contents and proof text exact.
+    nonisolated private static func cardScalar(_ value: Any) -> Any {
+        guard let number = value as? NSNumber, number.doubleValue.isFinite,
+              let bytes = try? JSONSerialization.data(withJSONObject:number, options:.fragmentsAllowed)
+        else { return value }
+        return String(decoding:bytes,as:UTF8.self)
+    }
+
     static func validate(_ name: String, _ input: [String: Any]) throws {
+        try validateNormalized(name, normalizedCardArguments(name, input))
+    }
+
+    private static func validateNormalized(_ name: String, _ input: [String: Any]) throws {
         guard let schema = AgentToolRegistry.parameters[name]
         else { throw ToolArgumentError(path: "$", issue: "unknown tool") }
-        var arguments = normalizedCardArguments(name, input)
+        var arguments = input
         if name == "query_api", var source = arguments["source"] as? [String: Any] {
             source.removeValue(forKey: "visuals")
             arguments["source"] = source

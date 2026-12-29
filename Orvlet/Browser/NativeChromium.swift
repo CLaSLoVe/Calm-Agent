@@ -2,7 +2,6 @@ import AppKit
 import SwiftUI
 import Darwin
 
-/// Compiled only into the native-browser distribution; ordinary builds retain WebKit.
 @MainActor
 enum NativeChromium {
     static var available: Bool {
@@ -39,7 +38,7 @@ enum NativeChromium {
         let marker = profile.appendingPathComponent(".orvlet-profile")
         if fm.fileExists(atPath: profile.path), !fm.fileExists(atPath: marker.path),
             !(try fm.contentsOfDirectory(atPath: profile.path)).isEmpty {
-            throw AppError.message("This folder is not an Orvlet browser profile.")
+            throw AppError.message("This folder is not a Ferrila browser profile.")
         }
         try fm.createDirectory(at: profile, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try Data("Orvlet native Chromium profile\n".utf8).write(to: marker)
@@ -54,6 +53,7 @@ enum NativeChromium {
     }
     static func prepareApplication() {
         #if NATIVE_CHROMIUM
+        if enabled { ORNativeChromium.preloadFramework() }
         ORNativeChromium.prepareApplication()
         #endif
     }
@@ -81,8 +81,6 @@ enum NativeChromium {
             while true {
                 NSApp.run()
                 guard !startWaiters.isEmpty, !stopping, !quitting, let profile = preparedProfile else { break }
-                // CEF installs run-loop observers and its own delegate. Initialize
-                // between AppKit loops, then return control to the same Orvlet windows.
                 let result = Result { try initialize(profile: profile) }
                 if case .failure(let error) = result { bootstrapError = error }
                 NSApp.delegate = delegate
@@ -126,7 +124,7 @@ enum NativeChromium {
             }
             item.submenu = menu; main.addItem(item)
         }
-        submenu("Orvlet", [("Settings…", #selector(AppDelegate.showSettings), ","), ("Quit Orvlet", #selector(NSApplication.terminate(_:)), "q")])
+        submenu("Ferrila", [("Settings…", #selector(AppDelegate.showSettings), ","), ("Quit Ferrila", #selector(NSApplication.terminate(_:)), "q")])
         submenu("File", [("Open address…", #selector(AppDelegate.openNativeAddress), "l")])
         submenu("Edit", [("Undo", Selector(("undo:")), "z"), ("Redo", Selector(("redo:")), "Z"),
             ("Cut", #selector(NSText.cut(_:)), "x"), ("Copy", #selector(NSText.copy(_:)), "c"),
@@ -199,7 +197,6 @@ enum NativeChromium {
         if !keepLogins {
             var guestRoot = FileManager.default.temporaryDirectory
             #if DEBUG
-            // The runner can reclaim an interrupted guest along with its isolated profile.
             if CommandLine.arguments.contains("--native-browser-check") { guestRoot = profile }
             #endif
             storage = guestRoot.appendingPathComponent("orvlet-guest-" + UUID().uuidString)
@@ -210,7 +207,6 @@ enum NativeChromium {
         try ORNativeChromium.start(withProfile: storage.path, extensions: profile.path, guest: !keepLogins, port: port)
         let url = URL(string: "http://127.0.0.1:\(port)")!
         endpoint = url
-        // The profile marker survives restarts, and a replaced profile gets a new creation date.
         activeMemorySession = siteSession(profile: profile, keepLogins: keepLogins)
         activeProfile = profile
         return url
@@ -310,8 +306,6 @@ final class NativeChromiumViewport: NSView {
         }
         let renderer = browser.view
         if renderer.superview !== self { addSubview(renderer) }
-        // Chromium's flipped compositor layer accumulates rounding errors on fractional resizes.
-        // Cover the clipped viewport with whole logical points, anchored at its top left.
         let size = NSSize(width: ceil(bounds.width), height: ceil(bounds.height))
         let frame = NSRect(origin: bounds.origin, size: size)
         if renderer.frame != frame { renderer.frame = frame }

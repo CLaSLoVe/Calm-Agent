@@ -131,6 +131,7 @@ enum WebKitSessionCheck {
                 && document.querySelector('input[name=q]').value === 'unsent';
             """, arguments: [:], in: nil, contentWorld: .page)
         try StateMachineCheck.require(result as? Bool == true, "Removed controls cannot click their replacement and a draft survives", &checks)
+        checks += try await BrowserReadCheck.run(model)
         shell.orderOut(nil)
         try StateMachineCheck.require(!focus.tookFocus && NSApp.windows.allSatisfy { !$0.isVisible },
             "WebKit session checks stay in the background", &checks)

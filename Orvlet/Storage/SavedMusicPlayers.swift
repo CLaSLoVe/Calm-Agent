@@ -52,7 +52,7 @@ extension AppModel {
 
 private extension SideTask {
     var savedQueueTrack: MusicTrack? {
-        guard let id = MusicTrack.videoID(sourceURL ?? "") else { return nil }
+        guard let id = MusicTrack.sourceID(sourceURL ?? "") else { return nil }
         if let current = musicQueue?.current { return current.id == id ? current : nil }
         return MusicTrack(id: id, title: title)
     }

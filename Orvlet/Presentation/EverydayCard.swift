@@ -21,8 +21,9 @@ enum EverydayCard: String, CaseIterable {
 }
 
 extension AppModel {
-    func openInstalledCopy(_ project:InstalledProject, request:String, id:UUID, content:String?, items:[String]?) async throws {
-        var surface = try project.make()
+    func openInstalledCopy(_ project:InstalledProject, request:String, id:UUID, content:String?, items:[String]?,
+                           receivedAt:Date = Date()) async throws {
+        var surface = try project.make(at:receivedAt)
         let base = project.title
         let names = Set(listedTasks.map(\.title))
         var index = 1

@@ -64,6 +64,11 @@ enum CodexCommand {
             try? sink.run()
             try? reader.close()
         }
+        return try await readReceipt(reader)
+    }
+
+    // An always-readable pipe can keep returning bytes without ever yielding.
+    @concurrent private static func readReceipt(_ reader: FileHandle) async throws -> UUID {
         let deadline = ContinuousClock.now + .seconds(30)
         var buffer = Data(), thread:UUID?
         while ContinuousClock.now < deadline {

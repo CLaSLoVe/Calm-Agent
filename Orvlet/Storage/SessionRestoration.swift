@@ -53,8 +53,8 @@ extension AppModel {
         guard SessionStore.validURL(entry.url) else { return }
         func matchesPage(_ task: SideTask) -> Bool {
             if task.sourceURL == entry.url { return true }
-            guard task.isMusicSession, let track = MusicTrack.videoID(entry.url) else { return false }
-            return track == MusicTrack.videoID(task.sourceURL ?? "")
+            guard task.isMusicSession, let track = MusicTrack.sourceID(entry.url) else { return false }
+            return track == MusicTrack.sourceID(task.sourceURL ?? "")
         }
         guard let id = entry.taskID,
               let owner = sideTasks.first(where: { $0.id == id && $0.kind == .web }),
@@ -91,10 +91,10 @@ extension AppModel {
 
     func savedPlaybackReplacement(_ url: String, title: String, task: SideTask?) async throws -> (original: MusicTrack, selected: MusicTrack)? {
         guard playbackSources.avoids(url) else { return nil }
-        guard let videoID = MusicTrack.videoID(url) else { throw PlaybackSourceUnavailable() }
+        guard let videoID = MusicTrack.sourceID(url) else { throw PlaybackSourceUnavailable() }
         let original = task.flatMap { recoveryTrack($0, url: url) } ?? MusicTrack(id: videoID, title: title)
         if let known = playbackSources.preferredReplacement(for: original) { return (original, known) }
-        let selected = try await YouTubeDiscovery.replacement(for: original, model: self)
+        let selected = try await MusicDiscovery.replacement(for: original, model: self)
         return (original, selected)
     }
 
@@ -167,7 +167,7 @@ extension AppModel {
                 if browser.currentURL?.absoluteString == entry.url && !webLoading {
                     page = try await browser.observe()
                 } else {
-                    page = try await browser.action(["action": "navigate", "url": entry.url])
+                    page = try await browser.navigatePlayback(entry.url, music: entry.isMedia)
                 }
                 try Task.checkCancellation()
                 browser.restoredPlaybackReplacement = replacement

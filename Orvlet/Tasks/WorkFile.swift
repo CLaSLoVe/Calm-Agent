@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import CryptoKit
 
-struct FileVersion: Codable, Equatable {
+nonisolated struct FileVersion: Codable, Equatable, Sendable {
     let size: Int
     let digest: Data
 
@@ -28,7 +28,7 @@ struct FileVersion: Codable, Equatable {
 }
 import UniformTypeIdentifiers
 
-struct WorkFile: Codable {
+struct WorkFile: Codable, Sendable {
     let directoryID: UUID
     let name: String
     let preview: String
@@ -41,7 +41,7 @@ struct WorkFile: Codable {
         try version.check(url)
     }
 
-    static func supportsText(_ suffix: String) -> Bool {
+    nonisolated static func supportsText(_ suffix: String) -> Bool {
         if ["txt", "md", "csv", "json"].contains(suffix) { return true }
         guard suffix.range(of: #"^[a-z0-9]+$"#, options:.regularExpression) != nil,
               let type = UTType(filenameExtension:suffix), type.isDeclared,
@@ -50,11 +50,11 @@ struct WorkFile: Codable {
         return type.conforms(to:.delimitedText) || type.conforms(to:.plainText)
     }
 
-    static func validName(_ name: String) -> Bool {
+    nonisolated static func validName(_ name: String) -> Bool {
         safeLeaf(name) && supportsText((name as NSString).pathExtension.lowercased())
     }
 
-    static func safeLeaf(_ name:String) -> Bool {
+    nonisolated static func safeLeaf(_ name:String) -> Bool {
         !name.isEmpty && !name.hasPrefix(".") && !name.contains("/")
             && !name.contains(":") && !name.contains("\\") && !name.contains(where: { $0.isNewline })
             && name.utf8.count <= 255 && name.rangeOfCharacter(from: .controlCharacters) == nil
@@ -78,7 +78,7 @@ struct WorkFile: Codable {
         throw ToolArgumentError(path:"$.filename", issue:"Keep the requested filename. For binary, custom or active formats generate and verify the file with run_python and publish_files.",reasonCode:"unsupported_document_format")
     }
 
-    static func validateStructure(_ data:Data, name:String, path:String) throws {
+    nonisolated static func validateStructure(_ data:Data, name:String, path:String) throws {
         let ext = (name as NSString).pathExtension.lowercased()
         guard let type = UTType(filenameExtension:ext) else { return }
         if type == .json {
@@ -97,7 +97,7 @@ struct WorkFile: Codable {
         }
     }
 
-    private var directory: URL {
+    nonisolated private var directory: URL {
         #if DEBUG
         if let path = ProcessInfo.processInfo.environment["ORVLET_CHECK_STATE"] {
             return URL(fileURLWithPath:path).appendingPathComponent(directoryID.uuidString,isDirectory:true)
@@ -108,7 +108,7 @@ struct WorkFile: Codable {
             .appendingPathComponent(directoryID.uuidString, isDirectory: true)
     }
 
-    func existingURL() throws -> URL {
+    nonisolated func existingURL() throws -> URL {
         guard Self.validName(name) else { throw AppError.message("Invalid document name.") }
         let folder = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         guard folder.isDirectory == true, folder.isSymbolicLink != true else {
@@ -143,13 +143,55 @@ struct WorkFile: Codable {
 }
 
 extension AppModel {
-    func attachWorkFiles(to target: UUID?) {
+    func attachWorkFiles(to target: UUID?, composer: Bool = false) {
+        guard !operationPrompts.isClosing, attachmentPicker == nil else { return }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
-        guard panel.runModal() == .OK else { return }
-        do { try importAttachments(panel.urls, to: target) }
-        catch { attachmentIssue = (target, error.localizedDescription) }
+        attachmentPicker = panel
+        panel.begin { [weak self, weak panel] response in
+            guard let self, let panel, attachmentPicker === panel else { return }
+            attachmentPicker = nil
+            guard response == .OK else { return }
+            let urls = panel.urls
+            Task { await self.acceptPickedFiles(urls, to: target, composer: composer) }
+        }
+    }
+
+    func acceptPickedFiles(_ urls: [URL], to target: UUID?, composer: Bool) async {
+        func current() -> Bool {
+            guard !operationPrompts.isClosing, !Task.isCancelled else { return false }
+            if composer && (!commandPanelVisible || commandThinking || commandAttachmentTarget != target) { return false }
+            guard let target, target != Self.newTaskDraft else { return true }
+            return work.snapshot.trash?[target] == nil &&
+                (sideTasks.contains { $0.id == target } || work.view(target) != nil ||
+                 archivedTaskHistory.contains { $0.id == target } || messages.contains { $0.taskID == target })
+        }
+        guard !urls.isEmpty, current() else { return }
+        let invalidImage = userText("无法读取图片。请重新复制或拖入原图。", "Cannot read this image. Copy it again or drop the original.")
+        let invalidFile = userText("请使用不超过 32 MB 的普通本地文件。", "Choose regular local files up to 32 MB each.")
+        var staged = [LocalAttachment]()
+        defer { for item in staged { attachmentStore.discard(item) } }
+        do {
+            // File providers can stall. Only publish a complete batch to its original owner.
+            for url in urls {
+                let item = try await Task.detached(priority: .userInitiated) { [attachmentStore] in
+                    try attachmentStore.store(.file(url), invalidImage: invalidImage, invalidFile: invalidFile)
+                }.value
+                staged.append(item)
+                guard current() else { return }
+            }
+            var next = attachmentDrafts
+            next[target ?? Self.globalAttachmentDraft, default: []].append(contentsOf: staged)
+            try commitAttachments(next)
+            staged.removeAll()
+            if let target { recordToolInteraction(target, success: true) }
+            if attachmentIssue?.target == target { attachmentIssue = nil }
+        } catch {
+            guard current() else { return }
+            if let target { recordToolInteraction(target, success: false) }
+            attachmentIssue = (target, error.localizedDescription)
+        }
     }
 
     func publishWorkFile(name: String, content: String, id: UUID, ticket: TaskRevisionLedger.Ticket?, localOnly: Bool = false) throws -> WorkFile {

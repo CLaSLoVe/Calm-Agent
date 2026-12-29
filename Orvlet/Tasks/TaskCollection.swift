@@ -118,7 +118,8 @@ extension AppModel {
         if completion.goal == .completed, let request = finished, let id = request.owner?.id,
            request.submittedTaskID == nil, !request.previousTasks.contains(id),
            request.presentationFailure == nil, request.messageID != nil, !Task.isCancelled {
-            presentNewTask(id, request: request.input, nextUse: agent.requestIntent.placement?.nextUse)
+            let view = currentRun.initialProjectView(excluding: request.previousTasks) ?? id
+            presentNewTask(view, request: request.input, nextUse: agent.requestIntent.placement?.nextUse)
         }
         activeRequest = nil
         commitTaskChanges()
@@ -541,12 +542,12 @@ extension AppModel {
             sideTasks.removeAll { $0.id == owner }
         }
     }
-    func controlMedia(_ id: UUID, operation: String) {
+    func controlMedia(_ id: UUID, operation: String, trace: RequestTrace? = nil) {
         if !(externalBrowser && id == browser.id),
             let task = sideTasks.first(where: { $0.id == id }), task.isMediaTask,
-            MusicTrack.videoID(task.sourceURL ?? "") != nil || browserSessions.page(id) == nil
+            MusicTrack.sourceID(task.sourceURL ?? "") != nil || browserSessions.page(id) == nil
         {
-            musicControl(id, operation: operation)
+            musicControl(id, operation: operation, trace: trace)
             return
         }
         guard ["play", "pause", "toggle", "next"].contains(operation),
@@ -555,13 +556,15 @@ extension AppModel {
         let operation = operation == "toggle" ? (task.playing ? "pause" : "play") : operation
         recordTaskEvent(id, operation + " requested")
         let detail = settings.commandBarLanguage.text("正在控制播放", "Updating playback")
+        let finish = trace?.beginStage()
         if dormantLaunchSession?.taskID == id {
             directAction(task.title, detail: detail) { [self] in
+                defer { finish?() }
                 do {
                     try Task.checkCancellation()
                     try await wakeDormantSource(id)
                     try Task.checkCancellation()
-                    controlMedia(id, operation: operation)
+                    controlMedia(id, operation: operation, trace: trace)
                 } catch is CancellationError {} catch {
                     reportTaskIssue(id, source: .playback, detail: error.localizedDescription)
                 }
@@ -577,6 +580,7 @@ extension AppModel {
         let generation = controller?.playbackGeneration
         let navigation = controller?.navigationGeneration
         directAction(task.title, detail: detail) { [self] in
+            defer { finish?() }
             @MainActor func current() -> Bool {
                 !Task.isCancelled && generation == controller?.playbackGeneration && navigation == controller?.navigationGeneration
                     && controller?.disposed != true && sideTasks.contains { $0.id == id }
@@ -598,6 +602,7 @@ extension AppModel {
                 }
                 guard current() else { return }
                 confirmMusicControl(id, operation: operation, controller: controller)
+                trace?.ready(cards: [id])
                 recordTaskEvent(id, operation + " verified")
             } catch is CancellationError {
             } catch {

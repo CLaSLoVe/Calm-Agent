@@ -5,6 +5,7 @@ final class RequestRun {
     @TaskLocal static var current: RequestRun?
     unowned let model: AppModel
     let goalID: UUID
+    var trace: RequestTrace?
     private(set) var submission: GoalSubmission?
     var strategyExchanges: [DialogueTurn] = []
     func reviseGoal(_ text:String) {
@@ -49,6 +50,22 @@ final class RequestRun {
         }
         publishedViewIDs.formUnion(views.map(\.id))
         markPresented(views.flatMap(\.artifacts))
+    }
+
+    // A later export can change the request owner. Keep the initial window
+    // on the new project in the delivery plan, independent of execution order.
+    func initialProjectView(excluding previous: Set<UUID>) -> UUID? {
+        let ledger = agent.executionLedger
+        guard publishedViewIDs.count > 1, ledger.complete else { return nil }
+        for (index, goal) in ledger.deliveries.enumerated() where goal.evidence == .project && goal.target == "new" {
+            guard let proof = ledger.fulfilled[index], case .project(let artifact, _) = proof.outcome,
+                  let raw = proof.result["task_id"] as? String, let id = UUID(uuidString: raw),
+                  publishedViewIDs.contains(id), !previous.contains(id),
+                  let view = model.work.view(id), view.closed != true, !view.hidden,
+                  view.artifacts.contains(artifact) else { continue }
+            return id
+        }
+        return nil
     }
 
     func markPresented(_ ids: [UUID]) {
@@ -232,6 +249,8 @@ extension AppModel {
               !run.observingIssuedEffect, !run.stopping,
               Set(attachments(for:conversationTaskID).map(\.id)).isSubset(of:Set(draft.localFileIDs ?? []))
         else { return false }
+        run.trace?.fail()
+        run.trace = requestObserver?.send(command.isEmpty ? text : command)
         let id=appendMessage(text,isUser:true,taskID:owner,requestID:request.id)
         guard let index=messages.firstIndex(where:{$0.id==id}) else { return false }
         messages[index].localFileSource=draft.localFileSource

@@ -42,7 +42,7 @@ nonisolated enum PublicDataClient {
         }
     }
 
-    struct Proxy: Equatable, Sendable {
+    struct Proxy: Hashable, Sendable {
         let host: String
         let port: Int
 
@@ -230,10 +230,38 @@ nonisolated enum PublicDataClient {
         PublicDataRequestIssue(reason:"Response exceeds \(limit) bytes. Use a smaller representation or narrow the request.",representationOnly:true)
     }
 
-    static func transport(for url:URL) async throws -> URLSession {
+    // Public GETs can share transport without caching cookies or responses.
+    // Check each URL and resolve its current route before consulting the pool.
+    actor Connections {
+        private struct Key: Hashable {
+            let host:String
+            let port:Int
+            let proxy:Proxy?
+        }
+        private var sessions = [Key:URLSession]()
+
+        fileprivate func session(for url:URL, proxy:Proxy?) throws -> URLSession {
+            try Task.checkCancellation()
+            guard let host = url.host else { throw URLError(.badURL) }
+            let key = Key(host:host,port:url.port ?? 443,proxy:proxy)
+            if let session = sessions[key] { return session }
+            let session = PublicDataClient.makeSession(proxy:proxy)
+            sessions[key] = session
+            return session
+        }
+
+        deinit { for session in sessions.values { session.invalidateAndCancel() } }
+    }
+
+    static func transport(for url:URL, connections:Connections? = nil) async throws -> URLSession {
         _ = try Self.url(url.absoluteString)
         let proxy = try await Task.detached { try Self.route(for: url) }.value
         try Task.checkCancellation()
+        if let connections { return try await connections.session(for:url,proxy:proxy) }
+        return makeSession(proxy:proxy)
+    }
+
+    private static func makeSession(proxy:Proxy?) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         if let proxy { config.connectionProxyDictionary = proxy.settings }
         config.httpShouldSetCookies = false
@@ -246,10 +274,11 @@ nonisolated enum PublicDataClient {
     }
 
     static func window(_ url:URL,accept:String,limit:Int,redirects:Int,partialText:Bool=false,offset:Int=0,
-                retainingFiles:Bool=false) async throws -> Window {
+                retainingFiles:Bool=false,connections:Connections? = nil) async throws -> Window {
         guard offset>=0,offset<=64*1024*1024 else { throw PublicDataRequestIssue(reason:"Source window offset out of bounds.") }
-        let session = try await transport(for:url)
-        defer { session.invalidateAndCancel() }
+        let pool = redirects == 0 ? connections : nil
+        let session = try await transport(for:url,connections:pool)
+        defer { if pool == nil { session.invalidateAndCancel() } }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
         request.setValue(accept, forHTTPHeaderField: "Accept")
         if offset>0 {
@@ -258,6 +287,7 @@ nonisolated enum PublicDataClient {
         }
         request.setValue("Ferrila/1.0 (public source lookup)", forHTTPHeaderField:"User-Agent")
         let (stream, response) = try await session.bytes(for: request)
+        defer { if pool != nil { stream.task.cancel() } }
         if redirects > 0, let http = response as? HTTPURLResponse, (300...399).contains(http.statusCode),
            let raw = http.value(forHTTPHeaderField: "Location"), let next = URL(string: raw, relativeTo: url)?.absoluteURL {
             session.invalidateAndCancel()

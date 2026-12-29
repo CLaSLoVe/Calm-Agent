@@ -333,6 +333,9 @@ extension AppModel {
         projectMounts.allObjects.compactMap { ($0.view as? CardObjectView)?.objects }.filter { $0.binding() != nil }
     }
     func connectTransfers(_ bridge:CardObjects) {
+        #if FERRILA_TRACELAB
+        traceLab.session?.watchCard(bridge)
+        #endif
         guard let binding=bridge.binding() else { return }
         if let pendingTransfer, !pendingTransfer.moving, pendingTransfer.source != binding.view,
            let choices=try? pendingTransfer.inputs.enumerated().map({ try $0.element.variants($0.offset) }),

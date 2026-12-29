@@ -71,6 +71,9 @@ struct ServiceSettings:View {
     let model:AppModel
     @State private var key = ""
     @State private var service = Provider.brave
+    #if FERRILA_JAMENDO
+    @State private var jamendoID = ""
+    #endif
     @State private var alias = ""
     @State private var address = ""
     @State private var notice = ""
@@ -98,6 +101,29 @@ struct ServiceSettings:View {
                 Button("Save") { save(key) }.disabled(key.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty).accessibilityIdentifier("service-save")
                 if config.available(service) { Button("Remove") { save("") }.accessibilityIdentifier("service-remove") }
             }
+            #if FERRILA_JAMENDO
+            let source = Jamendo.source
+            let hint = source == .included ? "Built-in ID" : source == .saved ? "Saved ID" : "Client ID"
+            HStack {
+                Text("Jamendo").frame(width: 94, alignment: .leading)
+                SecureField(hint, text: $jamendoID)
+                    .accessibilityIdentifier("jamendo-client")
+                Button("Save") { updateJamendo { try Jamendo.configure(jamendoID) } }
+                    .disabled(jamendoID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("jamendo-save")
+                if source == .saved {
+                    Button(Jamendo.hasIncludedID ? "Use Default" : "Remove") {
+                        updateJamendo { try Jamendo.configure("") }
+                    }.accessibilityIdentifier("jamendo-remove")
+                        .frame(width: Jamendo.hasIncludedID ? 84 : nil, alignment: .trailing)
+                } else if source == .included || source == .disabled {
+                    Button(source == .included ? "Disable" : "Enable") {
+                        updateJamendo { try Jamendo.enableIncluded(source == .disabled) }
+                    }.accessibilityIdentifier("jamendo-default")
+                        .frame(width: 84, alignment: .trailing)
+                }
+            }
+            #endif
             Divider()
             Text("MCP").font(.headline)
             ForEach(servers.keys.sorted(),id:\.self) { name in
@@ -131,6 +157,12 @@ struct ServiceSettings:View {
         do { try config.store(text,for:service); key = ""; notice = ""; revision += 1 }
         catch { notice = "Could not update the saved key." }
     }
+    #if FERRILA_JAMENDO
+    private func updateJamendo(_ apply: () throws -> Void) {
+        do { try apply(); jamendoID = ""; notice = ""; revision += 1 }
+        catch { notice = "Could not save the Jamendo Client ID." }
+    }
+    #endif
 }
 
 struct ReviewSettings:View {

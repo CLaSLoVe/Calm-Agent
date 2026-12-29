@@ -10,7 +10,7 @@ nonisolated protocol SelectionServiceProtocol {
 }
 
 nonisolated enum SelectionServiceIdentity {
-    static let host = "app.orvlet.desktop"
+    static let host = FerrilaEdition.identifier
     static let service = host + ".SelectionReader"
     static let sample = "An excerpt · 选区"
 

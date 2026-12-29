@@ -1163,14 +1163,13 @@
       if (current(token)) post({token,name,data,type:type||'',alternatives,key:t.link||''});
     } catch { if (current(token)) post({token,failed:true}) }
   }
-  function passiveCanvas(el) {
-    return !el.onmousedown && !el.onpointerdown && !el.onmousemove && !el.onpointermove &&
-      getComputedStyle(el).touchAction!=='none' && el.dispatchEvent(new Event('card-passive-bitmap',{cancelable:true}));
+  function permitsDrag(el) {
+    return !el.closest('[draggable=false],[data-region],[data-source],[data-grip],[data-action]') &&
+      getComputedStyle(el).touchAction!=='none' && el.dispatchEvent(new Event('card-passive-output',{cancelable:true}));
   }
   addEventListener('pointerover',e=>{
     const el=e.target;
-    if (e.isTrusted && el instanceof HTMLCanvasElement && el.matches(exports) &&
-        !el.hasAttribute('data-export') && passiveCanvas(el)) el.dataset.ferrilaGrab='';
+    if (e.isTrusted && el instanceof HTMLCanvasElement && el.matches(exports) && permitsDrag(el)) el.dataset.ferrilaGrab='';
   },true);
   addEventListener('pointerout',e=>{
     if (e.target instanceof HTMLCanvasElement) delete e.target.dataset.ferrilaGrab;
@@ -1178,9 +1177,10 @@
   addEventListener('mousedown',e=>{
     if (!e.isTrusted || e.button!==0) return;
     pressed=selected=dragged=null;
-    if (e.defaultPrevented || editing(e.target) || e.target.closest('[data-action],[data-region],[draggable=true],[data-grip]') || itemAt(e.target)) return;
+    if (e.defaultPrevented || editing(e.target) || e.target.closest('[draggable=true]') || itemAt(e.target)) return;
     const el=e.target.closest(exports);
-    if (!el || !visible(el)) return;
+    // Export metadata names the result. It never overrides the program's gesture.
+    if (!el || !visible(el) || !permitsDrag(e.target)) return;
     if (el.matches('table')) {
       const row=e.target.closest('tbody tr');
       if (!row || e.target.closest('button,a,input,select,textarea')) return;
@@ -1189,7 +1189,6 @@
       if (e.metaKey || e.ctrlKey || e.shiftKey) return;
     }
     if (e.target.closest('button') && !el.hasAttribute('data-export')) return;
-    if (el instanceof HTMLCanvasElement && !el.hasAttribute('data-export') && !passiveCanvas(el)) return;
     selected=el;
     if (e.altKey || e.shiftKey || e.detail>1 || getSelection()?.toString()) return;
     pressed={el,x:e.clientX,y:e.clientY};

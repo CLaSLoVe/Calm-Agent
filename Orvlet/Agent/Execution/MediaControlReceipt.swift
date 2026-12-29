@@ -67,7 +67,7 @@ extension AgentController {
             case "pause": confirmed = sameSource && after["hasMedia"] as? Bool == true && after["playing"] as? Bool == false
             case "next", "previous":
                 let expected = op == "next" ? queue?.upcoming.first?.id : queue?.previous.last?.id
-                confirmed = expected.map { MusicTrack.videoID(after["url"] as? String ?? "") == $0 } ?? !sameSource
+                confirmed = expected.map { MusicTrack.sourceID(after["url"] as? String ?? "") == $0 } ?? !sameSource
             case "volume":
                 confirmed = sameSource && value.map { abs((after["volume"] as? Double ?? -1) - $0) < 0.02 } == true
             case "seek":

@@ -21,8 +21,22 @@ enum SettingsUsageCheck {
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
         panel.appearance = NSAppearance(named: .aqua)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let credentials = LocalCredentials(directory: directory)
+        var connections = 0
+        model.readinessStorageOverride = {}
+        model.testCredentials = credentials
+        let fixture = UUID().uuidString
+        model.modelKeyProbe = { _, key in
+            connections += 1
+            guard key == fixture else { throw ModelServiceFailure(status: 401, detail: "Rejected", retryAfter: false) }
+            if connections == 2 { throw URLError(.notConnectedToInternet) }
+            return ModelSetupCheck.confirmation
+        }
         var finished = false
-        panel.contentView = NSHostingView(rootView: DailyPermissionSetup(model: model) { finished = true })
+        try check(model.launchSetup == .apiKey, "The first launch requires a verified key")
+        panel.contentView = NSHostingView(rootView: DailyPermissionSetup(model: model, requiresKey: true) { finished = true })
         panel.orderBack(nil)
         defer { panel.orderOut(nil) }
         func render(_ name: String) async throws {
@@ -53,6 +67,73 @@ enum SettingsUsageCheck {
             try await Task.sleep(for: .milliseconds(180))
         }
         try await render("welcome")
+        guard let keyField = views(panel.contentView!, NSSecureTextField.self).first else {
+            throw AppError.message("First launch is missing the API key field")
+        }
+        let keyFrame = keyField.convert(keyField.bounds, to: nil)
+        try check(keyFrame.minY > panel.contentView!.bounds.height * 0.75 && keyField.visibleRect.width > 180,
+                  "First launch shows the secure API key field at the top without scrolling")
+        let lists = views(panel.contentView!, NSScrollView.self).filter { $0.contentSize.height > 200 }
+        try check(!lists.isEmpty && lists.allSatisfy { ($0.documentView?.bounds.height ?? 0) <= $0.contentSize.height + 1 },
+                  "The full permission preview fits below the key entry before granting access")
+        func enterKey(_ value: String) async throws {
+            guard let field = views(panel.contentView!, NSSecureTextField.self).first,
+                  panel.makeFirstResponder(field), let editor = field.currentEditor() as? NSTextView else {
+                throw AppError.message("The setup key field cannot be edited")
+            }
+            editor.insertText(value, replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
+            try await Task.sleep(for: .milliseconds(120))
+        }
+        try await enterKey("   ")
+        try await press("skip-daily-permissions")
+        try await press("enable-daily-permissions")
+        try check(!finished && !model.routineAccess && !model.hasVerifiedModelKey && connections == 0,
+                  "Blank keys cannot finish or begin requesting permissions")
+        try await enterKey(UUID().uuidString)
+        try await render("key-entered")
+        try check(connections == 0 && model.settings.needsDefaultModel && !FileManager.default.fileExists(atPath: directory.path),
+                  "Typing a key sends and persists nothing")
+        try await press("setup-save-key")
+        try await render("key-rejected")
+        try await press("skip-daily-permissions")
+        try check(!finished && connections == 1 && !model.hasVerifiedModelKey && !keyField.stringValue.isEmpty &&
+                  !FileManager.default.fileExists(atPath: directory.path),
+                  "Rejected credentials stay editable and cannot finish setup or reach disk")
+        try await enterKey("  " + fixture + "  ")
+        try await press("setup-save-key")
+        try await render("key-offline")
+        try check(connections == 2 && model.settings.needsDefaultModel && !model.hasVerifiedModelKey &&
+                  !FileManager.default.fileExists(atPath: directory.path), "Offline verification cannot save or unlock")
+        try Data().write(to: directory)
+        try await press("setup-save-key")
+        try await render("key-storage-error")
+        try await press("enable-daily-permissions")
+        try check(!finished && connections == 3 && model.settings.needsDefaultModel && !keyField.stringValue.isEmpty &&
+                  !model.hasVerifiedModelKey && !model.routineAccess && model.microphoneReadiness == .permissionNeeded,
+                  "A verified key still needs a successful save before requesting permissions")
+        try FileManager.default.removeItem(at: directory)
+        try await press("setup-save-key")
+        await model.readinessTask?.value
+        model.settings.appearance = .dark
+        try await render("key-connected-dark")
+        let reopened = AppModel(defaults: defaults)
+        reopened.isLiveTest = true
+        reopened.testCredentials = credentials
+        reopened.readinessStorageOverride = {}
+        reopened.modelKeyProbe = model.modelKeyProbe
+        let settings = reopened.settings
+        let account = settings.mainConnection.keyAccount
+        let restored = try credentials.load(account)
+        try check(settings.modelProvider == .gpt && settings.main.isConfigured && settings.decisionAPI == .openAI &&
+                  settings.fastKeyAccount == account && restored == fixture && connections == 4 &&
+                  model.hasVerifiedModelKey && model.mainServiceState == "ready" && !reopened.needsPermissionSetup &&
+                  !reopened.routineAccess && !finished && !(defaults.data(forKey: "modelSettings") ?? Data()).contains(Data(fixture.utf8)),
+                  "A retry verifies once and saves the shared key outside preferences without granting permissions")
+        try check(!reopened.hasVerifiedModelKey, "A new process does not trust a saved key or prior verification flag")
+        reopened.checkStartupReadiness()
+        await reopened.readinessTask?.value
+        try check(reopened.launchSetup == nil && connections == 5, "A successful launch check suppresses repeated setup")
+        model.settings.appearance = .light
         try check(views(panel.contentView!, NSSegmentedControl.self).contains { picker in
             (0..<picker.segmentCount).map { picker.label(forSegment: $0) ?? "" } == ["Left", "Right", "Bottom"]
         }, "First launch only offers the three supported edges")
@@ -64,7 +145,33 @@ enum SettingsUsageCheck {
         try await Task.sleep(for: .milliseconds(180))
         try await press("skip-daily-permissions")
         let saved = AppSettings.load(from: defaults)
+        try check(try credentials.load(saved.mainConnection.keyAccount) == fixture && finished && connections == 5,
+                  "Only a verified key allows skipping the permissions step")
         let visible = model.ambientTasks.count
+        panel.contentView = NSHostingView(rootView: DailyPermissionSetup(model: reopened) {})
+        try await render("permissions-review")
+        try check(views(panel.contentView!, NSSecureTextField.self).isEmpty,
+                  "Reviewing permissions later does not prompt for a verified key")
+        let otherSuite = suite + ".permissions"
+        let otherDefaults = UserDefaults(suiteName: otherSuite)!
+        defer { otherDefaults.removePersistentDomain(forName: otherSuite) }
+        let other = AppModel(defaults: otherDefaults)
+        other.isLiveTest = true
+        other.readinessStorageOverride = {}
+        other.testCredentials = credentials
+        other.modelKeyProbe = { _, _ in ModelSetupCheck.confirmation }
+        var done = false
+        panel.contentView = NSHostingView(rootView: DailyPermissionSetup(model: other, requiresKey: true) { done = true })
+        try await render("other-launch")
+        try await enterKey(fixture + "-other")
+        try await press("setup-save-key")
+        try await press("enable-daily-permissions")
+        try await render("key-permissions")
+        try await press("finish-daily-permissions")
+        let otherSettings = AppSettings.load(from: otherDefaults)
+        try check(try credentials.load(otherSettings.mainConnection.keyAccount) == fixture + "-other" &&
+                  credentials.load(account) == fixture && other.routineAccess && done,
+                  "Enabling permissions after verification leaves other profiles and credentials intact")
         panel.contentView = NSHostingView(rootView: SettingsView(model: model))
         try await render("floating")
         try await segment("Screen edge")

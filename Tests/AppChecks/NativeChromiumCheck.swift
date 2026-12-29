@@ -34,13 +34,15 @@ enum NativeChromiumCheck {
         var panel: NSPanel?
         func require(_ condition: Bool, _ label: String) throws { try StateMachineCheck.require(condition, label, &checks) }
         func settle() async throws { try await Task.sleep(for: .milliseconds(250)) }
-        let liveVideo = CommandLine.arguments.contains("--verify-live-video")
-        let report = URL(fileURLWithPath: liveVideo ? "/tmp/orvlet-native-video-checks.json" : "/tmp/orvlet-native-browser-checks.json")
+        let grouped = CommandLine.arguments.contains("--verify-grouped-playback")
+        let extensionOnly = CommandLine.arguments.contains("--verify-adguard-only")
+        let liveVideo = CommandLine.arguments.contains("--verify-live-video") || extensionOnly
+        let report = URL(fileURLWithPath: grouped ? "/tmp/orvlet-native-grouped.json" : extensionOnly ? "/tmp/orvlet-native-adguard.json" : liveVideo ? "/tmp/orvlet-native-video-checks.json" : "/tmp/orvlet-native-browser-checks.json")
         do {
             try require(NativeChromium.available && model.usesNativeBrowser, "Built-in uses the compiled native Chromium backend")
             try require(NSApp.windows.allSatisfy { !$0.isVisible }, "Native checks start without showing a window")
-            if liveVideo {
-                if let source = ProcessInfo.processInfo.environment["ORVLET_TEST_ADGUARD_DIR"] {
+            if liveVideo || grouped {
+                if !grouped, let source = ProcessInfo.processInfo.environment["ORVLET_TEST_ADGUARD_DIR"] {
                     try model.nativeExtensions.prepare(URL(fileURLWithPath: source))
                     try model.nativeExtensions.install()
                     let browser = model.browser
@@ -55,8 +57,64 @@ enum NativeChromiumCheck {
                     let blocked: Bool = try await browser.navigateReading(to: fixture, script: probe) { $0 as? Bool }
                     try require(blocked, "AdGuard blocks the filtering fixture while ordinary requests succeed")
                 }
-                checks += try await checkLiveRecording(model, youtube: false)
-                checks += try await checkLiveRecording(model, youtube: true)
+                if grouped {
+                    let browser = model.browser
+                    let ready: Bool = try await browser.navigateReading(to: "http://127.0.0.1:19244/fixture", script:
+                        "(() => { const a=document.querySelector('audio'); if(!a) return null; a.volume=0; a.muted=true; return true })()") { $0 as? Bool }
+                    try require(ready, "A silent local recording is loaded")
+                    let current = SideTask(id: browser.id, kind: .web, title: "Recording A", plan: BuiltinCards.music(observation: ["hasMedia": true]), hidden: true, hasMedia: true, listening: true)
+                    let saved = SideTask(kind: .web, title: "Recording B", plan: BuiltinCards.music(observation: ["hasMedia": true]), hidden: true, hasMedia: true, listening: true)
+                    model.sideTasks = [current, saved]
+                    let ids = model.sideTasks.map { model.work.syncNative($0, goalID: nil) }
+                    let group = WorkView(id: UUID(), artifacts: ids, selected: ids[0], layout: .select, title: "Recordings")
+                    try model.work.putView(group)
+                    try model.projectWorkView(group.id)
+                    let value = JSONText.encode(["workSelection": ids[0].uuidString])
+                    // The fixture stays silent. Delay only its first play(), beyond the bridge acknowledgement window.
+                    _ = try await browser.evaluate("""
+                        (() => {
+                          const a = document.querySelector('audio'), start = a.play.bind(a);
+                          window.playCalls = 0;
+                          a.play = () => ++window.playCalls === 1
+                            ? new Promise((resolve,reject) => setTimeout(() => start().then(resolve,reject), 7100))
+                            : start();
+                          return true;
+                        })()
+                        """)
+                    model.cardAction(group.id, action: "playback", value: value)
+                    await model.musicJobs[current.id]?.value
+                    let playing = try await browser.observe()
+                    try require(playing["playing"] as? Bool == true && model.musicErrors[current.id] == nil &&
+                                (playing["currentTime"] as? Double ?? 0) > 0, "Grouped Play advances the selected recording")
+                    try require(try await browser.evaluate("window.playCalls") as? Int == 1,
+                                "Delayed playback is observed on the same player without pressing Play twice")
+                    model.cardAction(group.id, action: "playback", value: value)
+                    await model.musicJobs[current.id]?.value
+                    try require(model.taskEvents.contains { $0.task == group.id && $0.event == "pause requested" },
+                                "The bound grouped control routes a pause after the player refresh")
+                    try require((try await browser.observe())["playing"] as? Bool == false, "Grouped Pause stops that recording")
+                    // Explicit Play may clear mute. Check both transitions from the observed paused state.
+                    guard let initialMute = (try await browser.observe())["muted"] as? Bool else {
+                        throw AppError.message("The paused player has no mute state")
+                    }
+                    for muted in [!initialMute, initialMute] {
+                        model.cardAction(group.id, action: "sound", value: value)
+                        await model.musicJobs[current.id]?.value
+                        try require((try await browser.observe())["muted"] as? Bool == muted && model.musicErrors[current.id] == nil,
+                                    "Grouped sound toggles the selected recording and verifies the result")
+                    }
+                    try require(model.recoverPlayback(group.id), "The grouped player accepts recovery")
+                    await model.musicJobs[current.id]?.value
+                    try require((try await browser.observe())["playing"] as? Bool == true && model.musicErrors[current.id] == nil &&
+                                model.sideTasks.count == 3, "Recovery resumes the same recording without adding a card")
+                } else if extensionOnly {
+                    try require(ProcessInfo.processInfo.environment["ORVLET_TEST_ADGUARD_DIR"] != nil, "Installed extension fixture supplied")
+                } else if ProcessInfo.processInfo.environment["ORVLET_TEST_YOUTUBE_QUEUE"] == "1" {
+                    checks += try await checkLiveYouTubeQueue(model)
+                } else {
+                    checks += try await checkLiveRecording(model, youtube: false)
+                    checks += try await checkLiveRecording(model, youtube: true)
+                }
                 model.browser.dispose()
                 await model.nativeBrowserHost.shutdown()
                 try require(!activated, "Live video checks complete without activating Orvlet")
@@ -82,7 +140,11 @@ enum NativeChromiumCheck {
             let autoplay = CommandLine.arguments.contains("--verify-native-disabled")
             model.settings.resumePlaybackOnLaunch = autoplay
             let saved = SavedSession(url: "http://127.0.0.1:19244/fixture?native=one", title: "Saved recording",
-                                     volume: 0.37, listening: true, wasPlaying: true)
+                                     volume: 0.37, listening: true, wasPlaying: true, taskID: model.browser.id)
+            let recordingOwner = SideTask(id: model.browser.id, kind: .web, title: saved.title,
+                                          sourceURL: saved.url, hasMedia: true, listening: true)
+            _ = model.work.syncNative(recordingOwner, goalID: nil)
+            model.work.save()
             model.sessions.put(saved)
             let resumeRequestDate = Date()
             model.start()
@@ -157,6 +219,8 @@ enum NativeChromiumCheck {
             try require(try await page.evaluate("(async()=>{try{await fetch('/pl/_ajax/ablck.php');return false}catch{return true}})()") as? Bool == shouldFilter,
                 "User-installed network rules apply only while enabled")
             if !restarted {
+                checks += try await checkPendingPlayback(model)
+                checks += try await checkSinglePlayer(model)
                 checks += try await checkYouTubeAdSkipping(model)
                 try require(store.entries.isEmpty, "Fresh profiles contain no preinstalled extensions")
                 let oldProfile = store.root.appendingPathComponent("MigrationFixture")
@@ -231,6 +295,28 @@ enum NativeChromiumCheck {
                 let paused = try await page.evaluate("document.querySelector('audio').paused") as? Bool
                 try require(superseded && paused == true && browser.userPausedPlayback,
                     "An earlier chat Play cannot undo a newer manual pause")
+                browser.updateState(try await browser.observe())
+                let originalTasks = Set(model.sideTasks.map(\.id))
+                model.selectChat(true)
+                model.predictionEngine.predictionFixture = PredictionCheck.recorded
+                model.command = "播放"
+                guard let choice = model.commandSuggestions.first, choice.hasPrefix("播放「") else {
+                    throw AppError.message("The restored paused recording was not offered for 播放")
+                }
+                model.acceptCommandSuggestion(choice, submit: true)
+                var resumed = false
+                for _ in 0..<50 {
+                    if try await page.evaluate("!document.querySelector('audio').paused") as? Bool == true {
+                        resumed = true
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+                try require(resumed && model.browser === browser && model.playbackCoordinator.owner == id
+                    && originalTasks == Set(model.sideTasks.map(\.id)),
+                    "Accepting 播放 resumes the original recording without creating a second task")
+                browser.setUserPlaybackPaused(true, origin: "native_check")
+                await browser.applyPlaybackPolicy()
             }
             _ = try await page.evaluate("""
                 document.body.innerHTML='<main style="padding:32px;font:18px system-ui;background:#faf9fe;color:#282631;height:1400px"><h1>Native Chromium</h1><input id="checkInput" aria-label="Message" style="width:240px;height:32px"><button id="checkButton" style="margin:16px;height:36px">Run</button><p id="result">Ready</p></main>';
@@ -476,29 +562,29 @@ enum NativeChromiumCheck {
             await browser.applyPlaybackPolicy()
             let resumed = try await browser.action(["action": "media", "operation": "play"])
             try require(resumed["playing"] as? Bool == true, "The deletion fixture plays muted audio in its own Chromium page")
-            model.persistSideTasks()
+            model.commitTaskChanges()
             guard let recording = model.work.view(browser.id)?.selected else { throw AppError.message("Missing recording view") }
             let alias = try model.presentWork([recording], layout: .single, title: "Recording", destination: UUID())[0]
             if restarted {
                 try model.prepareBrowserForNewTask()
-                try require(model.parkedBrowsers[browser.id] === browser, "The restart pass exercises deletion of a parked player")
+                try require(model.browserSessions.parked[browser.id] === browser, "The restart pass exercises deletion of a parked player")
             }
-            model.dismissTask(alias)
+            model.foldLibraryCard(alias)
             model.closeTask(browser.id)
             try await settle()
             let stillPlaying = try await page.evaluate("!document.querySelector('audio').paused") as? Bool
-            try require(!native.closed && model.work.view(alias)?.hidden == true && stillPlaying == true,
-                "Deleting one playback card keeps the hidden second card's music playing")
+            try require(!native.closed && model.work.view(alias)?.closed != true && stillPlaying == true,
+                "Closing one playback card keeps the folded second card's music playing")
             model.closeTask(alias)
             try await settle()
             try require(native.closed && browser.disposed && model.playbackCoordinator.owner != browser.id &&
-                model.musicBrowser(browser.id) == nil && !model.listedTasks.contains { $0.id == alias || $0.id == browser.id },
+                model.browserSessions.page(browser.id) == nil && !model.listedTasks.contains { $0.id == alias || $0.id == browser.id },
                 "Deleting the last playback card stops its renderer and releases audio ownership")
             guard let source = model.work.artifact(recording)?.source else { throw AppError.message("Missing archived recording source") }
             model.settings.resumePlaybackOnLaunch = true
-            model.restoreSessionOnLaunch(SavedSession(url: source, title: "Recording", listening: true, wasPlaying: true))
-            try require(!model.restoringSession && model.dormantLaunchSession == nil && model.musicBrowser(browser.id) == nil,
-                "A legacy playing session cannot reopen a deleted recording")
+            model.restoreSessionOnLaunch(SavedSession(url: source, title: "Recording", listening: true, wasPlaying: true, taskID: browser.id))
+            try require(!model.restoringSession && model.dormantLaunchSession == nil && model.browserSessions.page(browser.id) == nil,
+                "A saved playing session cannot reopen a deleted recording")
             try require(native.closed && window.isVisible, "Closing an embedded page does not close its Orvlet host window")
             try require(try await other.evaluate("document.readyState==='complete'") as? Bool == true, "Closing one native task leaves another responsive")
             let staleConnection = otherPage.client
@@ -599,10 +685,82 @@ enum NativeChromiumCheck {
         _ = try await client.call("Fetch.enable", ["patterns": [["urlPattern": "*"]]])
     }
 
+    private static func checkLiveYouTubeQueue(_ model: AppModel) async throws -> [String] {
+        let browser = model.browser
+        guard let page = browser.systemPage else { throw AppError.message("Missing queue player") }
+        try await page.ready()
+        let monitor = """
+            window.queueProbe = {ads:0, first:null, audible:0};
+            document.addEventListener('playing', e => {
+              const p = e.target.closest?.('#movie_player');
+              if (!p || !p.matches('.ad-showing,.ad-interrupting')) return;
+              const v = e.target;
+              queueProbe.ads++;
+              queueProbe.first ??= {duration:v.duration, current:v.currentTime, classes:v.className,
+                count:p.querySelectorAll('video').length, content:p.getPlayerResponse?.()?.videoDetails?.lengthSeconds,
+                overlay:!!p.querySelector('.ytp-ad-player-overlay,.ytp-ad-text,.ytp-ad-preview-container'),
+                skip:!!p.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button')};
+            }, true);
+            document.addEventListener('timeupdate', e => {
+              const v = e.target;
+              if(v.closest?.('#movie_player.ad-showing,#movie_player.ad-interrupting') &&
+                 !v.paused && !v.muted && v.volume > 0 && !v.seeking) queueProbe.audible++;
+            }, true);
+            """
+        _ = try await page.client?.call("Page.addScriptToEvaluateOnNewDocument", ["source":monitor])
+        var checks: [String] = []
+        var failures = 0
+        try await model.playbackCoordinator.acquire(browser)
+        try await page.navigate("https://www.youtube.com/watch?v=JGwWNGJdvx8&list=RDJGwWNGJdvx8&start_radio=1")
+        var previous = ""
+        for index in 1...6 {
+            let sample = """
+                (() => {
+                  const p=document.querySelector('#movie_player'), v=p?.querySelector('video');
+                  const r=window.ytInitialPlayerResponse;
+                  return {...queueProbe, ad:window.__orvletAds?.isAd(), position:v?.currentTime, muted:v?.muted,
+                    duration:v?.duration, volume:v?.volume, index:p?.getPlaylistIndex?.(),
+                    watch:new URL(location.href).searchParams.get('v'),
+                    paused:v?.paused, recording:p?.getVideoData?.()?.video_id,
+                    slots:r?.adSlots?.length, placements:r?.adPlacements?.length,
+                    ssap:!!r?.playerConfig?.ssapConfig, status:p?.getPlayerResponse?.()?.playabilityStatus?.status};
+                })()
+                """
+            let deadline = Date().addingTimeInterval(20)
+            var started = false, success = false
+            var state: [String: Any] = [:]
+            while Date() < deadline {
+                state = try await page.evaluate(sample) as? [String: Any] ?? [:]
+                if index == 1, !started, state["paused"] as? Bool == true {
+                    started = true
+                    _ = try? await browser.action(["action":"media","operation":"play"])
+                }
+                if state["ad"] as? Bool == false, let id = state["recording"] as? String, !id.isEmpty,
+                   id != previous, id == state["watch"] as? String, state["paused"] as? Bool == false,
+                   let time = state["position"] as? Double, time > 3, time < 15 {
+                    previous = id
+                    success = true
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(200))
+            }
+            print("Queue sample", index, JSONText.encode(state))
+            if success && (state["audible"] as? Int) == 0 && state["muted"] as? Bool == false && (state["volume"] as? Double ?? 0) > 0 {
+                checks.append("YouTube playlist track " + String(index) + " advances without audible ad samples")
+            } else { failures += 1 }
+            guard success else { break }
+            if index < 6, let duration = state["duration"] as? Double {
+                _ = try await page.evaluate("window.queueProbe = {ads:0, first:null, audible:0}; true")
+                _ = try await browser.action(["action":"media", "operation":"seek", "value":duration - 2])
+            }
+        }
+        try StateMachineCheck.require(failures == 0, "All six YouTube recordings advance without audible ad samples", &checks)
+        return checks
+    }
+
     private static func checkLiveRecording(_ model: AppModel, youtube: Bool) async throws -> [String] {
-        let browser = BrowserController(model: model)
-        model.parkedBrowsers[browser.id] = browser
-        defer { model.parkedBrowsers[browser.id] = nil; browser.dispose() }
+        let browser = try model.browserSessions.openBackground()
+        defer { model.browserSessions.close(browser.id) }
         var checks: [String] = []
         let title = youtube ? "Me at the zoo" : "DREAM FUNK"
         let id = youtube ? "jNQXAC9IVRw" : "BV18EcezwEZc"
@@ -670,7 +828,6 @@ enum NativeChromiumCheck {
         let old = MusicTrack(id: "orvlet-old1", title: "Earlier song")
         let queued = MusicTrack(id: "orvlet-next", title: "Up next")
         let song = MusicTrack(id: "orvlet-new1", title: "New song", searchQuery: "New song", styleSelection: false)
-        model.playbackSources.verified(song, for: song)
         var player = SideTask(id: browser.id, kind: .web, title: old.title)
         player.musicSessionRole = .shared
         player.listening = true
@@ -680,15 +837,15 @@ enum NativeChromiumCheck {
         try await model.performMusicControl(player.id, operation: "pause")
 
         let request = "Play New song"
-        model.beginAmbientRequest(request)
+        model.beginAmbientRequest(request, taskID: player.id)
         defer { model.activeRequest = nil }
         let agent = AgentController(model: model)
         agent.currentRequest = request
         agent.nativeRequestActive = true
-        var endpoint = Endpoint()
-        endpoint.options.authentication = .none
-        agent.requestConnection = ModelConnection(endpoint: endpoint, keyAccount: "unused")
-        _ = try await agent.execute("find_music", ["query": song.title, "selection": "song", "placement": "replace"])
+        try agent.bindMusicRequest()
+        let selection = MusicRequest(query: song.title, selection: .song, placement: .replace)
+        let tracks = try YouTubeDiscovery.validateSelection([song.id], candidates: [old, song], request: selection)
+        _ = try await agent.applyMusicSelection(tracks, request: selection, revision: agent.steeringRevision, start: Date())
         let state = MusicPlayback(try await agent.verifiedPlayback(requireAudible: false))
         let queue = model.sideTasks.first { $0.id == player.id }?.musicQueue
         var checks: [String] = []
@@ -700,11 +857,121 @@ enum NativeChromiumCheck {
         return checks
     }
 
+    private static func checkPendingPlayback(_ model: AppModel) async throws -> [String] {
+        let browser = BrowserController(model: model)
+        defer { browser.dispose() }
+        guard let page = browser.systemPage else { throw AppError.message("Missing native player") }
+        browser.waitForInterface()
+        _ = try await browser.action(["action":"navigate", "url":"http://127.0.0.1:19244/fixture"])
+        guard let client = page.client else { throw AppError.message("Missing local renderer") }
+        _ = try await page.evaluate("""
+            document.body.innerHTML = '<button style="position:fixed;inset:0;width:100%;height:100%">Switch</button>' +
+              '<audio id="first" loop src="/short-tone.wav"></audio><audio id="last" loop src="/short-tone.wav"></audio>';
+            document.querySelector('button').onclick = e => {
+              window.trustedSwitch = e.isTrusted && navigator.userActivation.isActive;
+              const a = document.getElementById('first'), b = document.getElementById('last');
+              const first = a.play();
+              a.pause();
+              window.started = Promise.allSettled([first, b.play()]);
+            };
+            true
+            """)
+        for type in ["mousePressed", "mouseReleased"] {
+            _ = try await client.call("Input.dispatchMouseEvent", ["type":type, "x":20, "y":20, "button":"left", "clickCount":1])
+        }
+        var checks: [String] = []
+        try StateMachineCheck.require(try await page.evaluate(
+            "window.trustedSwitch && Array.from(document.querySelectorAll('audio')).every(m => m.paused)") as? Bool == true,
+            "A trusted track switch waits for the playback handoff", &checks)
+        browser.setUserPlaybackPaused(false, origin: "native_check")
+        await browser.applyPlaybackPolicy()
+        let active = try await page.evaluate("""
+            started.then(() => Array.from(document.querySelectorAll('audio')).filter(m => !m.paused).map(m => m.id).join(','))
+            """) as? String
+        print("Same-page audio after held switch: \(active ?? "unavailable")")
+        try StateMachineCheck.require(active == "last", "A paused pending track stays paused when playback is granted", &checks)
+        return checks
+    }
+
+    private static func checkSinglePlayer(_ model: AppModel) async throws -> [String] {
+        let browser = BrowserController(model: model)
+        defer { browser.dispose() }
+        guard let page = browser.systemPage else { throw AppError.message("Missing native player") }
+        let (tone, _) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:19244/short-tone.wav")!)
+        let src = "data:audio/wav;base64," + tone.base64EncodedString()
+        try await serveWatchPage("""
+            <title>One recording</title>
+            <audio id="preview" controls loop preload="auto" src="\(src)"></audio>
+            <div id="movie_player"><audio id="song" loop preload="auto" src="\(src)"></audio></div>
+            <script>
+            function bindPlayer() {
+                const player = document.getElementById('movie_player'), song = player.querySelector('audio');
+                player.playVideo = () => song.play();
+                player.pauseVideo = () => song.pause();
+            }
+            bindPlayer();
+            </script>
+            """, on: page)
+        _ = try await browser.action(["action":"navigate", "url":"https://www.youtube.com/watch?v=orvlet-test"])
+        var checks: [String] = []
+        func activeAfter(_ operation: String) async throws -> String {
+            _ = try await browser.action(["action":"media", "operation":operation])
+            try await Task.sleep(for: .milliseconds(100))
+            let active = try await page.evaluate("""
+                [...document.querySelectorAll('audio')].filter(m => !m.paused && !m.muted && m.volume > 0 && m.readyState >= 2)
+                    .map(m => m.id).join(',')
+                """) as? String
+            print("Same-page audio after \(operation): \(active ?? "unavailable")")
+            return active ?? "unavailable"
+        }
+        var states: [String] = []
+        for operation in ["play", "play", "pause", "toggle"] {
+            states.append(try await activeAfter(operation))
+        }
+        _ = try await page.evaluate("""
+            (() => {
+                const old = document.getElementById('movie_player'), next = old.cloneNode(true);
+                old.id = 'previous-player';
+                next.querySelector('audio').id = 'next-song';
+                document.body.append(next);
+                bindPlayer();
+                return true;
+            })()
+            """)
+        let switched = try await activeAfter("play")
+        try StateMachineCheck.require(states == ["song", "song", "", "song"],
+            "Play, retry, pause and toggle address only the main player while a preview is present", &checks)
+        try StateMachineCheck.require(switched == "next-song",
+            "Replacing a player in the same page stops the previous recording", &checks)
+        _ = try await browser.action(["action":"media", "operation":"volume", "value":0.31])
+        try StateMachineCheck.require(try await page.evaluate("""
+            document.getElementById('next-song').volume === 0.31 && document.getElementById('preview').volume === 1
+            """) as? Bool == true, "Volume follows the replacement recording and leaves the preview alone", &checks)
+        _ = try await browser.action(["action":"media", "operation":"pause"])
+        _ = try await page.evaluate("document.getElementById('movie_player').replaceChildren(); true")
+        let empty = try await browser.observe()
+        try StateMachineCheck.require(empty["hasMedia"] as? Bool == false,
+            "An empty main player never advertises the unrelated preview as a playable recording", &checks)
+        return checks
+    }
+
     private static func checkYouTubeAdSkipping(_ model: AppModel) async throws -> [String] {
         let browser = BrowserController(model: model)
         defer { browser.dispose() }
         guard let page = browser.systemPage else { throw AppError.message("Missing native player") }
         let markup = """
+            <script>
+            var ytInitialPlayerResponse = {
+              videoDetails:{videoId:new URL(location.href).searchParams.get('v')},
+              streamingData:{formats:[1]}, captions:{track:'original'},
+              adPlacements:[{}], playerAds:[{}], adSlots:[{}]
+            };
+            window.firstPlayer = {
+              ads:['adPlacements','playerAds','adSlots'].filter(k=>k in ytInitialPlayerResponse).length,
+              id:ytInitialPlayerResponse.videoDetails.videoId,
+              intact:ytInitialPlayerResponse.streamingData.formats[0]===1 && ytInitialPlayerResponse.captions.track==='original'
+            };
+            </script>
             <title>Chillhop Café</title><div id="movie_player" class="html5-video-player ad-showing">
             <video></video><button class="ytp-skip-ad-button" disabled onclick="wrong++">Wait</button>
             <a class="ytp-skip-ad-button" onclick="wrong++">Shop now</a>
@@ -727,6 +994,17 @@ enum NativeChromiumCheck {
             }
             throw AppError.message(label)
         }
+        try await expect("firstPlayer.ads===0 && firstPlayer.intact && firstPlayer.id==='orvlet-fixture'",
+            "The first inline YouTube player receives the recording and captions without pre-roll placements")
+        let playlist = """
+            (() => {
+              const track = {videoDetails:{videoId:'next'}, streamingData:{formats:[1]}, adSlots:[1], playerAds:[2]};
+              const next = JSON.parse(JSON.stringify({playerResponse:track, adSlots:[3]}));
+              return next.playerResponse.streamingData.formats[0]===1 && next.adSlots[0]===3 &&
+                !next.playerResponse.adSlots && !next.playerResponse.playerAds && !JSON.parse(JSON.stringify(track)).adSlots;
+            })()
+            """
+        try await expect(playlist, "YouTube playlist updates filter only the next recording's ad fields without reloading")
         try await expect("window.__orvlet?.state().adPlaying && window.__orvlet.state().title==='Chillhop Café' && skips===0",
             "Native Chromium recognizes a paused YouTube ad and displays the video's title instead of sponsor metadata")
         model.settings.blockAds = false
@@ -735,8 +1013,38 @@ enum NativeChromiumCheck {
         _ = try await page.evaluate("playingAd=true")
         try await Task.sleep(for: .milliseconds(1400))
         try await expect("skips===0 && wrong===0", "Turning skipping off leaves the playing ad and its links untouched")
+        try await expect("!(\(playlist))", "Disabling filtering leaves in-page playlist responses intact")
+        try await page.navigate("https://www.youtube.com/watch?v=disabled")
+        try await expect("firstPlayer.id==='disabled' && firstPlayer.ads===3 && firstPlayer.intact",
+            "Disabling skipping preserves the next page's original ad configuration")
+        _ = try await page.evaluate("playingAd=true")
         model.settings.blockAds = true
         try await expect("skips>0 && wrong===0", "The native renderer clicks the available Skip button after it is enabled")
+        _ = try await page.evaluate("""
+            const player = document.querySelector('#movie_player'), clip = player.querySelector('video');
+            player.querySelector('button.ytp-skip-ad-button-modern').remove();
+            player.getPlayerResponse = () => ({videoDetails:{videoId:'disabled', lengthSeconds:'262'}});
+            window.clipTime = 0; window.clipLength = 197;
+            Object.defineProperties(clip, {
+              duration:{get:()=>clipLength}, currentTime:{get:()=>clipTime, set:t=>clipTime=t},
+              seekable:{get:()=>({length:1,end:()=>clipLength})}
+            });
+            clip.dispatchEvent(new Event('playing')); true
+            """)
+        try await expect("clip.muted && clipTime===197", "A playing ad without a skip button is silenced and finished on its own timeline")
+        _ = try await page.evaluate("clipLength=262.5; clipTime=1; clip.dispatchEvent(new Event('playing')); true")
+        try await Task.sleep(for: .milliseconds(350))
+        try await expect("clipTime===1", "A lingering ad class cannot seek the actual recording")
+        _ = try await page.evaluate("player.classList.remove('ad-showing'); true")
+        try await expect("!clip.muted && clipTime===1", "The recording regains sound and keeps its position after an ad")
+        for id in ["second", "third"] {
+            try await page.navigate("https://www.youtube.com/watch?v=" + id)
+            try await expect("firstPlayer.id==='\(id)' && firstPlayer.ads===0 && firstPlayer.intact",
+                "Queued YouTube recording \(id) filters placements before player startup")
+        }
+        try await page.navigate("https://fixture.invalid/watch?v=other")
+        try await expect("firstPlayer.id==='other' && firstPlayer.ads===3 && firstPlayer.intact",
+            "Another site's player data stays untouched")
         return checks
     }
 

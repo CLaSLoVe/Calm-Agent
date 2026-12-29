@@ -8,6 +8,7 @@ struct LocalDataSettingsView: View {
     @State private var pendingClear: LocalDataKind?
     @State private var clearing: LocalDataKind?
     @State private var notice = ""
+    @State private var exportJob: Task<Void, Never>?
     @State private var reviewingMemory = false
     @State private var resetPredictions = false
 
@@ -87,21 +88,30 @@ struct LocalDataSettingsView: View {
                         }
                         Divider().opacity(0.35).padding(.leading,40)
                         Button {
-                            do {
-                                let folder = try AgentMemoryReset.desktop.userContent(model)
-                                if !NSWorkspace.shared.open(folder) { notice = "Could not open the folder." }
-                            } catch { notice = error.localizedDescription }
+                            guard exportJob == nil, !model.exportingContent else { return }
+                            exportJob = Task { @MainActor in
+                                defer { exportJob = nil }
+                                do {
+                                    let folder = try await AgentMemoryReset.desktop.userContent(model)
+                                    guard !Task.isCancelled, !model.operationPrompts.isClosing,
+                                          model.settingsWindow?.isVisible == true else { return }
+                                    if !NSWorkspace.shared.open(folder) { notice = "Could not open the folder." }
+                                } catch is CancellationError {
+                                } catch { notice = error.localizedDescription }
+                            }
                         } label: {
                             HStack(spacing:12) {
                                 Image(systemName:"folder").font(.system(size:16)).frame(width:28).foregroundStyle(.secondary)
                                 Text(language.text("生成文件与附件","Generated files and attachments")).font(.system(size:12,weight:.medium))
                                 Spacer()
                                 HStack(spacing:5) {
-                                    Text(language.text("在 Finder 中显示","Reveal in Finder"))
+                                    Text(model.exportingContent ? language.text("正在整理…","Preparing…") : language.text("在 Finder 中显示","Reveal in Finder"))
                                     Image(systemName:"arrow.up.right").font(.system(size:9,weight:.semibold))
                                 }.font(.system(size:11,weight:.medium)).foregroundStyle(ink)
                             }.padding(.vertical,13).contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityIdentifier("reveal-agent-files")
+                            .disabled(clearing != nil || model.exportingContent)
+                            .onDisappear { exportJob?.cancel() }
                     }
                 }
             }
@@ -227,7 +237,7 @@ struct LocalDataSettingsView: View {
 
     private func refreshSizes() async {
         let records: [WKWebsiteDataRecord] = await withCheckedContinuation { continuation in
-            model.browser.webView.configuration.websiteDataStore.fetchDataRecords(
+            model.browser.siteData.fetchDataRecords(
                 ofTypes: [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache]
             ) { continuation.resume(returning: $0) }
         }
@@ -357,22 +367,104 @@ struct PrivacyNotice: View {
 
 struct DailyPermissionSetup: View {
     @ObservedObject var model: AppModel
+    var requiresKey = false
     let finish: () -> Void
     @Environment(\.colorScheme) private var systemScheme
     @State private var configured = false
+    @State private var apiKey = ""
+    @State private var keyError: String?
+    @State private var verification: Task<Void, Never>?
+    @FocusState private var editingKey: Bool
 
     private func label(_ zh: String, _ en: String) -> String {
         model.settings.commandBarLanguage.text(zh, en)
     }
 
+    private var pendingKey: String { apiKey.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canContinue: Bool { !requiresKey || model.hasVerifiedModelKey }
+    private var retrySavedKey: Bool {
+        pendingKey.isEmpty && !model.settings.needsDefaultModel &&
+            model.modelKeyIssue != .missing && model.modelKeyIssue != .authentication
+    }
+
+    private func verifyKey() {
+        guard verification == nil, !canContinue, !pendingKey.isEmpty || retrySavedKey else { return }
+        let draft = model.settings.modelSettingsDraft
+        guard draft.modelProvider == .gpt else { model.openModelSettings(); return }
+        let edits = pendingKey.isEmpty ? [:] : [draft.mainConnection.keyAccount: pendingKey]
+        keyError = nil
+        verification = Task {
+            defer { verification = nil }
+            do {
+                try await model.verifyAndSaveModelSettings(draft, edits: edits)
+                apiKey = ""
+                editingKey = false
+            } catch {
+                guard !Task.isCancelled else { return }
+                keyError = error.localizedDescription
+                editingKey = true
+            }
+        }
+    }
+
+    private func finishSetup() {
+        guard canContinue else { return }
+        finish()
+    }
+
+    private var keyStatus: String {
+        if let keyError { return keyError }
+        if pendingKey.isEmpty, let issue = model.modelKeyIssue { return issue.localizedDescription }
+        return label("验证后才能使用", "Required to continue")
+    }
+
+    private var keySetup: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text("OpenAI API Key").font(.system(size: 16, weight: .semibold, design: .rounded))
+                Spacer()
+                if model.hasVerifiedModelKey {
+                    Label(label("已验证", "Verified"), systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 13, weight: .medium)).foregroundStyle(.tint)
+                        .accessibilityIdentifier("setup-key-verified")
+                } else if verification == nil {
+                    Text(keyStatus).font(.system(size: 12)).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("setup-key-status")
+                }
+            }
+            if !model.hasVerifiedModelKey {
+                HStack(spacing: 10) {
+                    SecureField(retrySavedKey ? label("输入新密钥或重试已存密钥", "Enter a new key or retry saved key") :
+                                label("粘贴 API Key", "Paste your API key"), text: $apiKey)
+                        .textFieldStyle(.plain).font(.system(size: 13)).padding(.horizontal, 12).frame(height: 34)
+                        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.tint.opacity(editingKey ? 0.7 : 0.18)))
+                        .focused($editingKey)
+                        .accessibilityLabel("OpenAI API Key").accessibilityIdentifier("setup-api-key")
+                        .onChange(of: apiKey) { _, _ in keyError = nil }
+                        .onSubmit { verifyKey() }
+                    Button(action: verifyKey) {
+                        Text(verification != nil ? label("验证中…", "Verifying…") :
+                            retrySavedKey ? label("重试", "Retry") : label("验证并保存", "Verify & save"))
+                            .frame(minWidth: 82)
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.large)
+                    .disabled(pendingKey.isEmpty && !retrySavedKey)
+                    .accessibilityIdentifier("setup-save-key")
+                }.disabled(verification != nil)
+            }
+        }
+    }
+
     var body: some View {
         let scheme = model.settings.appearance.scheme ?? systemScheme
         let catalog = model.featureCatalog
-        VStack(alignment: .leading, spacing: 12) {
-            Text(label("设置 Ferrila", "Set up Ferrila"))
+        VStack(alignment: .leading, spacing: 10) {
+            Text(label("设置 ", "Set up ") + FerrilaEdition.name)
                 .font(.system(size: 21, weight: .semibold, design: .rounded))
+            if requiresKey { keySetup.padding(.bottom, 4) }
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
                     CapsulePreferences(model: model)
                     Divider()
                     Text(label("日常权限", "Everyday permissions"))
@@ -385,21 +477,26 @@ struct DailyPermissionSetup: View {
                 if configured { Task { await model.refreshSystemPermissions() } }
             }
             Divider()
-            Text(label("macOS 会分别确认所需权限。授权长期有效，可在设置中撤销。Computer Use（实验性）单独开启，接管前仍会询问。",
-                       "macOS asks for each permission. Change access anytime in Settings. Computer Use is separate and always asks before taking control."))
-                .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if !configured {
+                Text(label("macOS 会分别确认所需权限。授权长期有效，可在设置中撤销。Computer Use（实验性）单独开启，接管前仍会询问。",
+                           "macOS asks for each permission. Change access anytime in Settings. Computer Use is separate and always asks before taking control."))
+                    .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             HStack(spacing: 16) {
                 Spacer()
                 if configured {
-                    Button(label("完成", "Done"), action: finish).buttonStyle(.borderedProminent)
+                    Button(label("完成", "Done"),
+                           action: finishSetup).buttonStyle(.borderedProminent)
                         .accessibilityIdentifier("finish-daily-permissions")
                 } else if model.configuringPermissions {
                     ProgressView().controlSize(.small)
                     Text(label("正在配置…", "Setting up…"))
                 } else {
-                    Button(label("稍后设置", "Not now"), action: finish)
+                    Button(label("稍后设置权限", "Skip permissions"),
+                           action: finishSetup)
                         .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityIdentifier("skip-daily-permissions")
                     Button(label("启用日常权限", "Enable everyday permissions")) {
+                        guard canContinue else { return }
                         Task {
                             await catalog.configureEveryday(in: model)
                             configured = true
@@ -407,7 +504,7 @@ struct DailyPermissionSetup: View {
                     }
                     .buttonStyle(.borderedProminent).accessibilityIdentifier("enable-daily-permissions")
                 }
-            }.controlSize(.large).frame(height: 36)
+            }.controlSize(.large).frame(height: 36).disabled(!canContinue)
                 .animation(CalmMotion.animation(reduced: model.motionReduced), value: configured)
                 .animation(CalmMotion.animation(reduced: model.motionReduced), value: model.configuringPermissions)
         }
@@ -417,6 +514,13 @@ struct DailyPermissionSetup: View {
         .environment(\.calmReducedMotion, model.motionReduced)
         .environment(\.colorScheme, scheme)
         .preferredColorScheme(model.settings.appearance.scheme)
-        .onAppear { model.markPermissionsReviewed() }
+        .onAppear {
+            model.markPermissionsReviewed()
+            editingKey = requiresKey && !model.hasVerifiedModelKey
+        }
+        .onDisappear {
+            verification?.cancel()
+            apiKey = ""
+        }
     }
 }

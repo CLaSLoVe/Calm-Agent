@@ -78,6 +78,7 @@ enum LocalCardRevisionCheck {
     }
 
     static func run(verify: (Bool, String) throws -> Void) async throws {
+        try await CommandRevisionCheck.run(verify:verify)
         try await selectedApp(verify:verify)
         let suite = FreshExperiment.newSuite()
         let defaults = UserDefaults(suiteName: suite)!
@@ -104,6 +105,33 @@ enum LocalCardRevisionCheck {
         guard let key = model.work.view(id)?.selected else { throw PipelineFailure.execution }
         let count = model.work.snapshot.artifacts.count
         let originalRevision = model.work.artifact(key)!.revision
+        do {
+            guard let full = AgentToolRegistry.definitions.first(where: {
+                ($0["function"] as? [String:Any])?["name"] as? String == "present_ui"
+            }) else { throw PipelineFailure.execution }
+            func editFields(_ tool:[String:Any]) throws -> [String:Any] {
+                guard let function = tool["function"] as? [String:Any],
+                      let parameters = function["parameters"] as? [String:Any],
+                      let properties = parameters["properties"] as? [String:Any],
+                      properties["state"] != nil,
+                      let edit = properties["appEdit"] as? [String:Any],
+                      let fields = edit["properties"] as? [String:Any] else { throw PipelineFailure.execution }
+                return fields
+            }
+            let fresh = try editFields(AgentToolRegistry.editMenu(full, interactions:[]))
+            let interactive = try editFields(AgentToolRegistry.editMenu(full, interactions:["adjust"]))
+            let repair = try editFields(full)
+            try verify(fresh["base"] == nil && interactive["base"] == nil && fresh["edits"] != nil &&
+                       interactive["checks"] != nil && repair["base"] != nil,
+                       "Published edits can declare new saved keys and verify interactions without referring to a nonexistent draft")
+            let binding = DeliveryGoal.Binding(artifact:key,revision:originalRevision)
+            let invalid = DeliveryGoal(result:"Update units",evidence:.effect,target:"t0",operation:"multiply units by three")
+            let valid = DeliveryGoal(result:"Apply units",evidence:.effect,target:"t0",operation:"apply")
+            let allowed = try valid.bound(in:model.work) { _ in binding }
+            try verify(allowed.binding == binding && (try? invalid.bound(in:model.work) { _ in binding }) == nil &&
+                       model.work.artifact(key)?.revision == originalRevision,
+                       "Reject a descriptive operation before locking a project effect while retaining real actions")
+        }
         let run = RequestRun(model: model, submission: GoalSubmission(request: "Change the calculation", history: []))
         run.context = TaskRequestContext(input: "Change the calculation", receivedAt: .now, startPolicy: .interfaceFirst,
             submittedTaskID: id, owner: .workspace(id))

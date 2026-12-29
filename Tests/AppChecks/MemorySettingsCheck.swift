@@ -155,8 +155,8 @@ enum MemorySettingsCheck {
         defaults.set(try JSONEncoder().encode([first]),forKey:"sideTasks.v1")
         defaults.set(try JSONSerialization.data(withJSONObject:["artifacts":[first.id.uuidString,["title":"Retain result","values":["output":"42"]]],"goals":["private goal"]]),forKey:"work.v1")
         try reset.request()
-        let lock = try reset.acquire(exclusive:false,wait:false)
-        let writerLock = try? reset.acquire(exclusive:true,wait:false)
+        let lock = try reset.acquire(exclusive:false)
+        let writerLock = try? reset.acquire(exclusive:true)
         close(lock)
         if let writerLock { close(writerLock) }
         try require(writerLock == nil,"A live profile prevents destructive cleanup")
@@ -175,7 +175,7 @@ enum MemorySettingsCheck {
                     defaults.object(forKey:"work.recovery.unreadable.sample") == nil,
                     "Restart sees no prior routing targets, recoverable work, learned designs or facts, and preserves bundled presets")
         let archived = try fm.contentsOfDirectory(at:reset.retainedFiles,includingPropertiesForKeys:nil)[0]
-        let shown = try reset.userContent(reopenedClean)
+        let shown = try await reset.userContent(reopenedClean)
         let retained = shown.appendingPathComponent("Retained Files")
         try require(try Data(contentsOf:retained.appendingPathComponent("original.bin")) == data &&
             Data(contentsOf:retained.appendingPathComponent("input.bin")) == data &&

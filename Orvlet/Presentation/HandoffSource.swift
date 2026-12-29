@@ -10,7 +10,8 @@ final class HandoffSource: NSObject, ObservableObject, WKNavigationDelegate, WKU
     let taskID: UUID
     let destination: URL
     let document: String?
-    let webView: WKWebView?
+    @Published private(set) var webView: WKWebView?
+    private var preparation: Task<Void, Never>?
     let systemBrowser: BrowserController?
     let isBrowserManager: Bool
     @Published var failed = false
@@ -27,22 +28,15 @@ final class HandoffSource: NSObject, ObservableObject, WKNavigationDelegate, WKU
         }
         if destination.isFileURL {
             document = try String(contentsOf: destination, encoding: .utf8)
-            webView = nil
             systemBrowser = nil
         } else if model.settings.browserEngine == .systemBrowser || model.usesNativeBrowser {
             if !browserManager { _ = try PublicDataClient.url(destination.absoluteString) }
             document = nil
-            webView = nil
             systemBrowser = BrowserController(model: model)
         } else {
             _ = try PublicDataClient.url(destination.absoluteString)
             document = nil
             systemBrowser = nil
-            let config = WKWebViewConfiguration.orvletSiteBrowser()
-            if #available(macOS 15.4, *) { model.extensions.configure(config) }
-            config.mediaTypesRequiringUserActionForPlayback = .all
-            AdBlocker.installHelper(in: config.userContentController, enabled: model.settings.blockAds)
-            webView = WKWebView(frame: .zero, configuration: config)
         }
         super.init()
         if let systemBrowser {
@@ -51,16 +45,32 @@ final class HandoffSource: NSObject, ObservableObject, WKNavigationDelegate, WKU
                 do { try await self?.loadSystemPage() }
                 catch { self?.failed = true }
             }
+        } else if document == nil {
+            if WebRenderer.shared.ready { openPage() }
+            else {
+                preparation = Task { [weak self, weak model] in
+                    try? await WebRenderer.shared.wait()
+                    guard !Task.isCancelled, model != nil else { return }
+                    self?.openPage()
+                }
+            }
         }
-        if let webView {
-            if #available(macOS 15.4, *) { model.extensions.register(webView) }
-            windowPlayer.web = webView
-            webView.configuration.userContentController.add(windowPlayer, contentWorld: .defaultClient, name: "orvletWindowPlayer")
-            webView.navigationDelegate = self
-            webView.uiDelegate = self
-            webView.allowsBackForwardNavigationGestures = true
-            webView.load(URLRequest(url: destination))
-        }
+    }
+
+    private func openPage() {
+        let config = WKWebViewConfiguration.orvletSiteBrowser()
+        if #available(macOS 15.4, *) { model.extensions.configure(config) }
+        config.mediaTypesRequiringUserActionForPlayback = .all
+        AdBlocker.installHelper(in: config.userContentController, enabled: model.settings.blockAds)
+        let webView = WKWebView(frame: .zero, configuration: config)
+        if #available(macOS 15.4, *) { model.extensions.register(webView) }
+        windowPlayer.web = webView
+        webView.configuration.userContentController.add(windowPlayer, contentWorld: .defaultClient, name: "orvletWindowPlayer")
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.allowsBackForwardNavigationGestures = true
+        self.webView = webView
+        webView.load(URLRequest(url: destination))
     }
 
     func loadSystemPage() async throws {
@@ -73,6 +83,8 @@ final class HandoffSource: NSObject, ObservableObject, WKNavigationDelegate, WKU
     }
 
     func close() {
+        preparation?.cancel()
+        preparation = nil
         windowPlayer.changed(false)
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "orvletWindowPlayer", contentWorld: .defaultClient)
         systemBrowser?.dispose()
@@ -137,6 +149,6 @@ struct HandoffSourceView: View {
             } else {
                 WebSurface(webView: web)
             }
-        }
+        } else { ProgressView().controlSize(.small) }
     }
 }

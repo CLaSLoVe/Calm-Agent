@@ -45,12 +45,22 @@
             let suite = settingsOnly ? "settings-motion" : libraryOnly ? "library" : windowsOnly ? "card-windows" : cardsOnly ? "card-contracts" : timersOnly ? "timer-cadence" : coreOnly ? "core" : (remindersOnly ? "card-reminders" : "state-machine")
             let connectionSuite = ["card-connections", "card-connections-live"].first { CommandLine.arguments.contains("--\($0)-only") }
             let webkitOnly = CommandLine.arguments.contains("--webkit-session-only")
-            let reportName = webkitOnly ? "webkit-session" : connectionSuite ?? suite
+            let traceLabOnly = CommandLine.arguments.contains("--tracelab-only")
+            let reportName = traceLabOnly ? "tracelab" : webkitOnly ? "webkit-session" : connectionSuite ?? suite
             let report = URL(fileURLWithPath: "/tmp/orvlet-\(reportName)-checks.json")
             do {
                 try require(
                     NSApplication.shared.windows.allSatisfy { !$0.isVisible },
                     "Background checks start before any app window is created", &checks)
+                if traceLabOnly {
+                    #if FERRILA_TRACELAB
+                    try await TraceLabCheck.run { try require($0, $1, &checks) }
+                    try JSONSerialization.data(withJSONObject: ["ok": true, "checks": checks]).write(to: report)
+                    exit(0)
+                    #else
+                    throw AppError.message("This check needs the experimental build.")
+                    #endif
+                }
                 if webkitOnly {
                     try await WebKitSessionCheck.run(&checks)
                     try JSONSerialization.data(withJSONObject: ["ok": true, "checks": checks]).write(to: report)
@@ -63,6 +73,8 @@
                 }
                 if settingsOnly {
                     var failures = [String]()
+                    do { checks += try await ModelSetupCheck.run() }
+                    catch { failures.append(error.localizedDescription) }
                     do { checks += try await SettingsUsageCheck.run() }
                     catch { failures.append(error.localizedDescription) }
                     do { checks += try await EdgeStripCheck.run() }
@@ -146,6 +158,9 @@
                     exit(0)
                 }
                 if !remindersOnly {
+                    try await ResponsivenessCheck.run(&checks)
+                    checks += try await CommandIntakeCheck.run()
+                    checks += try await CardGestureCheck.run()
                     checks += try await EdgeStripCheck.run(activeWindowsOnly: true)
                     try await LocalProgramCheck.vectorDelivery(&checks)
                     checks += try await ProjectBoundaryCheck.composition()
@@ -1003,7 +1018,7 @@
             try require(
                 host.pending == nil && host.entries.isEmpty, "Cancelling import leaves no installed extension", &checks)
             try await host.prepareImport(source)
-            try host.approveImport()
+            try await host.approveImport()
             let id = host.entries[0].id
             try require(
                 host.contexts[id]?.isLoaded == true, "Approved extension loads through WebKit's native runtime", &checks
@@ -1080,7 +1095,7 @@
             try require(rejected, "Imported folders reject symbolic links", &checks)
             try FileManager.default.removeItem(at: source.appendingPathComponent("link.js"))
             try await host.prepareImport(source)
-            try host.approveImport()
+            try await host.approveImport()
             let zip = base.appendingPathComponent("fixture.zip")
             let archive = Process()
             archive.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
@@ -1089,7 +1104,7 @@
             archive.waitUntilExit()
             guard archive.terminationStatus == 0 else { throw AppError.message("Could not create ZIP fixture") }
             try await host.prepareImport(zip)
-            try host.approveImport()
+            try await host.approveImport()
             let zipID = host.entries.last!.id
             try require(
                 host.entries.last?.archive == true && host.contexts[zipID]?.isLoaded == true,
@@ -1108,7 +1123,7 @@
             // Render at the production settings width without taking desktop focus.
             for dark in [false, true] {
                 let view = NSHostingView(
-                    rootView: BrowserExtensionSettings(host: host, web: web)
+                    rootView: BrowserExtensionSettings(host: host) { web }
                         .controlSize(.small).tint(AppSettings().theme.color)
                         .padding(20).frame(width: 470)
                         .background(

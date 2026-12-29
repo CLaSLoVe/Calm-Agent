@@ -66,6 +66,7 @@ struct WorkArtifact: Codable, Identifiable {
     var cardConnection: CardConnection?
     var cardHistory: [CardTurn]?
     var contextTurnCount: Int?
+    var contextConnection: String?
     var displayHistory: [CardTurn]? {
         definition.actions.first(where: { $0.workflow != nil })?.workflow?.history == true ? cardHistory : nil
     }
@@ -76,20 +77,31 @@ struct WorkArtifact: Codable, Identifiable {
         return Array(turns.suffix(count))
     }
 
+    @MainActor func workflowContext(for settings: AppSettings) -> [CardTurn] {
+        if let contextConnection {
+            guard contextConnection == settings.cardContextID else { return [] }
+        } else if let cardConnection, !cardConnection.matches(settings, owner: id) {
+            return []
+        }
+        return workflowContext
+    }
+
     mutating func inheritHistory(from prior: WorkArtifact) {
         if id == prior.id {
             cardModel = prior.cardModel
             cardConnection = prior.cardConnection
         }
         cardHistory = prior.cardHistory
+        contextConnection = prior.contextConnection
         let current = definition.actions.compactMap(\.workflow).first
         let old = prior.definition.actions.compactMap(\.workflow).first
         contextTurnCount = current?.sharesModelContext(with: old) == true ? prior.contextTurnCount : 0
     }
 
-    @MainActor mutating func recordTurn(_ workflow: ProjectProgram, input: String, output: String) {
+    @MainActor mutating func recordTurn(_ workflow: ProjectProgram, input: String, output: String, settings: AppSettings) {
         guard let turns = workflow.appendingTurn(to: cardHistory ?? [], input: input, output: output) else { return }
-        contextTurnCount = min(turns.count, workflowContext.count + 1)
+        contextTurnCount = min(turns.count, workflowContext(for: settings).count + 1)
+        contextConnection = settings.cardContextID
         cardHistory = turns
     }
     var outputPredatesWorkflow: Bool?
@@ -456,7 +468,7 @@ final class WorkRepository {
         do {
             let result = try change()
             try persist()
-            if publishing { ToolExecutionScope.current?.edit?.published(from: previous, to: snapshot) }
+            if publishing { ToolExecutionScope.current?.edit?.published(from: previous, to: snapshot, in: self) }
             return result
         } catch {
             snapshot = previous
@@ -958,11 +970,15 @@ final class WorkRepository {
     }
 
     // Only saveAppChanges extends this uninterrupted range. A program or host write breaks it.
+    func onlyAppSaves(_ id: UUID, from expected: Int, through revision: Int) -> Bool {
+        guard expected < revision, let edits = appEditRevisions[id], edits.upperBound == revision else { return false }
+        return edits.contains(expected)
+    }
+
     func completionRevision(for id: UUID, since expected: Int) -> Int? {
         guard let current = artifact(id) else { return nil }
         if current.revision == expected { return expected }
-        guard let edits = appEditRevisions[id], edits.upperBound == current.revision,
-              edits.contains(expected) else { return nil }
+        guard onlyAppSaves(id, from: expected, through: current.revision) else { return nil }
         return current.revision
     }
 

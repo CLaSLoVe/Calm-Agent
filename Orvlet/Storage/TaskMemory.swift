@@ -197,7 +197,7 @@ extension AppModel {
             if taskMemoryCompressor != nil { return true }
             guard preferences === UserDefaults.standard, !MemoryDatabase.runsChecks else { return false }
         #endif
-        return settings.main.isConfigured
+        return hasVerifiedModelKey && settings.main.isConfigured
     }
 
     func scheduleTaskMemory(_ id: UUID, idle: Bool = false) {

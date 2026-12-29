@@ -39,6 +39,7 @@ extension AppModel {
     }
 
     func showCommandFailure(_ reason: String, submitted: UUID? = nil) {
+        RequestTrace.current?.fail(text: reason)
         let original = command.isEmpty ? submitted.flatMap { id in messages.first { $0.id == id }?.text } ?? "" : command
         command = ""
         dialogue = .notice(reason, submitted: submitted)
@@ -60,7 +61,7 @@ extension AppModel {
     }
 
     var canSuggestCommands: Bool {
-        retryHint == nil && commandPanelVisible && dialogue == nil && conversationTaskID == nil
+        hasVerifiedModelKey && retryHint == nil && commandPanelVisible && dialogue == nil && conversationTaskID == nil
             && !conversationHistoryVisible && !composerMarked && !voiceInput.active && selectionConsent == nil
     }
 

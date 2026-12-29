@@ -271,14 +271,25 @@ extension AppModel {
         guard !ids.isEmpty, permitsCardDeletion(ids) else { return }
         cancelQueuedRequests { ids.contains($0.taskID) }
         pendingRoutingRequests.removeAll { ids.contains($0.taskID) }
-        while let run = commandRuns.first(where: { run in
+        func ownsTarget(_ run: RequestRun) -> Bool {
             run !== RequestRun.current && run.job != nil && (ids.contains(where: run.owns)
                 || (run.context?.owner == nil && run.conversationReference.map(ids.contains) == true))
-        }), let job = run.job {
-            RequestRun.$current.withValue(run) { cancel() }
-            await job.value
         }
-        guard permitsCardDeletion(ids) else { return }
+        // Stop the original owners once. A retained completed task used to
+        // satisfy the same loop forever. Never cancel a newly arrived owner.
+        let owners = commandRuns.filter(ownsTarget)
+        let jobs = owners.compactMap(\.job)
+        for run in owners {
+            RequestRun.$current.withValue(run) { cancel() }
+        }
+        if !jobs.isEmpty {
+            do {
+                try await DecisionLimit.run(seconds: 3) {
+                    for job in jobs { await job.value }
+                }
+            } catch { return }
+        }
+        guard !Task.isCancelled, !commandRuns.contains(where: ownsTarget), permitsCardDeletion(ids) else { return }
         let records = trashRecords(for: ids)
         guard !records.isEmpty else { return }
         finishHistoryDeletion(Set(records.map(\.id)), recycling: records)
@@ -353,10 +364,11 @@ extension AppModel {
         }
     }
     @discardableResult
-    func appendMessage(_ text: String, isUser: Bool, taskID: UUID? = nil, requestID: UUID? = nil, verifiedMemoryResult: Bool = false, excludedFromRecall: Bool = false, commandApplication: String? = nil, references: [DocumentReference]? = nil, receipt: GoalReceipt? = nil, replyChoices: [DialogueChoice]? = nil) -> UUID {
+    func appendMessage(_ text: String, isUser: Bool, taskID: UUID? = nil, requestID: UUID? = nil, verifiedMemoryResult: Bool = false, excludedFromRecall: Bool = false, commandApplication: String? = nil, references: [DocumentReference]? = nil, receipt: GoalReceipt? = nil, replyChoices: [DialogueChoice]? = nil, projectChoices: [Int: ProjectChoice]? = nil) -> UUID {
         var message = ChatMessage(taskID: taskID ?? UUID(), requestID: requestID, text: text, isUser: isUser)
         message.receipt = receipt
         message.replyChoices = replyChoices
+        message.projectChoices = projectChoices
         message.excludedFromRecall = excludedFromRecall ? true : nil
         message.references = references?.isEmpty == false ? references : nil
         message.commandApplication = commandApplication
@@ -400,8 +412,10 @@ extension AppModel {
         scheduleTaskMemory(id)
         return await recalledTaskConversation(id, query: activeRequest?.input ?? "", excluding: activeRequest?.id, includeOriginal: includeOriginal)
     }
-    func submitTaskRequest(_ text: String, taskID: UUID, messageID: UUID? = nil, prepared: PreparedRequest? = nil, sourceMaterial: SubmittedMaterial? = nil, goal:GoalSubmission? = nil) {
+    func submitTaskRequest(_ text: String, taskID: UUID, messageID: UUID? = nil, prepared: PreparedRequest? = nil,
+                           sourceMaterial: SubmittedMaterial? = nil, goal:GoalSubmission? = nil, initialCall:ModelProposal? = nil) {
         func reject(_ reason: String) {
+            RequestTrace.current?.fail()
             deliverReply(reason, kind: .failure, taskID: taskID)
             if let messageID { finishCommandDelivery(messageID, failure: reason) }
         }
@@ -422,7 +436,7 @@ extension AppModel {
                 edit = binding.artifact
             }
             if owner.stopping || owner.codexWorkspaceID != nil || edit != nil {
-                queuedTaskRequests.append(TaskUserRequest(taskID: taskID, text: text, messageID: messageID, prepared: prepared, sourceMaterial: sourceMaterial, goal:goal, queuedEdit:edit))
+                queuedTaskRequests.append(TaskUserRequest(taskID: taskID, text: text, messageID: messageID, prepared: prepared, sourceMaterial: sourceMaterial, goal:goal, queuedEdit:edit, trace:RequestTrace.current?.handoff()))
             } else {
                 RequestRun.$current.withValue(owner) {
                     if let request = activeRequest {
@@ -435,6 +449,10 @@ extension AppModel {
                             if let messageID { activeRequest?.messageID = messageID }
                             owner.sourceMaterial = sourceMaterial
                             owner.activityTitle = submission?.text ?? text
+                            if let trace = RequestTrace.current, trace !== owner.trace {
+                                owner.trace?.fail()
+                                owner.trace = trace.handoff()
+                            }
                             agent.steer(text, prepared: prepared)
                         } catch { reject(error.localizedDescription) }
                     } else {
@@ -444,7 +462,8 @@ extension AppModel {
             }
             return
         }
-        startCommand(text, taskID: taskID, receivedAt: Date(), messageID: messageID, prepared: prepared, sourceMaterial: sourceMaterial, submission:goal)
+        startCommand(text, taskID: taskID, receivedAt: Date(), messageID: messageID, prepared: prepared,
+                     sourceMaterial: sourceMaterial, submission:goal, initialCall:initialCall)
     }
 }
 

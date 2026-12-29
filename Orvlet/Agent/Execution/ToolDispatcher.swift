@@ -80,13 +80,13 @@ extension AgentController {
         let resolved = try HostOperation.resolve(action.tool,arguments:arguments,agent:self)
         let mutation = resolved.writes
         let identity = resolved.identity(action.readback?.original ?? arguments,gestureID:action.gestureID)
-        // A patch of the explicitly bound version has an unambiguous delivery index.
-        // A preview, independent write or intermediate read has no such binding.
+        // A revision of the explicitly bound version has one delivery index.
+        // Keep it through verification, including when restoring an earlier
+        // program. verifyDestination below checks the actual object and version.
         let single = ledger.deliveries.count == 1 ? ledger.deliveries.first : nil
         let boundEdit = action.tool == .presentUi && mutation && arguments["preview"] as? Bool != true &&
-            (arguments["patch"] as? Bool == true || arguments["appEdit"] != nil) &&
-            single?.evidence == .project && single?.operation == nil && single?.binding != nil &&
-            single?.binding?.artifact == presentationDestination().flatMap { model.work.view($0)?.selected }
+            (arguments["patch"] as? Bool == true || arguments["appEdit"] != nil || arguments["restorePrevious"] as? Bool == true) &&
+            single?.evidence == .project && single?.operation == nil && single?.binding != nil
         let implicit = !nested && single != nil && ledger.fulfilled.isEmpty &&
             (boundEdit || (action.tool.declaresCompletion(arguments) && (mutation || (single?.binding == nil && single?.operation == nil))))
         // A plain final message is converted to finish(answer). Bind it only

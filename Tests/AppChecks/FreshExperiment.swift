@@ -10,15 +10,21 @@ struct FreshExperiment {
     let suite: String
     let model: AppModel
 
-    init() {
+    init(operationPrompts: OperationPrompts? = nil) {
         let name = Self.newSuite()
         suite = name
         let defaults = UserDefaults(suiteName:name)!
         Diagnostics.storage = defaults
-        model = AppModel(defaults:defaults)
+        model = AppModel(defaults:defaults, operationPrompts: operationPrompts)
         model.isLiveTest = true
         model.persistHistory = false
-        model.settings = AppSettings.load()
+        if CommandLine.arguments.contains("--allow-live-services") {
+            model.settings = AppSettings.load()
+        } else {
+            // Scripted decisions must also reach execution on a clean install.
+            model.settings = AppSettings()
+            model.settings.main = Endpoint(baseURL: "https://example.invalid/v1", model: "fixture")
+        }
         model.settings.messageSound = .silent
         model.predictionEngine.enabled = false
     }

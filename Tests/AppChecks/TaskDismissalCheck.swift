@@ -22,8 +22,12 @@ enum TaskDismissalCheck {
         let focus = try model.startTimer(seconds: 300, title: "Focus")
         let calendar = SideTask(kind: .calendar, title: "Design review")
         model.sideTasks.append(calendar)
+        let focusCheck = BackgroundFocusCheck()
         let panel = ShellPanel(contentRect: NSRect(origin: NSPoint(x: -16000, y: -16000), size: model.fullCompactSize),
                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        if NSApp.activationPolicy() == .prohibited {
+            try check(!panel.canBecomeKey, "Background drags cannot take keyboard focus")
+        }
         let host = NSHostingView(rootView: AnyView(CalmStrip(model: model)))
         panel.contentView = host
         panel.orderBack(nil)
@@ -228,6 +232,79 @@ enum TaskDismissalCheck {
         try await settle()
         try check(row.dragPreviewPanel == nil && model.pendingCardTrash.isEmpty && model.detachedIDs.isEmpty,
                   "Releasing back inside uses the actual release point and cancels trash")
+
+        // A busy card used to reach an application-modal alert after the last
+        // second, leaving its visible Undo inert and disabling even Quit.
+        var player = SideTask(kind: .web, title: "Evening broadcast")
+        player.listening = true
+        player.hasMedia = true
+        player.playing = true
+        model.sideTasks.append(player)
+        model.commitTaskChanges()
+        model.settings.compactTaskLimit = 6
+        let playerID = player.id
+        let timerID = try model.startTimer(seconds: 90, title: "Glaze")
+        guard let anchor = model.timerTool?.id else { throw PipelineFailure.presentation }
+        model.outsideDropHandler(for: anchor)(.trash, .zero)
+        CardCommands(model: model, id: playerID).delete.perform()
+        panel.setContentSize(model.edgeStrip.size)
+        host.rootView = AnyView(EdgeStrip(model: model, layout: model.edgeStrip))
+        try await settle()
+        func pressTrash(_ action: String, _ id: UUID) throws {
+            guard let button = DebugHarness.accessibleElement("capsule-trash-" + action + "-" + id.uuidString, in: host),
+                  button.responds(to: press) else { throw AppError.message("Missing trash control " + action) }
+            _ = button.perform(press)
+        }
+        guard let original = model.pendingCardTrash[playerID], let grouped = model.pendingCardTrash[anchor] else {
+            throw AppError.message("Missing active card confirmation")
+        }
+        try check(grouped.owner == timerID && grouped.title == "Glaze" &&
+                  DebugHarness.accessibleElement("capsule-trash-confirm-" + anchor.uuidString, in: host) != nil,
+                  "A grouped row names the actual timer and immediately offers an explicit decision")
+        try await Task.sleep(for: .milliseconds(3100))
+        try check(NSApp.modalWindow == nil && model.pendingCardTrash[playerID] == original &&
+                  model.pendingCardTrash[anchor] == grouped && model.work.snapshot.trash?[timerID] == nil,
+                  "Two independent approvals outlast Undo without a modal session or an automatic deletion")
+        try await SideScreenCheck.snapshot(panel, path: folder.appendingPathComponent("edge-review.png").path)
+        try pressTrash("undo", playerID)
+        try await settle()
+        try check(model.pendingCardTrash[playerID] == nil && model.sideTasks.contains { $0.id == playerID && $0.playing },
+                  "Cancel still works after three seconds and leaves playback alone")
+        model.timerAction(timerID, action: "toggle")
+        model.confirmCardTrash(anchor, request: grouped)
+        try await settle()
+        try check(model.pendingCardTrash[anchor] == nil && model.timerEntries.contains { $0.id == timerID } &&
+                  model.timerEntries.contains { $0.id == tea }, "A changed timer cannot authorize deletion of its replacement")
+        CardCommands(model: model, id: playerID).delete.perform()
+        model.confirmCardTrash(playerID, request: original)
+        try await settle()
+        guard let current = model.pendingCardTrash[playerID], current.requestID != original.requestID else {
+            throw AppError.message("A stale confirmation acted on the new request")
+        }
+        try pressTrash("confirm", playerID)
+        model.confirmCardTrash(playerID, request: current)
+        try await settle()
+        try check(model.pendingCardTrash.isEmpty && model.trashedTasks.filter { $0.id == playerID }.count == 1 &&
+                  !model.sideTasks.contains { $0.id == playerID } && model.work.snapshot.trash?[calendar.id] == nil,
+                  "A repeated confirmation removes the chosen card once and preserves other tasks")
+        model.restoreLibraryCards([playerID])
+        try check(model.libraryItems.contains { $0.id == playerID && !$0.trashed && !$0.isOpen } &&
+                  !model.sideTasks.contains { $0.id == playerID && $0.playing },
+                  "The original item is recoverable without restarting playback")
+        defaults.set("ask", forKey: OperationReview.modeKey)
+        CardCommands(model: model, id: calendar.id).delete.perform()
+        guard let manual = model.pendingCardTrash[calendar.id], case .confirm(false, _) = manual.phase else {
+            throw AppError.message("Always Ask skipped approval for an idle card")
+        }
+        defaults.set(UUID().uuidString, forKey: OperationReview.epochKey)
+        model.confirmCardTrash(calendar.id, request: manual)
+        try await settle()
+        try check(model.pendingCardTrash.isEmpty && model.visibleTasks.contains { $0.id == calendar.id },
+                  "A changed permission invalidates a pending decision")
+        if NSApp.activationPolicy() == .prohibited {
+            try check(!focusCheck.tookFocus && !panel.isKeyWindow && !NSApp.isActive,
+                      "Dragging, cancelling, deleting and restoring cards leave the foreground app alone")
+        }
         return checks
     }
 

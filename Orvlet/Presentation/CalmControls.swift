@@ -166,23 +166,77 @@ struct TrashUndoLabel: View {
     }
 }
 
-struct TaskTrashUndoButton: View {
+struct TaskTrashControl: View {
     let model: AppModel
     let task: SideTask
-    let countdown: CardTrashCountdown
+    let request: CardTrashRequest
+    var location = "capsule"
     @Environment(\.colorScheme) private var scheme
 
-    private var title: String {
-        task.kind == .timer ? task.timerSubject : task.title
+    private func cancel() {
+        model.undoCardTrash(task.id, countdown: request)
     }
 
+    private var cancelID: String { location + "-trash-undo-" + task.id.uuidString }
+
     var body: some View {
-        let tint = CalmVisualStyle.tint(model.accent, scheme: scheme)
-        Button {
-            model.undoCardTrash(task.id, countdown: countdown)
+        switch request.phase {
+        case .arriving, .undo: undo
+        case .confirm(let interrupts, _): confirmation(interrupts: interrupts)
+        case .moving:
+            Label(model.userText("移入中…", "Moving…"), systemImage: "trash")
+                .font(.system(size: 11, weight: .medium, design: .rounded))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func confirmation(interrupts: Bool) -> some View {
+        let question = interrupts ? model.userText("停止并移入？", "Stop & trash?") : model.userText("移入回收站？", "Trash card?")
+        let action = interrupts ? model.userText("停止并移入回收站", "Stop and Move to Trash") : model.deleteTaskLabel
+        let cancelButton = Button(action: cancel) {
+            Image(systemName: "xmark").foregroundStyle(.secondary).frame(width: 26, height: 28)
+        }
+        .accessibilityIdentifier(cancelID)
+        .accessibilityLabel(model.userText("取消", "Cancel") + " " + request.title)
+        .help(model.userText("取消", "Cancel"))
+        let confirmButton = Button(role: .destructive) {
+            model.confirmCardTrash(task.id, request: request)
         } label: {
+            Image(systemName: "trash").foregroundStyle(.red).frame(width: 26, height: 28)
+        }
+        .accessibilityIdentifier(location + "-trash-confirm-" + task.id.uuidString)
+        .accessibilityLabel(action + " " + request.title)
+        .help(action + " · " + request.title)
+        let subject = VStack(spacing: 1) {
+            Text(verbatim: request.title)
+                .font(.system(size: 9.5, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
+            Text(question).font(.system(size: 10, weight: .semibold, design: .rounded)).minimumScaleFactor(0.9)
+        }
+        .lineLimit(1).frame(maxWidth: .infinity)
+        .help(request.title + "\n" + action)
+        // Bottom-edge tabs can be narrower and taller than a side capsule.
+        return GeometryReader { area in
+            if area.size.width < 112 && area.size.height >= 56 {
+                VStack(spacing: 1) {
+                    subject
+                    HStack(spacing: 12) { cancelButton; confirmButton }
+                }
+                .padding(.horizontal, 3)
+                .frame(maxHeight: .infinity)
+            } else {
+                HStack(spacing: 0) { cancelButton; subject; confirmButton }
+                    .frame(maxHeight: .infinity)
+            }
+        }
+        .font(.system(size: 12, weight: .medium)).buttonStyle(CalmButtonStyle())
+    }
+
+    private var undo: some View {
+        let tint = CalmVisualStyle.tint(model.accent, scheme: scheme)
+        return Button(action: cancel) {
             HStack(spacing: 7) {
-                if let deadline = countdown.deadline {
+                if let deadline = request.deadline {
                     TimelineView(.periodic(from: deadline.addingTimeInterval(-3), by: model.motionReduced ? 1 : 1.0 / 24)) { tick in
                         let remaining = min(3, max(0, deadline.timeIntervalSince(tick.date)))
                         ZStack {
@@ -199,7 +253,7 @@ struct TaskTrashUndoButton: View {
                     Image(systemName: task.symbol).foregroundStyle(tint).frame(width: 22, height: 22)
                 }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(title).lineLimit(1).font(.system(size: 9.5, weight: .medium, design: .rounded))
+                    Text(verbatim: request.title).lineLimit(1).font(.system(size: 9.5, weight: .medium, design: .rounded))
                         .foregroundStyle(.secondary)
                     HStack(spacing: 3) {
                         Image(systemName: "arrow.uturn.backward").font(.system(size: 9, weight: .semibold))
@@ -214,7 +268,8 @@ struct TaskTrashUndoButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(CalmButtonStyle())
-        .accessibilityLabel(model.userText("撤销移入回收站", "Undo Move to Trash") + " " + title)
+        .accessibilityIdentifier(cancelID)
+        .accessibilityLabel(model.userText("撤销移入回收站", "Undo Move to Trash") + " " + request.title)
     }
 }
 
@@ -230,9 +285,8 @@ struct CalmTaskControl: View {
     var body: some View {
         Group {
             if let countdown = model.pendingCardTrash[task.id] {
-                TaskTrashUndoButton(model: model, task: task, countdown: countdown)
+                TaskTrashControl(model: model, task: task, request: countdown)
                     .frame(width: CalmVisualStyle.rowWidth, height: CalmVisualStyle.rowHeight)
-                    .accessibilityIdentifier("capsule-trash-undo-" + task.id.uuidString)
             } else if task.kind == .timer {
                 CalmTimerControl(model: model, task: task)
             } else if let label = task.terminalLabel {
@@ -300,12 +354,14 @@ struct CalmTaskControl: View {
                 // Reserve the usual 52 pt for the name before adding a decorative glyph.
                 let showGlyph = contentWidth >= 52 + 26 || model.taskActivity(task)?.statusSymbol != nil
                 HStack(spacing: 6) {
-                    HTMLCardView(
-                        markup: task.presentation, compact: true, state: task.state,
-                        allowedActions: task.allowedActions,
-                        appearance: model.settings.appearance, accent: model.settings.theme.hex,
-                        reduceMotion: model.motionReduced, compactHasGlyph: showGlyph, action: { _, _ in }
-                    )
+                    WebRendererContent {
+                        HTMLCardView(
+                            markup: task.presentation, compact: true, state: task.state,
+                            allowedActions: task.allowedActions,
+                            appearance: model.settings.appearance, accent: model.settings.theme.hex,
+                            reduceMotion: model.motionReduced, compactHasGlyph: showGlyph, action: { _, _ in }
+                        )
+                    }
                     .frame(width: contentWidth, height: 28)
                     .overlay(alignment: .leading) {
                         if showGlyph {
@@ -339,11 +395,13 @@ struct CalmTaskControl: View {
             } else if task.isMediaTask && !model.externalBrowser {
                 CalmMediaControl(model: model, task: task)
             } else if let markup = task.markup ?? task.plan?.markup, !markup.compactHTML.isEmpty {
-                HTMLCardView(
-                    markup: markup, compact: true, state: task.state, allowedActions: task.allowedActions,
-                    appearance: model.settings.appearance, accent: model.settings.theme.hex,
-                    reduceMotion: model.motionReduced, action: { _, _ in }
-                )
+                WebRendererContent {
+                    HTMLCardView(
+                        markup: markup, compact: true, state: task.state, allowedActions: task.allowedActions,
+                        appearance: model.settings.appearance, accent: model.settings.theme.hex,
+                        reduceMotion: model.motionReduced, action: { _, _ in }
+                    )
+                }
                 .frame(width: 108, height: 28)
                 .overlay(alignment: .leading) { TaskActivityGlyph(model: model, task: task).allowsHitTesting(false) }
                 .overlay {

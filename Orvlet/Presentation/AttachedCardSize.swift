@@ -42,8 +42,27 @@ extension AppModel {
     }
 
     func measureAttachedProject(_ id: UUID, height: CGFloat, viewport: Bool) {
-        guard height.isFinite, selectedTaskID == id, !collapsed, !hasManualCardSize(id) else { return }
+        guard height.isFinite, height > 0, selectedTaskID == id, !collapsed, !hasManualCardSize(id) else { return }
         let fitting = viewport ? max(AttachedCardSize.stage.height, height) : height
+        pendingAttachedFit?.cancel()
+        pendingAttachedFit = nil
+        // Accept the first measurement immediately. A live update may
+        // produce several intermediate layouts before the DOM settles.
+        if let current = measuredProjects[id] {
+            guard abs(current - fitting) > 2 else { return }
+            pendingAttachedFit = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for:.milliseconds(90)) } catch { return }
+                guard let self, !Task.isCancelled, selectedTaskID == id, !collapsed,
+                      !hasManualCardSize(id), measuredProjects[id] == current else { return }
+                pendingAttachedFit = nil
+                applyAttachedHeight(fitting, to:id)
+            }
+            return
+        }
+        applyAttachedHeight(fitting, to:id)
+    }
+
+    private func applyAttachedHeight(_ fitting: CGFloat, to id: UUID) {
         guard measuredProjects[id] != fitting else { return }
         let previous = windowSize
         measuredProjects[id] = fitting
@@ -52,6 +71,7 @@ extension AppModel {
     }
 
     func setAttachedCardSize(_ size: NSSize?, for id: UUID) {
+        if selectedTaskID == id { pendingAttachedFit?.cancel() }
         if attachedCardSizes[id] != size {
             attachedCardSizes[id] = size
             AttachedCardSize.save(attachedCardSizes, in: preferences)

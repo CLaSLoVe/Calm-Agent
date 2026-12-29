@@ -211,7 +211,7 @@ import CryptoKit
             let canRemember = remember && !ProgramAuthority.requiresReview && impact != .sensitive && Self.mode(defaults) == .automatic
             if canRemember { dialog.addButton(withTitle:"Always Allow This Exact Request") }
             record("Awaiting approval",model:model)
-            let answer = dialog.runModal()
+            let answer = try await model.operationPrompts.answer(dialog, until: start + .seconds(90))
             try check()
             if answer == .alertThirdButtonReturn && canRemember {
                 Self.change(defaults,key:scope,value:label)

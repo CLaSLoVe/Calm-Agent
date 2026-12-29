@@ -174,7 +174,7 @@ extension AppModel {
             openTaskConversation(reminder.owner)
             if command.isEmpty, dialogueHint == nil, let prefix { command = prefix }
         case .settings:
-            onSettings?()
+            openModelSettings()
         }
     }
 

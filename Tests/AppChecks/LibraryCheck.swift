@@ -9,6 +9,7 @@ enum LibraryCheck {
         let folder = URL(fileURLWithPath: "/tmp/ferrila-library-check")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         var checks = try await TaskDismissalCheck.commandDrag(in: folder)
+        try await checkPrompts(&checks)
         func check(_ value: Bool, _ name: String) throws {
             try StateMachineCheck.require(value, name, &checks)
         }
@@ -129,8 +130,17 @@ enum LibraryCheck {
         try await Task.sleep(for: .milliseconds(120))
         try check(!model.taskShelfVisible && model.timerEntries.first?.deadline != nil, "All Cards leaves the quick list and preserves running tasks")
         guard let window = model.cardLibraryWindow, let host = window.contentView else { throw AppError.message("No card manager") }
-        window.setFrameOrigin(NSPoint(x: -16000, y: -16000))
-        window.orderBack(nil)
+        // Resizing a titled window can move it onto the nearest display.
+        func showOffscreen(_ size: NSSize? = nil) throws {
+            window.orderOut(nil)
+            if let size { window.setContentSize(size) }
+            window.setFrameOrigin(NSPoint(x: -16000, y: -16000))
+            guard !NSScreen.screens.contains(where: { $0.frame.intersects(window.frame) }) else {
+                throw AppError.message("Could not place the test library offscreen")
+            }
+            window.orderBack(nil)
+        }
+        try showOffscreen()
         func render(_ name: String) async throws {
             try await Task.sleep(for: .milliseconds(350))
             host.layoutSubtreeIfNeeded()
@@ -187,9 +197,9 @@ enum LibraryCheck {
         try await Task.sleep(for:.milliseconds(1050))
         try await render("built-in")
         let gallerySize = host.bounds.size
-        window.setContentSize(NSSize(width: 1440, height: 1060))
+        try showOffscreen(NSSize(width: 1440, height: 1060))
         try await render("built-in-all")
-        window.setContentSize(gallerySize)
+        try showOffscreen(gallerySize)
         host.layoutSubtreeIfNeeded()
         try check(InstalledProject.catalog.contains {
             DebugHarness.accessibleElement("library-card-" + $0.id.uuidString, in: host) != nil
@@ -339,8 +349,7 @@ enum LibraryCheck {
         try await Task.sleep(for: .milliseconds(150))
         try await SideScreenCheck.snapshot(shell, path: folder.appendingPathComponent("capsule-after.png").path)
 
-        window.setContentSize(window.contentMinSize)
-        window.orderBack(nil)
+        try showOffscreen(window.contentMinSize)
         try await Task.sleep(for: .milliseconds(200))
         try check(DebugHarness.accessibleElement("library-empty-trash", in: host) == nil,
                   "Empty Trash stays out of ordinary library sections")
@@ -393,6 +402,53 @@ enum LibraryCheck {
             && DebugHarness.accessibleElement("library-empty-trash", in: host) == nil,
             "An empty Trash has no destructive shortcut and stays empty after reload")
         return checks
+    }
+
+    private static func checkPrompts(_ checks: inout [String]) async throws {
+        var displayed: [NSWindow] = []
+        let prompts = OperationPrompts { displayed.append($0) }
+        defer { prompts.cancelAll() }
+        func prompt(_ title: String) -> NSAlert {
+            let alert = NSAlert()
+            alert.messageText = title
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Allow Once")
+            return alert
+        }
+        func ask(_ alert: NSAlert, for duration: Duration = .seconds(5)) -> Task<NSApplication.ModalResponse?, Never> {
+            Task { try? await prompts.answer(alert, until: .now + duration) }
+        }
+        let first = prompt("Move the selected cards to Trash?")
+        let second = prompt("Share the selected file?")
+        second.addButton(withTitle: "Always Allow This Exact Request")
+        let pending = ask(first)
+        try await GoalProtocolCheck.waitFor { displayed.count == 1 }
+        let queued = ask(second)
+        let expired = await ask(prompt("Expired request"), for: .milliseconds(50)).value
+        try StateMachineCheck.require(expired == nil && displayed == [first.window] && NSApp.modalWindow == nil &&
+            !first.window.isVisible, "A queued approval can expire without surfacing or entering app-modal mode", &checks)
+        first.buttons[1].performClick(nil)
+        let answer = await pending.value
+        try StateMachineCheck.require(answer == .alertSecondButtonReturn && displayed.last === second.window,
+            "Only an explicit press approves, then the next request gets its own controls", &checks)
+        first.buttons[1].performClick(nil)
+        second.buttons[2].performClick(nil)
+        let remembered = await queued.value
+        try StateMachineCheck.require(remembered == .alertThirdButtonReturn && displayed.count == 2,
+            "Previous controls cannot approve a later prompt or change the selected grant", &checks)
+        let cancelled = ask(prompt("Stop waiting"))
+        try await GoalProtocolCheck.waitFor { displayed.count == 3 }
+        cancelled.cancel()
+        let stopped = await cancelled.value
+        let visible = ask(prompt("First"))
+        try await GoalProtocolCheck.waitFor { displayed.count == 4 }
+        let waiting = ask(prompt("Second"))
+        try await Task.sleep(for: .milliseconds(40))
+        prompts.cancelAll()
+        let a = await visible.value, b = await waiting.value
+        try StateMachineCheck.require(stopped == nil && a == nil && b == nil && displayed.count == 4 &&
+            displayed.allSatisfy { !$0.isVisible } && NSApp.modalWindow == nil,
+            "Cancelling a task or quitting denies pending requests without revealing another prompt", &checks)
     }
 }
 #endif

@@ -3,6 +3,251 @@ import SwiftUI
 
 @MainActor
 enum CommandIsolationCheck {
+    private static func activityEffects(verify: (Bool, String) throws -> Void) async throws {
+        try verify(!AppDelegate.canReturnCommandFocus(checking:true,frontmost:21,current:21)
+                   && !AppDelegate.canReturnCommandFocus(checking:false,frontmost:22,current:21)
+                   && !AppDelegate.canReturnCommandFocus(checking:false,frontmost:nil,current:21)
+                   && AppDelegate.canReturnCommandFocus(checking:false,frontmost:21,current:21),
+                   "Only a foreground command can return input to the previous application")
+        let trial = FreshExperiment(), model = trial.model
+        defer { model.commandToolCheck = nil; trial.finish() }
+        model.settings.useFast = false
+        let track = MusicTrack(id:"aBCdef12_34",title:"Evening Walk")
+        var player = SideTask(kind:.web,title:track.title)
+        player.musicSessionRole = .shared
+        player.musicQueue = MusicQueue(current:track)
+        player.sourceURL = track.url
+        player.listening = false
+        player.mediaPrimary = false
+        var other = player
+        other.id = UUID()
+        other.musicSessionRole = .independent
+        other.playing = true
+        var unrelated = player
+        unrelated.sourceURL = "https://example.org/"
+        try verify(player.usesMusicCard && !unrelated.usesMusicCard,
+                   "A retained queue keeps its transport during reload only on the matching recording")
+        unrelated.sourceURL = MusicTrack(id:"bBCdef12_34",title:track.title).url
+        try verify(!unrelated.usesMusicCard, "A different recording with the same title cannot inherit the saved transport")
+        model.sideTasks = [other, player]
+        model.selectedTaskID = other.id
+        model.commitNativeChanges()
+        model.selectChat(true,restoreFocus:false,automatic:true)
+        let archived = MusicTrack(id:"bBCdef12_34",title:track.title)
+        let later = MusicTrack(id:"aBcdeFghijK",title:track.title)
+        var original = player
+        original.musicQueue = MusicQueue(current:track,upcoming:[later],previous:[archived])
+        let choices = MusicRequest.Choices(original)
+        var request = MusicRequest(query:track.title,selection:.song,placement:.replace,recording:archived.id)
+        let chosen = try request.referencedTrack(in:choices)
+        var selections = 0
+        let repair = DecisionLimit.Budget()
+        let repaired = try await DecisionLimit.$budget.withValue(repair) {
+            try await MusicDiscovery.choose([track,archived],request:request,messages:[]) { _,_,_ in
+                selections += 1
+                return ["content":JSONText.encode(["ids":[selections == 1 ? "unknown" : archived.id]])]
+            }
+        }
+        try verify(repaired == [archived] && selections == 2 && repair.retried,
+                   "Only the model corrects an unavailable recording ID within one shared retry")
+        selections = 0
+        let miss = DecisionLimit.Budget()
+        do {
+            _ = try await DecisionLimit.$budget.withValue(miss) {
+                try await MusicDiscovery.choose([track],request:request,messages:[]) { _,_,_ in
+                    selections += 1
+                    return ["content":#"{"ids":[]}"#]
+                }
+            }
+            throw PipelineFailure.execution
+        } catch is MusicSelectionUnavailable {}
+        try verify(selections == 1 && !miss.retried,"An explicit no-match does not pick the sole candidate or spend a repair")
+        try verify(chosen == archived && (try? request.referencedTrack(in:MusicRequest.Choices(other))) == nil
+                   && MusicRequest.Choices(unrelated) == nil,
+                   "An exact recording is bound to its own player, never to a same-title sibling")
+        request.independentPlayer = true
+        try verify((try? request.referencedTrack(in:choices)) == nil,
+                   "A new player cannot use a recording reference from another player")
+        let bound = CommandSnapshot(model,owner:player.id,forced:false)
+        try verify(bound.conversationOrigin.flatMap { bound.targets[$0]?.id } == player.id &&
+                   CommandSnapshot(model,owner:player.id,forced:true).conversationOrigin == nil,
+                   "Conversation context identifies its origin separately from selection and forced new work")
+        let goal = GoalSubmission(request:"换一首室内乐",history:[])
+        for owner in [nil, other.id] as [UUID?] {
+            var snapshot = CommandSnapshot(model,owner:owner,forced:false)
+            snapshot.includeSavedProjects(model)
+            guard let key = snapshot.targets.first(where: { $0.value.id == player.id })?.key else {
+                throw PipelineFailure.execution
+            }
+            var attempts = 0
+            model.commandToolCheck = { _,tools in
+                attempts += 1
+                let tool = tools.compactMap { $0["function"] as? [String:Any] }.first { $0["name"] as? String == "find_music" }
+                guard let schema = tool?["parameters"] as? [String:Any],
+                      let fields = schema["properties"] as? [String:Any],
+                      (schema["required"] as? [String])?.contains("activityTarget") == true,
+                      fields["deliveries"] == nil, fields["goal"] == nil, fields["complete"] == nil else { throw PipelineFailure.execution }
+                if attempts == 1 && owner == nil {
+                    let bad = ["result":"Play music","evidence":"effect","target":key,"operation":"play a requested song, artist or style in this player now"]
+                    let decision: [String:Any] = ["action":"task","target":key,"deliveries":[bad]]
+                    return ["tool_calls":[RequestStep(tool:"resolve_command",arguments:JSONText.encode(decision)).call]]
+                }
+                let input = ["query":"chamber music","placement":"replace","selection":"style","activityTarget":key]
+                return ["tool_calls":[RequestStep(tool:"find_music",arguments:JSONText.encode(input)).call]]
+            }
+            let decision = try await goal.firstStep(in:model,snapshot:snapshot)
+            let id = try snapshot.resolve(decision,in:model)
+            let result = decision.submission?.deliveries
+            let raw = try StructuredResponse.arguments(decision.initialCall?.response ?? [:],named:"find_music")
+            let arguments = try ToolContract.payload(raw,tool:"find_music")
+            try verify(id == player.id && attempts == (owner == nil ? 2 : 1) &&
+                       result == [DeliveryGoal(result:goal.request,evidence:.effect)] &&
+                       arguments["activityTarget"] == nil && arguments["complete"] as? Bool == true,
+                       owner == nil ? "A capability description is corrected before dispatch without reserving a write" :
+                           "Conversation ownership does not override the selected player or request a project revision")
+        }
+        guard let index = model.sideTasks.firstIndex(where: { $0.id == player.id }) else { throw PipelineFailure.execution }
+        var attempts = 0
+        var suppliedProposal = false
+        guard let selectedHandle = bound.conversationOrigin else { throw PipelineFailure.execution }
+        model.commandToolCheck = { messages,_ in
+            attempts += 1
+            var args = ["query":"Synthetic étude 42","placement":"replace","selection":"song"]
+            if attempts == 2 {
+                suppliedProposal = messages.contains {
+                    guard $0["role"] as? String == "assistant", let json = $0["content"] as? String,
+                          let envelope = try? JSONSerialization.jsonObject(with:Data(json.utf8)) as? [String:String],
+                          envelope["tool"] == "find_music", let raw = envelope["arguments"],
+                          let proposal = try? JSONSerialization.jsonObject(with:Data(raw.utf8)) as? [String:String]
+                    else { return false }
+                    return proposal == args
+                }
+                args["activityTarget"] = selectedHandle
+            }
+            return ["tool_calls":[RequestStep(tool:"find_music",arguments:JSONText.encode(args)).call]]
+        }
+        let repairedTarget = try await DecisionLimit.$budget.withValue(DecisionLimit.Budget()) {
+            try await goal.firstStep(in:model,snapshot:bound)
+        }
+        try verify(attempts == 2 && suppliedProposal && repairedTarget.target == selectedHandle &&
+                   repairedTarget.initialCall != nil && model.sideTasks[index].musicQueue == player.musicQueue,
+                   "A missing target returns the original proposal for a single model correction before any effect")
+        model.sideTasks[index] = original
+        let snapshot = CommandSnapshot(model,owner:player.id,forced:false)
+        guard let handle = snapshot.conversationOrigin else { throw PipelineFailure.execution }
+        let step = CommandDecision(action:.control,target:handle,operation:"next")
+        let selected = try snapshot.resolve(step,in:model)
+        model.sideTasks[index].musicQueue?.upcoming = [archived]
+        try verify(selected == player.id && (try? snapshot.resolve(step,in:model)) == nil,
+                   "Changing the next recording rejects a stale control before any playback starts")
+        try model.enqueueMusic([track,later,later],id:player.id,next:true)
+        try verify(model.sideTasks[index].musicQueue?.upcoming == [later,archived] &&
+                   model.sideTasks[index].musicQueue?.current == track,
+                   "A mixed batch skips the current recording without rejecting the rest")
+        do {
+            try model.enqueueMusic([track],id:player.id)
+            throw PipelineFailure.execution
+        } catch is TaskBlocker {}
+        try verify(model.sideTasks[index].musicQueue?.upcoming == [later,archived],
+                   "A current-only request cannot report a nonexistent queue change")
+        let full = MusicQueue(current:track,upcoming:(1...MusicQueue.upcomingLimit).map { MusicTrack(id:String(format:"track%06d",$0), title:"Track \($0)") })
+        model.sideTasks[index].musicQueue = full
+        do {
+            try model.enqueueMusic([later],id:player.id,next:true)
+            throw PipelineFailure.execution
+        } catch is TaskBlocker {}
+        try verify(model.sideTasks[index].musicQueue == full,
+                   "A full queue neither loses its last track nor reports a false addition")
+    }
+
+    private static func shortcutActivity(verify: (Bool, String) throws -> Void) async throws {
+        let trial = FreshExperiment(), model = trial.model
+        model.settings.main = Endpoint(baseURL:"https://example.invalid/v1",model:"fixture")
+        model.settings.useFast = false
+        let launcher = GoalProtocolCheck.launcher(model)
+        defer {
+            model.commandToolCheck = nil
+            model.agent.completionOverride = nil
+            launcher.commandPanel?.orderOut(nil)
+            launcher.panel.orderOut(nil)
+            trial.finish()
+        }
+        let track = MusicTrack(id:"abcdefghijk",title:"Evening Walk")
+        let next = MusicTrack(id:"bcdefghijkl",title:"Nocturne")
+        var player = SideTask(kind:.web,title:track.title)
+        player.listening = true
+        player.musicSessionRole = .shared
+        player.sourceURL = track.url
+        player.musicQueue = MusicQueue(current:track)
+        var counter = SideTask(kind:.workspace,title:"Practice sessions")
+        counter.taskSurface = try EverydayCard.counter.surface(title:counter.title,chinese:false)
+        model.sideTasks = [counter, player]
+        model.selectedTaskID = counter.id
+        model.commitNativeChanges()
+        model.selectChat(true,restoreFocus:false,automatic:true)
+        let snapshot = CommandSnapshot(model,owner:nil,forced:false)
+        guard let playerKey = snapshot.targets.first(where:{ $0.value.id == player.id })?.key,
+              let counterKey = snapshot.targets.first(where:{ $0.value.id == counter.id })?.key else { throw PipelineFailure.execution }
+        try verify(Set(snapshot.activityHandles) == [playerKey,counterKey] &&
+                   CommandSnapshot(model,owner:nil,forced:true).activityHandles.isEmpty,
+                   "The shortcut offers both player and counter operations, while explicit Add binds neither")
+        var choice = playerKey
+        var offered = false
+        model.commandToolCheck = { messages, tools in
+            let functions = tools.compactMap { $0["function"] as? [String:Any] }
+            let schema = functions.first { $0["name"] as? String == "load_tools" }?["parameters"] as? [String:Any]
+            offered = (schema?["required"] as? [String])?.contains("activityTarget") == true &&
+                messages.contains { ($0["content"] as? String)?.contains("music player") == true }
+            let args: [String:Any] = ["family":"find_music", "activityTarget":choice,
+                "deliveries":[["result":"Queue selection","evidence":"effect"]]]
+            return ["tool_calls":[RequestStep(tool:"load_tools",arguments:JSONText.encode(args)).call]]
+        }
+        var loaded = false
+        model.agent.completionOverride = { _ in
+            loaded = model.agent.loadedToolFamilies.contains("find_music") &&
+                model.agent.offeredTools(for:model.agent.requestIntent).contains {
+                    ($0["function"] as? [String:Any])?["name"] as? String == "find_music"
+                }
+            try model.agent.bindMusicRequest()
+            // Supply a local search result at the network boundary. Never start audio.
+            _ = try await model.agent.applyMusicSelection([next],request:.init(query:next.title,selection:.song,placement:.append),
+                revision:model.agent.steeringRevision,start:Date())
+            return ["tool_calls":[GoalSubmission.answerCall("Queued")]]
+        }
+        try await GoalProtocolCheck.enter("把夜曲加进待播",model:model,launcher:launcher)
+        for run in model.commandRuns { await run.job?.value }
+        let queue = model.musicSession(id:player.id)?.musicQueue
+        try verify(offered && loaded && queue?.current == track && queue?.upcoming == [next] &&
+                   model.sideTasks.filter(\.isMusicSession).map(\.id) == [player.id] &&
+                   model.messages.first(where: { $0.isUser })?.taskID == player.id,
+                   "Tool discovery from the editor keeps the selected player, message and queue without creating a second player")
+        let current = CommandSnapshot(model,owner:nil,forced:false)
+        choice = "new"
+        let separate = try await GoalSubmission(request:"另开一个播放器",history:[]).firstStep(in:model,snapshot:current)
+        try verify(separate.target == nil && separate.initialCall != nil, "An explicit new activity keeps the old player separate")
+        guard let existing = current.targets.first(where:{ $0.value.id == counter.id })?.key else { throw PipelineFailure.execution }
+        choice = existing
+        let update = try await GoalSubmission(request:"再记一次练习",history:[]).firstStep(in:model,snapshot:current)
+        let selected = try current.resolve(update,in:model)
+        model.sideTasks.removeAll { $0.id == counter.id }
+        var rejected = false
+        do { _ = try current.resolve(update,in:model) } catch PipelineFailure.targetUnavailable { rejected = true }
+        try verify(selected == counter.id && rejected, "A different activity can be selected and a closed target cannot be reassigned")
+        guard let index = model.sideTasks.firstIndex(where: { $0.id == player.id }) else { throw PipelineFailure.execution }
+        model.work.hideView(player.id)
+        model.sideTasks[index].hidden = true
+        var hidden = CommandSnapshot(model,owner:nil,forced:false)
+        hidden.includeSavedProjects(model)
+        guard let active = hidden.targets.first(where: { $0.value.id == player.id })?.key else { throw PipelineFailure.execution }
+        choice = active
+        let resume = try await GoalSubmission(request:"换成轻音乐",history:[]).firstStep(in:model,snapshot:hidden)
+        let destination = try hidden.resolve(resume,in:model)
+        model.work.closeView(player.id)
+        rejected = false
+        do { _ = try hidden.resolve(resume,in:model) } catch PipelineFailure.targetUnavailable { rejected = true }
+        try verify(destination == player.id && rejected, "A hidden player remains usable until it is closed during selection")
+    }
+
     private static func conversationLifecycle(verify: (Bool, String) throws -> Void) async throws {
         let trial = FreshExperiment(), m = trial.model
         m.settings.reduceMotion = true
@@ -701,6 +946,8 @@ enum CommandIsolationCheck {
     }
 
     static func run(verify: (Bool, String) throws -> Void) async throws {
+        try await activityEffects(verify:verify)
+        try await shortcutActivity(verify:verify)
         try await retargetWhileWaiting(verify:verify)
         try await conversationLifecycle(verify:verify)
         try await clearDuringDelivery(verify:verify)

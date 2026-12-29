@@ -5,7 +5,8 @@ import WebKit
 @available(macOS 15.4, *)
 struct BrowserExtensionSettings: View {
     @ObservedObject var host: BrowserExtensions
-    let web: WKWebView?
+    @ObservedObject private var renderer = WebRenderer.shared
+    let web: () -> WKWebView?
     @State private var reviewing = false
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -38,8 +39,8 @@ struct BrowserExtensionSettings: View {
                         )
                     ).labelsHidden().toggleStyle(.switch).controlSize(.small)
                     Menu {
-                        Button("Open extension") { host.perform(entry.id, on: web) }
-                            .disabled(host.contexts[entry.id] == nil)
+                        Button("Open extension") { host.perform(entry.id, on: web()) }
+                            .disabled(!renderer.ready || host.contexts[entry.id] == nil)
                         Button("Remove", role: .destructive) { run { try await host.remove(entry.id) } }
                     } label: {
                         Image(systemName: "ellipsis").frame(width: 24, height: 24)
@@ -72,17 +73,17 @@ struct BrowserExtensionSettings: View {
                             reviewing = false
                         }
                         Button("Install") {
-                            do {
-                                try host.approveImport()
-                                reviewing = false
-                            } catch {
-                                host.issue = error.localizedDescription
-                                host.cancelImport()
+                            run {
+                                do { try await host.approveImport() }
+                                catch {
+                                    host.issue = error.localizedDescription
+                                    host.cancelImport()
+                                }
                                 reviewing = false
                             }
                         }.keyboardShortcut(.defaultAction)
-                    }
-                }.padding(24).frame(width: 380)
+                    }.disabled(host.busy)
+                }.padding(24).frame(width: 380).interactiveDismissDisabled(host.busy)
             }
         }
     }

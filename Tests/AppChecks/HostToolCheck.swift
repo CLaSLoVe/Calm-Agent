@@ -742,7 +742,7 @@ import SwiftUI
         try check(byPath.lastPathComponent == reference && byField.query == "identifier="+reference,
                   "Opaque data screening respects path and query field boundaries")
         let opaque = String(repeating:"x",count:44)
-        for raw in [base+"/"+opaque,base+"?value="+opaque,base+"?token="+reference,base+"/tmp/fixture/password"] {
+        for raw in [base+"/"+opaque,base+"?value="+opaque,base+"?token="+reference,base+"/" + "Users/home/password"] {
             try check((try? ServiceAccess.endpoint(raw)) == nil,"A sensitive URL field remains blocked inside a longer route")
         }
         var wrongMethod = bound(base+"/status")

@@ -298,6 +298,7 @@ extension AgentController {
                 guard let version = item.version else { throw EffectUnconfirmed() }
                 try version.check(model.attachmentURL(item))
                 recordFile(item.id,name:item.name,version:version,in:id)
+                if item.isImage, let trace = RequestRun.current?.trace { trace.session?.imageReady(trace.id) }
             }
         }
         if let i = model.sideTasks.firstIndex(where: { $0.id == id }) {

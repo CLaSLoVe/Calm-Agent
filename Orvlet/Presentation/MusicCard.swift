@@ -26,15 +26,19 @@ struct MusicCard: View {
     private var jumpControls: Bool {
         guard let size = windowSize else { return false }
         let width = wide ? (min(size.width, 960) - 80) / 2 : min(size.width, 540) - 32
-        return state.seekable && width >= (task.musicQueue == nil ? 230 : 322)
+        return width >= (task.musicQueue == nil ? 230 : 322)
     }
 
     private func jump(_ delta: Double) {
         model.musicControl(task.id, operation: "seek", value: min(state.duration, max(0, state.position + delta)))
     }
 
-    private var short: Bool { (windowSize?.height ?? .infinity) < 210 }
+    private var compactPlayer: Bool {
+        !wide && (windowSize?.height ?? 0) < 264
+    }
+    private var short: Bool { compactPlayer || (windowSize?.height ?? .infinity) < 210 }
     private var titleSize: CGFloat {
+        if compactPlayer { return 18 }
         guard let size = windowSize else { return 19 }
         return short ? 17 : min(30, max(19, size.width * (wide ? 0.033 : 0.05)))
     }
@@ -47,7 +51,7 @@ struct MusicCard: View {
 
     var body: some View {
         let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 28))
-                          : AnyLayout(VStackLayout(alignment: .leading, spacing: 14))
+                          : AnyLayout(VStackLayout(alignment: .leading, spacing: compactPlayer ? 8 : 14))
         layout {
             player.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             if task.musicQueue != nil {
@@ -55,7 +59,7 @@ struct MusicCard: View {
                     .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(.horizontal, wide ? 26 : 16).padding(.vertical, short ? 6 : 12)
+        .padding(.horizontal, wide ? 26 : 16).padding(.vertical, compactPlayer ? 10 : short ? 6 : 12)
         .frame(maxWidth: windowSize == nil ? .infinity : wide ? 960 : 540)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: windowSize == nil ? .topLeading : .top)
         .windowDraggableSurface()
@@ -91,13 +95,15 @@ struct MusicCard: View {
     }
 
     private var player: some View {
-        VStack(alignment: .leading, spacing: short ? 6 : 14) {
-            VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: compactPlayer ? 10 : short ? 6 : 14) {
+            VStack(alignment: .leading, spacing: compactPlayer ? 3 : 5) {
                 Text(title)
                     .font(.system(size: titleSize, weight: .semibold, design: .rounded))
-                    .lineLimit(short ? 1 : 2).frame(height: short ? nil : 48, alignment: .topLeading)
-                Text(loading ? "Opening…" : state.ad ? "Advertisement on " + sourceName : subtitle)
-                    .font(.system(size: wide ? 13 : 11)).foregroundStyle(.secondary).lineLimit(1)
+                    .lineLimit(short ? 1 : 2).truncationMode(compactPlayer ? .middle : .tail)
+                    .frame(height: compactPlayer ? 23 : short ? nil : 48, alignment: .topLeading)
+                    .help(title)
+                    .accessibilityIdentifier("music-title")
+                sourceLabel
             }
             VStack(spacing: 3) {
                 if state.seekable {
@@ -154,12 +160,12 @@ struct MusicCard: View {
                 }
                 if jumpControls {
                     icon("Back 15 seconds", symbol: "gobackward.15") { jump(-15) }
-                        .disabled(loading).accessibilityIdentifier("music-back-15")
+                        .disabled(loading || !state.seekable).accessibilityIdentifier("music-back-15")
                 }
                 playbackButton(width: wide ? 52 : 46, height: wide ? 52 : 40)
                 if jumpControls {
                     icon("Forward 15 seconds", symbol: "goforward.15") { jump(15) }
-                        .disabled(loading).accessibilityIdentifier("music-forward-15")
+                        .disabled(loading || !state.seekable).accessibilityIdentifier("music-forward-15")
                 }
                 if task.musicQueue != nil {
                     icon("Next track", symbol: "forward.end.fill") { model.musicControl(task.id, operation: "next") }
@@ -244,6 +250,9 @@ struct MusicCard: View {
                                             }
                                         }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                                     }.buttonStyle(CalmButtonStyle()).disabled(loading)
+                                    #if FERRILA_JAMENDO
+                                    if track.jamendoID != nil { attribution(track).font(.system(size: 10)) }
+                                    #endif
                                     if wide && !track.durationLabel.isEmpty {
                                         Text(track.durationLabel).monospacedDigit().font(.system(size: 11)).foregroundStyle(.secondary)
                                     }
@@ -272,6 +281,44 @@ struct MusicCard: View {
         }
     }
 
+    @ViewBuilder private var sourceLabel: some View {
+        #if FERRILA_JAMENDO
+        if let track = queue.current, track.jamendoID != nil, track.url == task.sourceURL {
+            HStack(spacing: 5) {
+                Text(track.subtitle).lineLimit(1)
+                Text("·")
+                attribution(track)
+            }.font(.system(size: wide ? 13 : 11)).foregroundStyle(.secondary)
+        } else {
+            sourceSubtitle
+        }
+        #else
+        sourceSubtitle
+        #endif
+    }
+
+    private var sourceSubtitle: some View {
+        Text(loading ? "Opening…" : state.ad ? "Advertisement on " + sourceName : subtitle)
+            .font(.system(size: wide ? 13 : 11)).foregroundStyle(.secondary).lineLimit(1)
+    }
+
+    #if FERRILA_JAMENDO
+    private func attribution(_ track: MusicTrack) -> some View {
+        let measurement = model.browserSessions.page(task.id)?.musicStartup
+        let hint: String
+        if let measurement, measurement.id == track.id {
+            let time = String(format: "%.2f", measurement.seconds)
+            hint = model.userText("提交到播放 \(time) 秒 · 打开 Jamendo", "\(time) s from submit to playback · Open Jamendo")
+        } else { hint = model.userText("在 Jamendo 查看原曲", "Open track on Jamendo") }
+        return Button("Jamendo") {
+            if let url = URL(string: track.url) { model.openHandoff(url, taskID: task.id) }
+        }
+        .buttonStyle(CalmButtonStyle()).foregroundStyle(tint).fixedSize().windowDragControl()
+        .accessibilityLabel("Jamendo · " + track.title)
+        .help(hint)
+        .accessibilityIdentifier("music-source-" + track.id)
+    }
+    #endif
     private var subtitle: String {
         let text = state.subtitle.isEmpty ? queue.current?.subtitle ?? "" : state.subtitle
         if text.isEmpty { return sourceName }

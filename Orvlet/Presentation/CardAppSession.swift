@@ -671,12 +671,18 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKScriptMessageHan
     }
 
     private(set) var probeStep = ""
-    func beginFileProbe() {
+    // Record accepted keys, never the private values. Even a write that is
+    // immediately reverted invalidates a claim that the state stayed intact.
+    private(set) var probeSavedKeys = Set<String>()
+    private(set) var probeStateChanged = false
+    func beginProbeStep() {
         finishExportJob("AbortError")
         pendingCopy = nil
         clipboardReceipt = nil
         copyControl = nil
         probeStep = UUID().uuidString
+        probeSavedKeys.removeAll(keepingCapacity:true)
+        probeStateChanged = false
         exportResult = nil
         exportControl = nil
         exportID = nil
@@ -1013,7 +1019,8 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKScriptMessageHan
             if (typeof e.detail !== 'string') return;
             const {job,patch} = JSON.parse(e.detail);
             if (typeof job !== 'string' || job.length > 64 || typeof patch !== 'string') return;
-            send({saveJob:job,patch:patch.length <= \(CardProgram.storageBudget * 6) ? patch : ''});
+            send({saveJob:job,patch:patch.length <= \(CardProgram.storageBudget * 6) ? patch : '',
+                  gesture:isolated ? window.activeSaveProbe || '' : ''});
           },true);
           addEventListener('orvlet-error', () => send({error:true}), true);
           addEventListener('focusin',()=>send({focus:true}),true);
@@ -1158,6 +1165,22 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKScriptMessageHan
           }).catch(()=>fileEvent({job}));
           return promise;
         };
+        // Hand off the click immediately. The same host checks the bytes, reports
+        // generation and write failures, and handles cancellation without a banner.
+        const bindDownload = (button,name,read) => {
+          if (!button?.matches?.('button[data-download]') || typeof read !== 'function')
+            throw TypeError('Use a data-download button and a content function');
+          button.addEventListener('click', event => {
+            event.preventDefault();
+            if (!event.isTrusted) return;
+            const content = Promise.resolve().then(read).then(value => {
+              if (typeof value === 'string') return new Blob([value]);
+              if (value instanceof Blob) return value;
+              throw TypeError('Return text or a Blob');
+            });
+            exportFile(name,content).catch(()=>{});
+          });
+        };
         // Detached download links do not bubble clicks to the document.
         const clickAnchor = HTMLAnchorElement.prototype.click;
         HTMLAnchorElement.prototype.click = function() {
@@ -1177,6 +1200,17 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKScriptMessageHan
           Object.assign(state,values);
           window.dispatchEvent(new CustomEvent('orvlet-save',{detail:JSON.stringify({job,patch:JSON.stringify(values)})}));
           return promise;
+        };
+        // Reuse save's ordered, optimistic state. A rejection refreshes that
+        // state before the catch runs, including any newer edits still pending.
+        const bindState = draw => {
+          draw(state);
+          return patch => {
+            const written = save(patch);
+            written.catch(() => draw(state));
+            draw(state);
+            return written;
+          };
         };
         const turns = initialTurns;
         const handlers = new Set();
@@ -1236,7 +1270,10 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKScriptMessageHan
             } catch {
                 let line = (error as NSError).userInfo["WKJavaScriptExceptionLineNumber"] as? Int
                 let offset = prologue.utf8.filter { $0 == 10 }.count + 1
-                self.fail("App script failed" + (line.map { " near script line " + String(max(1,$0 - offset)) } ?? "") + ". Check syntax, DOM references and declared state keys.")
+                let imports = program.dependencies?.contains(where:{ $0.package != nil }) == true
+                let hint = imports ? "Load named packages with require(name) in the script. They expose no global." :
+                    "Check syntax, DOM references and declared state keys."
+                self.fail("App script failed" + (line.map { " near script line " + String(max(1,$0 - offset)) } ?? "") + ". " + hint)
             }
         }
     }
@@ -1451,12 +1488,20 @@ final class CardAppSession: NSObject, WKScriptMessageHandler, WKScriptMessageHan
                 return
             }
             state.merge(changes) { _, new in new }
+            if isolated, !probeStep.isEmpty {
+                if !changes.isEmpty { probeStateChanged = true }
+                if body["gesture"] as? String == probeStep { probeSavedKeys.formUnion(patch.keys) }
+            }
             status = "saved"
         } else if body["error"] != nil { fail("App event failed. Check your handlers and saved state keys.") }
         else if let focus = body["focus"] as? Bool { interaction?(focus) }
         else if let height = body["height"] as? Double, height.isFinite, height > 0,
                 let width = body["requiredWidth"] as? Double, width.isFinite {
-            onLayout?(max(program?.height ?? 100, min(900, height)), width, body["viewport"] as? Bool == true)
+            let viewport = body["viewport"] as? Bool == true
+            // The proposed height is a starting viewport. Once normal flow
+            // has been measured it need not reserve an empty bottom half.
+            let minimum = !viewport ? 100 : (program?.height ?? 100)
+            onLayout?(max(minimum, min(900, height)), width, viewport)
         }
     }
 

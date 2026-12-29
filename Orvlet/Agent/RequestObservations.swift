@@ -17,6 +17,7 @@ nonisolated struct BoundResource: Hashable, Sendable {
 }
 
 struct RequestObservations {
+    let packagePins = PackageResolution.Pins()
     // Keep complete bounded responses for a change of representation within this request.
     private var responses = [String:PublicDataClient.Window]()
     private var responseBytes = 0

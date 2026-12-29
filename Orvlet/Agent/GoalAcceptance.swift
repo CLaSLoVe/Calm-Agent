@@ -17,11 +17,16 @@ extension AgentController {
         }
         let expected = ledger.currentRevision(binding)
         guard item.revision != expected else { return }
-        // A program edit restores the live private values at commit. An invocation or a
-        // restore can depend on the exact previous state and must keep its original lock.
+        // Only edits that keep current private inputs can cross a data-only save.
+        // Invocations and snapshot restores still need the original revision.
+        let restores = arguments["restorePrevious"] as? Bool == true
+        let preservesValues = restores
+            ? presentationDestination().flatMap { view in
+                model.work.design(item.id)?.previousLocalVersion?.preservesPrivateSaves(in:view, from:item)
+              } == true
+            : arguments["appEdit"] != nil || arguments["app"] != nil
         guard tool == .presentUi, item.definition.privateState == true,
-              arguments["appEdit"] != nil || arguments["app"] != nil,
-              arguments["restorePrevious"] as? Bool != true,
+              preservesValues,
               model.work.completionRevision(for:item.id,since:expected) != nil else {
             throw ToolArgumentError(path:"$.goal", issue:"No action ran. The bound project version changed. Do not replay this edit or select another project. Report the conflict without a delivery index.",reasonCode:"project_version_changed")
         }

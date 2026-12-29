@@ -163,7 +163,7 @@ extension AppModel {
             AccessFeature("routine-app-access", "macwindow.on.rectangle",
                 text("打开应用与整理窗口", "Open apps and arrange windows"),
                 text("按指令打开、切换应用。调整窗口需要辅助功能。",
-                     "Open and switch apps on request. Arranging windows needs Accessibility."),
+                     "Switch apps on request. Moving windows requires Accessibility."),
                 group: .everyday, permissions: [.accessibility],
                 setting: Binding(get: { self.routineAccess }, set: { self.routineAccess = $0 })),
             AccessFeature("prediction-learning", "sparkles",
@@ -205,7 +205,7 @@ extension AppModel {
             group: .everyday, permissions: [.microphone]))
         entries.append(AccessFeature("calendar", "calendar", text("日历与日程", "Calendar events"),
             text("允许查询、创建、修改和删除日程。修改或删除前会请你确认。",
-                 "Find and create events. Review each update or deletion before it runs."),
+                 "Find and create events. Confirm edits and deletions first."),
             group: .everyday, permissions: [.calendar]))
         entries.append(AccessFeature("codex-handoff","arrow.up.right.square",
             text("连接 Codex","Connect to Codex"),

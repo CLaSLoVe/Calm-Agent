@@ -1,6 +1,15 @@
 import SwiftUI
 import WebKit
 
+// Keep an existing page mounted during background playback. Laying out a
+// hidden or empty source slot must never be what creates the first page.
+struct BrowserSurface: View {
+    @ObservedObject var browser: BrowserController
+    var body: some View {
+        if let page = browser.loadedWebView { WebSurface(webView: page) }
+    }
+}
+
 struct WebSurface: NSViewRepresentable {
     let webView: WKWebView
     func makeNSView(context: Context) -> WebViewport { WebViewport(webView: webView) }

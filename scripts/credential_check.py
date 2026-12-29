@@ -30,6 +30,8 @@ def inspect(name, data, bundle=False):
     if name.endswith('.json'):
         try:
             value = json.loads(text)
+            if name == 'Windows/package.json' and isinstance(value, dict) and value.get('main') == 'main.cjs':
+                value.pop('main')  # Electron's local program entry point.
             if isinstance(value, dict) and any(
                 isinstance(v, str) and v and (k in {'main', 'fast'} or k.startswith(('main.profile.', 'fast.')))
                 for k, v in value.items()

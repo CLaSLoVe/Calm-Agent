@@ -3,18 +3,25 @@
 // operation. Only the isolated viewer handles user gestures and transfers.
 (() => {
   'use strict';
-  if (!document.querySelector('input[type=file],canvas')) return;
-  const drawn=new WeakSet();
-  const canvas=HTMLCanvasElement.prototype, listen=canvas.addEventListener;
-  canvas.addEventListener=function(type,...args) {
-    if (['pointerdown','pointermove','mousedown','mousemove','touchstart','touchmove','dragstart'].includes(type))
-      drawn.add(this);
-    return listen.call(this,type,...args);
+  // A program can own a gesture directly or delegate it to a container.
+  // The isolated host can ask about ownership but never sees the handlers.
+  const gestures=new WeakSet(), listen=Element.prototype.addEventListener;
+  const starts=['pointerdown','pointermove','mousedown','mousemove','touchstart','touchmove','dragstart'];
+  Element.prototype.addEventListener=function(type,...args) {
+    const result=listen.call(this,type,...args);
+    if (args[0] && starts.includes(type)) gestures.add(this);
+    return result;
   };
-  const interactive=el=>drawn.has(el) || el.onpointerdown || el.onmousedown || el.onmousemove || el.onpointermove ||
+  function handlesGesture(el) {
+    for (let node=el; node; node=node.parentElement) {
+      if (gestures.has(node) || starts.some(type=>node['on'+type])) return true;
+    }
+    return false;
+  }
+  const interactive=el=>handlesGesture(el) ||
     el.closest('a,button,[role=button],[data-action],[data-region],[data-source],[data-region-for],[draggable]');
-  document.addEventListener('card-passive-bitmap',event=>{
-    if (interactive(event.target)) event.preventDefault();
+  document.addEventListener('card-passive-output',event=>{
+    if (handlesGesture(event.target)) event.preventDefault();
   },true);
   if (!document.querySelector('input[type=file]') || document.querySelector('[data-region]')) return;
 

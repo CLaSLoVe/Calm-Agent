@@ -41,7 +41,7 @@ enum CardPrivacyCheck {
             agent.interfaceTicket = model.beginTaskRevision(id, .interface)
             defer { if let ticket = agent.interfaceTicket { model.taskRevisions.finish(ticket) } }
 
-            @MainActor func edit(_ changes: [String:Any]) throws {
+            @MainActor func prepare(_ changes: [String:Any]) throws -> (LocalCardPatch, TaskSurface) {
                 var draft = changes
                 draft["title"] = "Draft"
                 draft["patch"] = true
@@ -52,7 +52,12 @@ enum CardPrivacyCheck {
                 let text = String(decoding: serialized, as: UTF8.self)
                 guard !text.contains(secret), !text.contains(later) else { throw AppError.message("Private values entered verification") }
                 let candidate = try JSONDecoder().decode(TaskSurface.self, from: serialized).validated()
-                _ = try patch.commit(candidate, agent: agent)
+                return (patch,candidate)
+            }
+            @discardableResult
+            @MainActor func edit(_ changes: [String:Any]) throws -> (LocalCardPatch, LocalCardPatch.Publication) {
+                let (patch,candidate) = try prepare(changes)
+                return (patch,try patch.commit(candidate, agent: agent))
             }
             let button = "<button id='mark'>Mark</button>"
             let app: [String:Any] = [
@@ -60,12 +65,70 @@ enum CardPrivacyCheck {
                 "valueKey": "mark", "testState": ["mark": "N"],
                 "checks": [["selector": "#mark", "expect": ["mark": "Y"]] as [String:Any]]
             ]
-            try edit(["app": app, "state": ["mark": "N"]])
+            let (upgrade,publication) = try edit(["app": app, "state": ["mark": "N"]])
             try verify(model.work.artifact(key)?.values["input"] == nil && model.work.artifact(key)?.definition.actions.isEmpty == true,
                 "A standalone app does not inherit an unbound workflow's private input")
+            try model.work.saveAppChanges(["mark":later],surface:model.surfaceForView(publication.target),
+                                          view:publication.target,item:publication.installed)
+            model.projectWorkResult(key)
+            let rejected = (try? upgrade.rollback(publication,in:model)) == nil
+            let concurrent = WorkRepository(defaults:defaults)
+            try verify(rejected && concurrent.artifact(key)?.values["mark"] == later &&
+                       concurrent.artifact(key)?.protectedInputs?["input"] == secret &&
+                       concurrent.design(key)?.previousLocalVersion?.viewID == id,
+                       "An automatic rollback cannot discard input saved under different privacy rules")
+            let beforeSave = DeliveryGoal.Binding(artifact:key,revision:publication.installed.revision)
+            try verify((try? agent.verifyDestination(beforeSave,tool:.presentUi,arguments:["restorePrevious":true],
+                                                    in:agent.executionLedger)) == nil,
+                       "Restoring a private snapshot still needs an exact version")
             try edit(["restorePrevious": true])
             try verify(model.work.artifact(key)?.values == initial.state, "Undo restores the original workflow and its private input")
             try edit(["restorePrevious": true])
+            do {
+                let (proposal,candidate) = try prepare(["appEdit":["css":"button{font-weight:600}"]])
+                let group = ProjectEdit(id, in: model.work)
+                let scope = ToolExecutionContext()
+                scope.edit = group
+                guard let view = model.work.view(id), let item = model.work.artifact(key) else { throw PipelineFailure.execution }
+                let pending = DeliveryGoal(result:"Style this card", evidence:.project, target:id.uuidString,
+                                           binding:.init(artifact:key,revision:item.revision))
+                try model.work.saveAppChanges(["mark":"during check"],surface:model.surfaceForView(view),view:view,item:item)
+                model.projectWorkResult(key)
+                try verify(ProjectEdit.canStart(pending,view:id,verifying:false,in:model.work) &&
+                           !ProjectEdit.canStart(pending,view:id,verifying:true,in:model.work),
+                           "A pending batch member can be edited after typing but cannot reuse a stale observation")
+                model.selectedTaskID = id
+                model.collapsed = false
+                model.measureAttachedProject(id,height:152,viewport:false)
+                model.measureAttachedProject(id,height:569,viewport:false)
+                guard let staleFit = model.pendingAttachedFit else { throw PipelineFailure.presentation }
+                let changed = try ToolExecutionScope.$current.withValue(scope) { try proposal.commit(candidate, agent: agent) }
+                try verify(!ProjectEdit.canStart(pending,view:id,verifying:false,in:model.work),
+                           "A program change blocks a queued edit bound to an older version")
+                try verify(staleFit.isCancelled && model.measuredProjects[id] == 152,
+                           "An edit discards an old pending resize but keeps the last fitted height")
+                model.collapsed = true
+                try verify((try? group.outcome(in:model.work)) == .saved && changed.installed.values["mark"] == "during check",
+                           "A grouped program edit keeps private input saved during validation")
+                let (undo,prior) = try prepare(["restorePrevious":true])
+                let selection = DeliveryGoal.Binding(artifact:key,revision:changed.installed.revision)
+                try model.work.saveAppChanges(["mark":"newer"],surface:model.surfaceForView(changed.target),
+                                              view:changed.target,item:changed.installed)
+                model.projectWorkResult(key)
+                try verify((try? group.outcome(in:model.work)) == .saved,
+                           "Typing during group review leaves a program-only receipt valid")
+                try agent.verifyDestination(selection,tool:.presentUi,arguments:["restorePrevious":true],in:agent.executionLedger)
+                _ = try undo.commit(prior,agent:agent)
+                try verify((try? group.outcome(in:model.work)) == nil,
+                           "An intervening program change invalidates the grouped receipt")
+                let saved = WorkRepository(defaults:defaults)
+                try verify(saved.artifact(key)?.values["mark"] == "newer" &&
+                           saved.design(key)?.markup?.program?.css == nil && saved.view(id)?.selected == key,
+                           "Undo of a local program keeps text entered during verification on the same project")
+                try verify((try? agent.verifyDestination(selection,tool:.presentUi,arguments:["restorePrevious":true],
+                                                        in:agent.executionLedger)) == nil,
+                           "A completed undo breaks the previous program's version lock")
+            }
             guard let item = model.work.artifact(key), item.definition.privateState == true,
                   model.work.update(key, expecting: item.revision, { $0.values["mark"] = later }) else { throw PipelineFailure.execution }
             model.projectWorkResult(key)

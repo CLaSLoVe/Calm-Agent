@@ -6,14 +6,7 @@ struct SettingsView: View {
     @State private var draft: AppSettings
     init(model: AppModel, initialTab: Int = 0) {
         self.model = model
-        var settings = model.settings
-        if settings.main == Endpoint() && settings.profiles.allSatisfy({ $0.endpoint == Endpoint() }) {
-            settings.selectModelProvider(.gpt)
-        } else {
-            settings.ensureProfiles()
-            settings.configureModelProvider()
-        }
-        _draft = State(initialValue: settings)
+        _draft = State(initialValue: model.settings.modelSettingsDraft)
         _selectedTab = State(initialValue: initialTab)
         _connectionDetails = State(initialValue: false)
     }
@@ -37,6 +30,8 @@ struct SettingsView: View {
     @State private var mainResult = ""
     @State private var fastResult = ""
     @State private var testing = ""
+    @State private var verification: Task<Void, Never>?
+    @FocusState private var keyFocus: String?
     @State private var selectedTab = 0
     @State private var advancedDecision = false
     @State private var showServices = false
@@ -56,6 +51,16 @@ struct SettingsView: View {
                 settingsBody.transition(.opacity)
             }
         }.animation(CalmMotion.animation(reduced: model.motionReduced), value: showDailySetup)
+        .onChange(of: model.settingsTabRequested) { _, value in
+            guard let value else { return }
+            showDailySetup = false
+            detail = model.showPermissionsOnOpen ? .permissions : nil
+            model.showPermissionsOnOpen = false
+            selectedTab = value
+            model.settingsTabRequested = nil
+            keyFocus = value == 1 ? draft.mainConnection.keyAccount : nil
+        }
+        .onDisappear { verification?.cancel() }
     }
     private var settingsBody: some View {
         VStack(spacing: 0) {
@@ -66,7 +71,7 @@ struct SettingsView: View {
                     }.buttonStyle(.plain).accessibilityLabel("Back").accessibilityIdentifier("settings-back")
                     Text(detail.rawValue)
                 } else {
-                    Text("Ferrila")
+                    Text(verbatim: FerrilaEdition.name)
                 }
                 Spacer()
             }.font(.system(size: 19, weight: .medium, design: .rounded))
@@ -116,23 +121,15 @@ struct SettingsView: View {
                 optionHeld = NSEvent.modifierFlags.contains(.option)
             }
             .task(id: [draft.mainConnection.keyAccount, draft.fastKeyAccount]) {
-                guard !model.isLiveTest else { return }
+                guard !model.usesModelFixtures else { return }
                 for account in [draft.mainConnection.keyAccount, draft.fastKeyAccount] {
-                    let value = try? await SecretStore.loadAvailable(account)
+                    let value = try? model.modelCredentials.load(account)
                     guard !Task.isCancelled else { return }
                     if let value, !value.isEmpty {
                         savedKeyAccounts.insert(account)
                     } else {
                         savedKeyAccounts.remove(account)
                     }
-                }
-            }
-            .onChange(of: model.settingsTabRequested) { _, value in
-                if let value {
-                    detail = model.showPermissionsOnOpen ? .permissions : nil
-                    model.showPermissionsOnOpen = false
-                    selectedTab = value
-                    model.settingsTabRequested = nil
                 }
             }
             .onChange(of: draft.main) { _, _ in
@@ -142,8 +139,13 @@ struct SettingsView: View {
             }
             .onChange(of: draft.fast) { _, _ in modelNotice = "" }
             .onChange(of: draft.useFast) { _, _ in modelNotice = "" }
-            .onChange(of: mainKey) { _, _ in modelNotice = "" }
-            .onChange(of: fastKey) { _, _ in modelNotice = "" }
+            .onChange(of: mainKey) { _, value in
+                mainResult = ""
+                if !value.isEmpty || modelNotice != "Verified & saved" { modelNotice = "" }
+            }
+            .onChange(of: fastKey) { _, value in
+                if !value.isEmpty || modelNotice != "Verified & saved" { modelNotice = "" }
+            }
             .onChange(of: draft.theme) { _, _ in persistPreferences() }
             .onChange(of: draft.appearance) { _, _ in persistPreferences() }
             .onChange(of: draft.expandOnHover) { _, _ in persistPreferences() }
@@ -166,7 +168,7 @@ struct SettingsView: View {
                     case nil:
                         switch selectedTab {
                         case 0: general
-                        case 1: intelligence
+                        case 1: intelligence.disabled(verification != nil)
                         default: dataSettings
                         }
                     }
@@ -178,15 +180,15 @@ struct SettingsView: View {
                 Divider().opacity(0.4)
                 HStack(spacing: 12) {
                     Label(
-                        modelNotice.isEmpty ? "Save to apply model changes" : modelNotice,
-                        systemImage: modelNotice == "Saved" ? "checkmark.circle" : "lock"
+                        modelNotice.isEmpty ? "Verify your key to apply changes" : modelNotice,
+                        systemImage: modelNotice == "Verified & saved" ? "checkmark.circle" : "lock"
                     )
                     .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
                     Spacer()
-                    Button("Save changes") { save() }
+                    Button(verification == nil ? "Verify & save" : "Verifying…") { save() }
                         .accessibilityIdentifier("save-model-settings")
                         .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction).disabled(
-                            !testing.isEmpty)
+                            !testing.isEmpty || verification != nil)
                 }.padding(.horizontal, 25).padding(.vertical, 18)
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -274,7 +276,7 @@ struct SettingsView: View {
                     disclosure(.browser, "globe") {
                         SystemBrowserSettings(model: model, engine: $draft.browserEngine)
                         if draft.browserEngine == .builtIn, !NativeChromium.available, #available(macOS 15.4, *) {
-                            BrowserExtensionSettings(host: model.extensions, web: model.handoffSource?.webView ?? model.browser.webView)
+                            BrowserExtensionSettings(host: model.extensions) { model.handoffSource?.webView ?? model.browser.webView }
                         }
                         if let error = model.adBlockingError { Text(error).foregroundStyle(.secondary) }
                     }
@@ -437,9 +439,7 @@ struct SettingsView: View {
                         }))
                     entry("Model", placeholder: "Model ID", text: $draft.main.model)
                         .accessibilityIdentifier("custom-model-id")
-                    if draft.main.options.authentication != .none {
-                        keyEntry("API Key", value: $mainKey, account: draft.mainConnection.keyAccount)
-                    }
+                    keyEntry("API Key", value: $mainKey, account: draft.mainConnection.keyAccount)
                     connectionTest("main")
                     DisclosureGroup("Advanced", isExpanded: $connectionDetails) {
                         entry("Connection name", placeholder: "My model", text: Binding(
@@ -564,6 +564,11 @@ struct SettingsView: View {
     var dataSettings: some View {
         VStack(spacing: 12) {
             LocalDataSettingsView(model: model)
+            #if FERRILA_TRACELAB
+            card {
+                TraceLabControls(log: model.traceLab, language: .init(interfaceLanguage: model.settings.preferredInterfaceLanguage))
+            }
+            #endif
             card {
                 VStack(spacing: 6) {
                     destination(.permissions, "hand.raised")
@@ -600,6 +605,11 @@ struct SettingsView: View {
                 savedKeyAccounts.contains(account) ? "Saved key — enter to replace" : "Enter API key", text: value
             ).textFieldStyle(.plain).font(.system(size: 12)).padding(10)
                 .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9)).accessibilityLabel(title)
+                .focused($keyFocus, equals: account)
+                .accessibilityIdentifier(account == draft.mainConnection.keyAccount ? "model-main-key" : "model-fast-key")
+                .onAppear {
+                    if account == draft.mainConnection.keyAccount && !model.hasVerifiedModelKey { keyFocus = account }
+                }
         }
     }
     func testButton(_ which: String, title: String) -> some View {
@@ -615,12 +625,10 @@ struct SettingsView: View {
     }
     func rememberKeyEdit() {
         draft.storeActiveProfile()
-        if draft.decisionKeyReference == nil, !fastKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            keyEdits[draft.fastKeyAccount] = fastKey
+        if draft.decisionKeyReference == nil {
+            keyEdits[draft.fastKeyAccount] = fastKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : fastKey
         }
-        if !mainKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            keyEdits[draft.mainConnection.keyAccount] = mainKey
-        }
+        keyEdits[draft.mainConnection.keyAccount] = mainKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : mainKey
     }
     func restorePreviousProfiles() {
         let panel = NSOpenPanel()
@@ -637,15 +645,16 @@ struct SettingsView: View {
             defer { if accessed { library.stopAccessingSecurityScopedResource() } }
             do {
                 let snapshot = try ModelProfileRecovery.read(library: library)
-                try persistKeyEdits()
-                if !fastKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    try SecretStore.save(fastKey.trimmingCharacters(in: .whitespacesAndNewlines), account: draft.fastKeyAccount)
-                    fastKey = ""
+                rememberKeyEdit()
+                guard keyEdits.isEmpty else {
+                    modelNotice = "Verify or clear your key edits before restoring."
+                    return
                 }
                 let result = try ModelProfileRecovery.restore(snapshot, into: draft, store: SecretStore.store)
                 draft.applyModels(from: result.settings)
                 model.settings.applyModels(from: result.settings)
                 model.savePreferences()
+                model.checkStartupReadiness()
                 savedKeyAccounts = result.savedAccounts
                 mainKey = ""
                 mainResult = ""
@@ -653,17 +662,6 @@ struct SettingsView: View {
                 modelNotice = "Restored \(result.profiles) profiles and available saved keys."
             } catch { modelNotice = error.localizedDescription }
         }
-    }
-    func persistKeyEdits() throws {
-        rememberKeyEdit()
-        if model.isLiveTest { return }
-        for (account, key) in keyEdits {
-            try SecretStore.save(key.trimmingCharacters(in: .whitespacesAndNewlines), account: account)
-            savedKeyAccounts.insert(account)
-        }
-        keyEdits = [:]
-        mainKey = ""
-        fastKey = ""
     }
     func switchProfile(_ id: String) {
         rememberKeyEdit()
@@ -675,6 +673,7 @@ struct SettingsView: View {
         modelNotice = "Save to use this profile"
     }
     func save() {
+        guard verification == nil, testing.isEmpty else { return }
         do {
             rememberKeyEdit()
             draft.configureModelProvider()
@@ -682,12 +681,25 @@ struct SettingsView: View {
             for profile in draft.profiles where profile.id != draft.activeProfileID {
                 try profile.endpoint.options.validate()
             }
-            try persistKeyEdits()
-            model.settings.applyModels(from: draft)
-            if !model.isLiveTest { model.savePreferences() }
-            modelNotice = "Saved"
-            model.checkStartupReadiness()
-        } catch { modelNotice = error.localizedDescription }
+        } catch { modelNotice = error.localizedDescription; return }
+        let candidate = draft
+        let edits = keyEdits.filter { $0.key == candidate.mainConnection.keyAccount || $0.key == candidate.fastKeyAccount }
+        modelNotice = "Verifying API key…"
+        verification = Task {
+            defer { verification = nil }
+            do {
+                try await model.verifyAndSaveModelSettings(candidate, edits: edits)
+                savedKeyAccounts.formUnion(edits.keys)
+                for account in edits.keys { keyEdits[account] = nil }
+                mainKey = ""
+                fastKey = ""
+                modelNotice = "Verified & saved"
+            } catch {
+                guard !Task.isCancelled else { return }
+                modelNotice = error.localizedDescription
+                keyFocus = candidate.mainConnection.keyAccount
+            }
+        }
     }
     func test(_ which: String) {
         rememberKeyEdit()
@@ -706,18 +718,9 @@ struct SettingsView: View {
                 try connection.endpoint.options.validate()
                 let key =
                     enteredKey.isEmpty
-                    ? try await connection.loadKey() : enteredKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ? try model.storedModelKey(connection) : enteredKey.trimmingCharacters(in: .whitespacesAndNewlines)
                 if which == "main" {
-                    let tool = ToolSchema.function(
-                        "connection_check", "Confirm tool support", ["ok": ["type": "boolean"]], required: ["ok"])
-                    let response = try await ModelClient.complete(
-                        endpoint: connection.endpoint, key: key,
-                        messages: [["role": "user", "content": "Call connection_check with ok=true."]], tools: [tool],
-                        reasoning: false, requiredTool: "connection_check")
-                    let raw = try StructuredResponse.arguments(response, named: "connection_check", allowJSON: false)
-                    guard let result = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
-                        result["ok"] as? Bool == true
-                    else { throw AppError.message("Connected, but the model did not confirm tool support.") }
+                    _ = try await model.verifyModelKey(key, for: connection)
                     if combinedGPT {
                         do {
                             let result = try await DecisionClient.judge(

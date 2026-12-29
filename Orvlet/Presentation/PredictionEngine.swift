@@ -171,7 +171,7 @@ final class PredictionEngine {
     }
 
     var canShareSelection: Bool {
-        enabled && anticipate && cloudCompletionEnabled && model.settings.modelProvider == .gpt &&
+        model.hasVerifiedModelKey && enabled && anticipate && cloudCompletionEnabled && model.settings.modelProvider == .gpt &&
             ModelProvider.provider(for: model.settings.mainConnection.endpoint) == .gpt
     }
 

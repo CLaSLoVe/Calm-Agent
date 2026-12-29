@@ -1,23 +1,23 @@
-# Runs without network inside the packaged interpreter. Each miss returns a
-# registry record identifier to the broker, never a command or arbitrary URL.
+# Runs without network inside the packaged interpreter. Missing records are
+# returned as package identifiers, never commands or arbitrary URLs.
 import sys, pathlib, re, json
-wheel = next((pathlib.Path(sys.prefix)/'lib/python3.13/ensurepip/_bundled').glob('pip-*.whl'))
-sys.path.insert(0,str(wheel))
-from pip._vendor.packaging.requirements import Requirement
-from pip._vendor.packaging.specifiers import SpecifierSet
-from pip._vendor.packaging.tags import sys_tags
-from pip._vendor.packaging.utils import canonicalize_name, parse_wheel_filename
-from pip._vendor.packaging.version import Version, InvalidVersion
-
 data = json.load(open(sys.argv[1]))
 python = data['python']
 registry = data['records']
+if python:
+    wheel = next((pathlib.Path(sys.prefix)/'lib/python3.13/ensurepip/_bundled').glob('pip-*.whl'))
+    sys.path.insert(0,str(wheel))
+    from pip._vendor.packaging.requirements import Requirement
+    from pip._vendor.packaging.specifiers import SpecifierSet
+    from pip._vendor.packaging.tags import sys_tags
+    from pip._vendor.packaging.utils import canonicalize_name, parse_wheel_filename
+    from pip._vendor.packaging.version import Version, InvalidVersion
 tags = {v:i for i,v in enumerate(sys_tags())} if python else {}
 
 class Missing(Exception): pass
 def record(name,version=''):
     key = name+'@'+version
-    if key not in registry: raise Missing(name,version)
+    if key not in registry: raise Missing((name,version))
     return registry[key]
 
 def acceptable(version, constraint):
@@ -58,10 +58,19 @@ def options(name,requirements):
     versions = index['releases' if python else 'versions']
     valid = []
     for raw in versions:
-        try:
-            if all(acceptable(raw,c) for c in requirements): valid.append((Version(raw),raw))
-        except InvalidVersion: continue
-    for _,raw in sorted(valid,reverse=True):
+        if python:
+            try:
+                if all(acceptable(raw,c) for c in requirements): valid.append((Version(raw),raw))
+            except InvalidVersion: continue
+        elif all(acceptable(raw,c) for c in requirements):
+            # The npm range check accepts only numeric major.minor.patch.
+            valid.append((tuple(map(int,raw.split('.'))),raw))
+    valid.sort(reverse=True)
+    # Testing each release in isolation can admit a release candidate even
+    # when a compatible final wheel exists. Preserve explicit prerelease ranges.
+    if python and not any(SpecifierSet(c).prereleases for c in requirements):
+        valid.sort(key=lambda item:item[0].is_prerelease)
+    for _,raw in valid:
         if python:
             candidates = []
             for f in versions[raw]:
@@ -74,7 +83,9 @@ def options(name,requirements):
                 if rank is not None: candidates.append((rank,f))
             if not candidates: continue
             f = min(candidates,key=lambda e:e[0])[1]
-            info = record(name,raw)['info']
+            info = index.get('info') or {}
+            if info.get('version') != raw or 'requires_dist' not in info:
+                info = record(name,raw)['info']
             edges = []
             for dep in info.get('requires_dist') or []:
                 req = Requirement(dep)
@@ -94,6 +105,10 @@ def options(name,requirements):
 def solve(pending,chosen):
     if not pending: return chosen
     name,rules = next(iter(pending.items()))
+    # Keep the resolver's search order. The broker may prefetch the other
+    # pending names, but only the first is required on this search branch.
+    if name+'@' not in registry:
+        raise Missing(*((key,'') for key in pending if key+'@' not in registry))
     for version,edges,lock in options(name,rules):
         rest = {k:list(v) for k,v in pending.items() if k!=name}
         selected = {**chosen,name:{**lock,'package':name,'version':version}}
@@ -113,5 +128,5 @@ try:
     result = solve(initial,{})
     reply = {'locks':list((result or {}).values())}
 except Missing as missing:
-    reply = {'need':missing.args}
+    reply = {'needs':missing.args}
 with open('resolution.json','w') as f: json.dump(reply,f)

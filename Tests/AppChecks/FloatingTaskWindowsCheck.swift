@@ -1067,7 +1067,7 @@ enum FloatingTaskWindowsCheck {
         try StateMachineCheck.require(model.handleCardDelete(in:side, shell:side) && model.pendingCardTrash[id]?.owner == id,
             "Delete on the selected attached card starts the undoable countdown", &checks)
         guard var early = model.pendingCardTrash[id] else { throw PipelineFailure.execution }
-        early.deadline = nil
+        early.phase = .arriving
         model.undoCardTrash(id, countdown: early)
         try StateMachineCheck.require(model.pendingCardTrash[id] == nil && !model.collapsed,
             "Undo from the first frame of keyboard deletion still restores the attached card after the clock starts", &checks)

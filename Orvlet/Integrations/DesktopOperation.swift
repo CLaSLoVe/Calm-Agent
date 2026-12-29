@@ -31,6 +31,7 @@ final class DesktopOperation: Identifiable {
     }
 
     let id = UUID()
+    var trace: RequestTrace?
     let launchRequest: String?
     let action: Action
     let appName: String

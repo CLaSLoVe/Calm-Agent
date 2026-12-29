@@ -106,13 +106,19 @@ extension AppModel {
     }
 
     func projectWorkView(_ id: UUID) throws {
+        var shelf = sideTasks
+        try projectWorkView(id, into: &shelf)
+        sideTasks = shelf
+    }
+
+    private func projectWorkView(_ id: UUID, into shelf: inout [SideTask]) throws {
         guard let view = work.view(id) else { return }
         for artifactID in view.artifacts { rollDailyJournal(artifactID) }
         guard let artifact = work.artifact(view.selected) else { return }
         if view.closed == true {
-            if artifact.native?.id == id, let index = sideTasks.firstIndex(where: { $0.id == id }) {
-                sideTasks[index].hidden = true
-            } else { sideTasks.removeAll { $0.id == id } }
+            if artifact.native?.id == id, let index = shelf.firstIndex(where: { $0.id == id }) {
+                shelf[index].hidden = true
+            } else { shelf.removeAll { $0.id == id } }
             return
         }
         if var native = artifact.native, view.layout == .single {
@@ -131,12 +137,12 @@ extension AppModel {
                 native.intrinsicCardHeight = height
                 if native.markup != nil { native.markup?.height = height }
             }
-            if let index = sideTasks.firstIndex(where: { $0.id == id }) { sideTasks[index] = native }
-            else { sideTasks.append(native) }
+            if let index = shelf.firstIndex(where: { $0.id == id }) { shelf[index] = native }
+            else { shelf.append(native) }
             return
         }
         let surface = try surfaceForView(view).validated()
-        var task = sideTasks.first { $0.id == id } ?? view.context?.materialize(view)
+        var task = shelf.first { $0.id == id } ?? view.context?.materialize(view)
             ?? SideTask(id: id, kind: .workspace, title: view.title)
         task.kind = .workspace
         if task.attachmentCollection == true {
@@ -159,23 +165,49 @@ extension AppModel {
         task.hidden = view.hidden
         task.generated = true
         task.interfaceIssue = nil
-        if let i = sideTasks.firstIndex(where: { $0.id == id }) { sideTasks[i] = task }
-        else { sideTasks.append(task) }
+        if let i = shelf.firstIndex(where: { $0.id == id }) {
+            if shelf[i].markup?.program != task.markup?.program {
+                // Keep the last fitted frame while the new document loads, but
+                // discard delayed measurements from its predecessor.
+                if selectedTaskID == id {
+                    pendingAttachedFit?.cancel()
+                    pendingAttachedFit = nil
+                }
+                if detachedIDs.contains(id) { floatingWindows.invalidateDocumentMeasurement(id) }
+            }
+            shelf[i] = task
+        } else { shelf.append(task) }
     }
+
     func projectWorkResult(_ id: UUID) {
+        projectWorkResults([id])
+    }
+
+    // One publication per commit. Each dependent view sees the whole batch,
+    // and observers never scan an intermediate shelf for every single card.
+    func projectWorkResults(_ changed: Set<UUID>) {
+        guard !changed.isEmpty else { return }
+        var shelf = sideTasks
+        var results = [(id: UUID, issue: String?)]()
         for view in work.snapshot.views.values {
             let sources = (view.markup ?? work.design(view.selected)?.markup)?.program?.sources
-            guard view.artifacts.contains(id) || sources?.contains(where:{ $0.result == id }) == true else { continue }
+            guard view.artifacts.contains(where: changed.contains) ||
+                  sources?.contains(where: { changed.contains($0.result) }) == true else { continue }
             do {
-                try projectWorkView(view.id)
-                resolveTaskIssue(view.id, source: .interface)
-            }
-            catch {
-                if let i = sideTasks.firstIndex(where: { $0.id == view.id }) {
-                    sideTasks[i].interfaceIssue = userText("结果已保存，界面需要更新。", "Result saved; view needs updating.")
+                try projectWorkView(view.id, into: &shelf)
+                results.append((view.id, nil))
+            } catch {
+                if let i = shelf.firstIndex(where: { $0.id == view.id }) {
+                    shelf[i].interfaceIssue = userText("结果已保存，界面需要更新。", "Result saved; view needs updating.")
                 }
-                reportTaskIssue(view.id, source: .interface, detail: error.localizedDescription)
+                results.append((view.id, error.localizedDescription))
             }
+        }
+        guard !results.isEmpty else { return }
+        sideTasks = shelf
+        for result in results {
+            if let issue = result.issue { reportTaskIssue(result.id, source: .interface, detail: issue) }
+            else { resolveTaskIssue(result.id, source: .interface) }
         }
     }
 
@@ -421,8 +453,12 @@ extension AppModel {
         }
         if operation.kind == .agent {
             let context = AgentContext.modelValues(original.values.merging(fields) { _, new in new }, definition: original.definition)
-            startCommand((operation.prompt ?? "Continue") + "\nResult context: " + JSONText.encode(context),
-                         activityTitle: original.title)
+            let session = userTitle == nil ? nil : requestObserver
+            _ = session?.reuse()
+            RequestTrace.$current.withValue(session?.send()) {
+                startCommand((operation.prompt ?? "Continue") + "\nResult context: " + JSONText.encode(context),
+                             activityTitle: original.title)
+            }
             onResult?(.handedOff)
             return Task { }
         }
@@ -464,11 +500,6 @@ extension AppModel {
         if protected {
             guard userTitle != nil || transfer != nil, boundToOwner() else { return nil }
         }
-        if operation.workflow?.connection == .card, original.cardConnection == nil,
-           transfer == nil, let owner, userTitle != nil {
-            editingCardConnection = owner
-            return nil
-        }
         if workJobs[id] != nil, protected || workJobTokens[id]?.protected == true {
             if let owner, userTitle != nil {
                 let message = userText("上一个操作仍在运行。这次没有提交，输入已保留。","Still running. This input was not submitted.")
@@ -507,7 +538,11 @@ extension AppModel {
         let token = WorkJobToken(progress: progress, workflowOwner: operation.workflow == nil && !protected ? nil : owner,
                                  action: action, protected: protected)
         workJobTokens[id] = token
-        let job = Task { [weak self] in
+        let session = userTitle == nil ? nil : requestObserver
+        let reuse = session?.reuse()
+        let submittedText = operation.workflow?.source == .field && transfer == nil ? fields["input"] : nil
+        let request = operation.workflow?.usesModel == true ? session?.send(submittedText, quizEligible: false) : nil
+        let job = RequestTrace.task(request) { [weak self] in
             guard let self else { return }
             defer {
                 if workJobTokens[id] == token {
@@ -517,6 +552,7 @@ extension AppModel {
                 }
             }
             do {
+                let submittedSettings = settings
                 var definition = pending.definition
                 let values: [String: String]
                 var reminder: GeneratedReminder?
@@ -537,6 +573,7 @@ extension AppModel {
                     let preview: ((String) -> Void)? = live ? { [weak self] text in
                         guard let self, !Task.isCancelled, self.workJobTokens[id] == token,
                               self.work.completionRevision(for:pending) != nil else { return }
+                        if let request { request.session?.streaming(request.id, text: text) }
                         token.send(.progress(text))
                     } : nil
                     let context = transfer.map { grant in
@@ -548,8 +585,8 @@ extension AppModel {
                     let output = try await ProgramAuthority.$context.withValue(context ?? ProgramAuthority.context) {
                         try ProgramAuthority.check()
                         return try await recipe.run(source,model:self,userInitiated:userTitle != nil || transfer != nil,
-                                                    cardModel:pending.cardModel,artifact:pending.id,
-                                                    history:transfer == nil ? pending.workflowContext : [],onStream:preview)
+                                                    cardModel:pending.cardModel,
+                                                    history:transfer == nil ? pending.workflowContext(for: submittedSettings) : [],onStream:preview)
                     }
                     if !boundToOwner() {
                         throw AppError.message(userText("卡片已切换，请在原卡片中重试。","Card changed. Retry on the original card."))
@@ -662,7 +699,9 @@ extension AppModel {
                         item.outputPredatesWorkflow = nil
                     }
                     if let recipe = operation.workflow {
-                        if transfer == nil { item.recordTurn(recipe, input:fields["input"] ?? "", output:responseText) }
+                        if transfer == nil {
+                            item.recordTurn(recipe, input:fields["input"] ?? "", output:responseText, settings:submittedSettings)
+                        }
                         item.values.merge(values) { _, output in output }
                     } else if revision != pending.revision {
                         let edits = item.values.filter { pending.values[$0.key] != $0.value }
@@ -681,6 +720,10 @@ extension AppModel {
                     item.issue = nil
                 }) {
                     onResult?(.committed(revision + 1))
+                    if staged?.isImage == true {
+                        if let reuse { session?.imageReady(reuse) }
+                        else if let trace = RequestRun.current?.trace { trace.session?.imageReady(trace.id) }
+                    }
                     if staged != nil {
                         staged = nil
                         if let old = pending.workflowOutput { attachmentStore.discard(old) }
@@ -688,6 +731,7 @@ extension AppModel {
                     if let url = values["sourceRequest"], definition.apiData != nil { siteMemory.successfulAPI(url, checked: checked) }
                     projectWorkResult(id)
                     token.send(.completed(responseText))
+                    request?.ready(text: responseText.isEmpty ? nil : responseText, cards: owner.map { [$0] } ?? [])
                     if let owner, userTitle != nil { recordToolInteraction(owner, success: true) }
                     resolveTaskIssue(id, source: .data)
                     if let reminder {

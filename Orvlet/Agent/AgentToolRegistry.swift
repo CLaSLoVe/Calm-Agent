@@ -128,7 +128,7 @@ enum AgentToolRegistry {
                 props["appEdit"] = CardProgram.editSchema
                 props["preview"] = ["type":"boolean","description":"With app or appEdit, return a screenshot and controls on fictional data without publishing or executing host actions. Omit complete and resubmit desired changes to publish."]
                 props["patch"] = ["type": "boolean", "description": "For an existing local card set true and supply its title plus only the changed parts. Merge state by key and actions by ID. Omitted data, actions, tray, schedule and layout are kept. Check changed code actions. Supply a complete form or markup only when changing layout."]
-                props["restorePrevious"] = ["type": "boolean", "description": "Only when the user asks to undo a local card edit. Supply title and restorePrevious:true alone to go back one retained program version, keeping compatible current data."]
+                props["restorePrevious"] = ["type": "boolean", "description": "Only when asked to undo a local edit. Supply title and restorePrevious:true without content edits. Keeps compatible current data. Set complete:true for the final delivery."]
                 props["fileView"] = CollectionDesign.componentSchema
                 props["attachmentTray"] = ["type": "boolean", "description": "Add native clipboard image paste, file drop, drag-out copies, local storage and preview to this card. Separate from script fields. Use fileView.detail for isolated local processing of individual items."]
                 props["behavior"] = [
@@ -144,7 +144,7 @@ enum AgentToolRegistry {
         }
     }()
 
-    static func brief(_ tool: [String: Any], editing: Bool = false) -> [String: Any] {
+    static func brief(_ tool: [String: Any], editing: Bool = false, firstStep: Bool = false) -> [String: Any] {
         guard var function = tool["function"] as? [String: Any], let name = function["name"] as? String,
               var parameters = function["parameters"] as? [String: Any],
               var fields = parameters["properties"] as? [String: Any] else { return tool }
@@ -180,7 +180,7 @@ enum AgentToolRegistry {
                 fields["steps"] = compact
             }
         case "present_ui":
-            function["description"] = "Build interactive software. Prefer appEdit for changes. Load present_ui for host actions, model workflows (including user-configured connections), live data or combined components.\n" + CalmVisualStyle.toolDesign
+            function["description"] = "Build interactive software. Prefer appEdit for changes. Load present_ui for host actions, model workflows using the active connection in Settings, live data or combined components.\n" + CalmVisualStyle.toolDesign
             keys = editing ? ["title","usage","state","app","fileView","appEdit","patch","restorePrevious","preview","run_id","editReply"] : ["title","usage","state","app","fileView","preview","run_id","editReply"]
             if let view = fields["fileView"] as? [String:Any] {
                 var compact = ToolSchema.structure(view)
@@ -191,7 +191,7 @@ enum AgentToolRegistry {
                 guard var schema = fields[field] as? [String:Any],
                       var parts = schema["properties"] as? [String:Any] else { return tool }
                 if field == "app" {
-                    schema["description"] = "Body HTML, fluid CSS from 300px, JS after DOM creation. Use resourceBindings for data files. App file inputs read only chosen files, independently of task attachments. For scripts use app.dependencies with public URL and sha256 or npm name and constraint. Libraries load before app.script. No network or inline handlers. Keep data-copy updated on visible buttons. Their copyresult event reports success as a boolean in event.detail. For images set data-copy-type to the MIME and data-copy to a matching base64 data URL or serialized SVG. Restore string state on load. Script and valueKey are optional. A valueKey must name a declared state field other than title, status or detail. Test real interactions with checks in order using fictional values. Verify visible text and saved state. " + CardProgram.receiptGuidance + " " + CardProgram.pasteGuidance + " " + ProjectSignal.guidance + " " + DeviceCapability.previewContract
+                    schema["description"] = "Body HTML, fluid CSS from 300px, JS after DOM creation. Use resourceBindings for data files. App file inputs read only chosen files, independently of task attachments. Use require(name) in app.script for named npm dependencies (single-file CommonJS, no globals). Pinned URL scripts with sha256 run before app.script. No network or inline handlers. Keep data-copy updated on visible buttons. Their copyresult event reports success as a boolean in event.detail. For images set data-copy-type to the MIME and data-copy to a matching base64 data URL or serialized SVG. Restore string state on load. Script and valueKey are optional. A valueKey must name a declared state field other than title, status or detail. Test real interactions with checks in order using fictional values. Verify visible text and saved state. " + CardProgram.receiptGuidance + " " + CardProgram.pasteGuidance + " " + ProjectSignal.guidance + " " + DeviceCapability.previewContract
                 }
                 if var checks = parts["checks"] as? [String:Any], var step = checks["items"] as? [String:Any] {
                     step["description"] = field == "appEdit" ? "Same checks as app. Omit to keep existing checks." :
@@ -205,6 +205,7 @@ enum AgentToolRegistry {
                         // Keep the link to the interaction declaration on the actual field.
                         // The separate top-level goal is a numeric delivery index.
                         compact["goal"] = props["goal"]
+                        compact["resultSelector"] = props["resultSelector"]
                         step["properties"] = compact
                         step["description"] = (step["description"] as? String ?? "") +
                             " Setup steps take no goal. On the action that causes each requested effect, set goal to its interaction ID and assert a result different from the prior step. Use expect for saved string values, resultSelector with text for exact displayed output or visual:true for a changing region."
@@ -217,18 +218,69 @@ enum AgentToolRegistry {
                 fields[field] = schema
             }
         case "run_code":
-            keys = ["code","input","useLocalText","priorDocuments","replyKey"]
+            keys = ["code","input","useLocalText","priorDocuments","replyKey","dependencies"]
             function["description"] = "Run isolated JS function body with input and state. Return {state:{key:value}}. No DOM/network/files except bound materials. For result bindings load run_code."
+        case "run_python":
+            keys = ["code","input","dependencies","useAttachments"]
+            function["description"] = "Run isolated Python 3.13 with the inputs dict. No network, shell or personal files. Files persist in this request only. After a successful run use publish_files for verified file delivery. Load run_python for additional bindings."
         default: return tool
         }
         let required = Set(parameters["required"] as? [String] ?? [])
         if fields["complete"] != nil { fields["complete"] = ["type":"boolean","description":"True on the last delivery."] }
-        let visible = keys.union(required).union(["authorization","complete","replyToTurn","localTextKey","resourceBindings","retainFiles","removeResources","hostCalls","resourceRanges","retainLocalFiles"])
+        var visible = keys.union(required).union(["authorization","complete","replyToTurn"])
+        // An initial calculation has no earlier run or resource handles. Keep
+        // the full interfaces available through load_tools and after binding.
+        if !firstStep || (name != "run_python" && name != "run_code") {
+            visible.formUnion(["localTextKey","resourceBindings","retainFiles","removeResources","hostCalls","resourceRanges","retainLocalFiles"])
+        }
         parameters["properties"] = fields.filter { visible.contains($0.key) }
         function["parameters"] = parameters
         var result = tool
         result["function"] = function
         return result
+    }
+
+    static func editMenu(_ tool: [String:Any], interactions: [String], hasHostActions: Bool = true) -> [String:Any] {
+        guard let function = tool["function"] as? [String:Any],
+              let parameters = function["parameters"] as? [String:Any],
+              let fields = parameters["properties"] as? [String:Any],
+              let edit = fields["appEdit"] as? [String:Any] else { return brief(tool,editing:true) }
+        let required = parameters["required"] as? [String] ?? []
+        let keys = Set(required + ["appEdit","state","patch","complete","title","usage","editReply","restorePrevious","authorization"])
+        var shown = fields.filter { keys.contains($0.key) }
+        if var state = shown["state"] as? [String:Any] {
+            state["description"] = "Declare defaults only for new save keys. Existing private values stay on the device. Test inputs belong in appEdit.testState."
+            shown["state"] = state
+        }
+        var change = ToolSchema.structure(edit)
+        guard var parts = change["properties"] as? [String:Any] else { return brief(tool,editing:true) }
+        // This menu is only offered for the published version. A draft ID
+        // exists exclusively after a rejected edit, in the repair menu.
+        parts["base"] = nil
+        if var checks = parts["checks"] as? [String:Any], var step = checks["items"] as? [String:Any],
+           var properties = step["properties"] as? [String:Any] {
+            if !hasHostActions {
+                for key in ["action","submitted","sampleProgress"] { properties[key] = nil }
+            } else {
+                properties["action"] = ["type":"string","description":"Registered host action ID only. Omit for local clicks."]
+            }
+            // The delivery index and per-interaction proof IDs are distinct.
+            // Keep the proof at the point where the model supplies the step.
+            properties["goal"] = ["type":"string","description":"Use the exact interaction ID on the triggering step. Omit on setup and label checks."]
+            step["properties"] = properties
+            checks["items"] = step
+            if !interactions.isEmpty {
+                checks["description"] = "Exercise every declared interaction in order. Use each of these IDs as checks[].goal on a step that proves a change: " + JSONText.encode(interactions) + ". Keep unrelated working checks."
+            }
+            parts["checks"] = checks
+        }
+        change["properties"] = parts
+        shown["appEdit"] = change
+        return ToolSchema.function("present_ui", """
+            Revise the inspected program with appEdit. Send changed sections or unique literal edits. Preserve live state, working features and unrelated styling. Omit unchanged checks. For changed checks choose fictional testState one step from the desired transition. A selector alone clicks. Use exact text with resultSelector and expect for saved values. Use visibleText for existing output. A repeated local action needs the same assertions and a fresh save. Keep editReply brief. Load workspace for more fields or a replacement app.
+            \(CalmVisualStyle.editDesign)
+            \(CardProgram.stateGuidance)
+            """ + " " + CardProgram.checkGuidance, shown, required:required)
     }
 
     static let parameters: [String: [String: Any]] = Dictionary(uniqueKeysWithValues: definitions.compactMap { item in
@@ -243,7 +295,10 @@ enum AgentToolRegistry {
             let properties = parameters[name]?["properties"] as? [String:Any]
             for field in ["operation","action"] {
                 let schema = properties?[field] as? [String:Any]
-                operations.formUnion(schema?["enum"] as? [String] ?? [])
+                // Optional enum fields include JSON null in the closed schema.
+                // Retain their actual action IDs when checking a declaration.
+                let values = schema?["enum"] as? [Any] ?? []
+                operations.formUnion(values.compactMap { $0 as? String })
             }
         }
         return operations

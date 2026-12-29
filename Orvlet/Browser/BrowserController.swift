@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import Combine
 import WebKit
 
 enum PageActionFailure: String, LocalizedError, ConfirmedOperationFailure {
@@ -18,9 +19,10 @@ struct PageReadUnavailable: LocalizedError {
 }
 
 @MainActor
-final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     let id: UUID
     var lastState: [String: Any] = [:]
+    var musicStartup: (id: String, seconds: TimeInterval)?
     private var pendingMediaReplacement: (failed: String, next: String)?
     private var attemptedMediaSources = Set<String>()
     private var lastObservedNavigation: Int?
@@ -179,7 +181,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
                                 }
                             }
                         }
-                        else { _ = try? await webView.evaluateJavaScript(
+                        else if let webView = loadedWebView { _ = try? await webView.evaluateJavaScript(
                             "window.__orvletPlayback?.setHeld(\(playbackSuspended ? "true" : "false")); true") }
                         if playbackSuspended { await pauseMedia() }
                         if revision == policyRevision { appliedPlaybackRevision = revision }
@@ -206,12 +208,33 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     private(set) var disposed = false
     unowned let model: AppModel
     let windowPlayer: WindowPlayer
-    let webView: WKWebView
+    // A page ID is also used by command routing and teardown. Neither needs
+    // to start WebKit or wait for its system services.
+    private var websiteDataStore: WKWebsiteDataStore?
+    var siteData: WKWebsiteDataStore {
+        if let loadedWebView { return loadedWebView.configuration.websiteDataStore }
+        if let websiteDataStore { return websiteDataStore }
+        let store = WKWebViewConfiguration.orvletSiteBrowser().websiteDataStore
+        websiteDataStore = store
+        return store
+    }
+    @Published private(set) var loadedWebView: WKWebView?
+    var webView: WKWebView {
+        if let loadedWebView { return loadedWebView }
+        return makeWebView()
+    }
     private(set) var systemPage: SystemBrowserPage?
     private var systemFailure: String?
-    var currentURL: URL? { systemPage == nil ? webView.url : (lastState["url"] as? String).flatMap(URL.init(string:)) }
+    var currentURL: URL? { systemPage == nil ? loadedWebView?.url : (lastState["url"] as? String).flatMap(URL.init(string:)) }
+    private func preparePage() async throws {
+        let generation = navigationGeneration
+        if loadedWebView == nil { try await WebRenderer.shared.wait() }
+        try Task.checkCancellation()
+        guard !disposed, generation == navigationGeneration else { throw CancellationError() }
+    }
     func evaluate(_ script: String) async throws -> Any? {
         if let systemPage { try await systemPage.ready(); return try await systemPage.evaluate(script) }
+        try await preparePage()
         return try await webView.evaluateJavaScript(script)
     }
     func applyReminderMusicDucking() {
@@ -222,14 +245,14 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
             guard let self, !disposed, revision == coordinator.reminderRevision else { return }
             if let systemPage {
                 _ = try? await systemPage.evaluate(script)
-            } else if webView.url != nil {
+            } else if let webView = loadedWebView, webView.url != nil {
                 _ = try? await webView.evaluateJavaScript(script)
             }
         }
     }
     func pauseMedia() async {
         if let systemPage { _ = try? await systemPage.evaluate("document.querySelectorAll('audio,video').forEach(m=>m.pause()); true") }
-        else { await webView.pauseAllMediaPlayback() }
+        else { await loadedWebView?.pauseAllMediaPlayback() }
     }
     func systemBrowserFailed(_ reason: String) {
         guard !disposed else { return }
@@ -264,48 +287,82 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         guard let url = Bundle.main.url(forResource: "browser", withExtension: "js") else { return "" }
         return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
     }
-    init(model: AppModel, id: UUID = UUID()) {
+    // A disposable lookup should not establish the first browsing session
+    // on behalf of the eventual destination. Preserve any existing state,
+    // including extension access. An inconclusive check uses the normal store.
+    static func temporaryReader(model: AppModel, origin: String) async throws -> BrowserController {
+        var store: WKWebsiteDataStore?
+        if model.settings.browserEngine == .builtIn, !model.usesNativeBrowser, model.configuredBrowserHost == nil {
+            let current = model.browser.siteData
+            let empty = try? await DecisionLimit.run(seconds: 0.25) {
+                if #available(macOS 15.4, *) {
+                    await model.extensions.ready()
+                    guard !model.extensions.entries.contains(where: \.enabled) else { return false }
+                }
+                let types = WKWebsiteDataStore.allWebsiteDataTypes()
+                    .subtracting([WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeDiskCache])
+                return await withCheckedContinuation { continuation in
+                    current.fetchDataRecords(ofTypes: types) { continuation.resume(returning: $0.isEmpty) }
+                }
+            }
+            store = empty == true ? .nonPersistent() : current
+        }
+        try Task.checkCancellation()
+        let reader = BrowserController(model: model, websiteDataStore: store)
+        reader.setUserPlaybackPaused(true, origin: origin)
+        return reader
+    }
+
+    init(model: AppModel, id: UUID = UUID(), websiteDataStore: WKWebsiteDataStore? = nil) {
         self.id = id
         self.model = model
+        self.websiteDataStore = websiteDataStore
         windowPlayer = WindowPlayer(model: model)
+        super.init()
+        if let host = model.configuredBrowserHost { systemPage = SystemBrowserPage(host: host, owner: self) }
+        windowPlayer.page = systemPage
+        model.playbackCoordinator.register(self)
+    }
+    private func makeWebView() -> WKWebView {
         let config = WKWebViewConfiguration.orvletSiteBrowser()
+        if let websiteDataStore { config.websiteDataStore = websiteDataStore }
         if model.settings.browserEngine == .builtIn && !model.usesNativeBrowser { if #available(macOS 15.4, *) { model.extensions.configure(config) } }
         config.mediaTypesRequiringUserActionForPlayback = []
         config.userContentController.addUserScript(
             WKUserScript(
-                source: Self.playbackGate(held: true), injectionTime: .atDocumentStart, forMainFrameOnly: false))
+                source: Self.playbackGate(held: playbackSuspended), injectionTime: .atDocumentStart, forMainFrameOnly: false))
         config.userContentController.addUserScript(Self.playbackIntentScript)
         config.userContentController.addUserScript(
             WKUserScript(source: Self.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         AdBlocker.installHelper(in: config.userContentController, enabled: model.settings.blockAds)
-        webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 500, height: 300), configuration: config)
-        super.init()
-        if let host = model.configuredBrowserHost { systemPage = SystemBrowserPage(host: host, owner: self) }
-        else if #available(macOS 15.4, *) { model.extensions.register(webView) }
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 500, height: 300), configuration: config)
+        loadedWebView = webView
+        guard !disposed else { return webView }
+        if systemPage == nil, #available(macOS 15.4, *) { model.extensions.register(webView) }
         windowPlayer.web = webView
-        windowPlayer.page = systemPage
         config.userContentController.add(windowPlayer, contentWorld: .defaultClient, name: "orvletWindowPlayer")
-        model.playbackCoordinator.register(self)
         config.userContentController.add(self, name: "orvlet")
         config.userContentController.add(self, contentWorld: .defaultClient, name: "orvletPlayback")
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.setValue(false, forKey: "drawsBackground")
         webView.allowsBackForwardNavigationGestures = true
+        return webView
     }
     func dispose() {
         guard !disposed else { return }
         disposed = true
         windowPlayer.changed(false)
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "orvletWindowPlayer", contentWorld: .defaultClient)
         systemPage?.stop()
         loading = false
         navigationGeneration += 1
         activeNavigation = nil
         committedNavigation = nil
         playbackPolicyTask?.cancel()
-        if systemPage == nil { if #available(macOS 15.4, *) { model.extensions.unregister(webView) } }
         model.playbackCoordinator.remove(self)
+        guard let webView = loadedWebView else { return }
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "orvletWindowPlayer", contentWorld: .defaultClient)
+        if systemPage == nil { if #available(macOS 15.4, *) { model.extensions.unregister(webView) } }
         webView.stopLoading()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "orvlet")
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "orvletPlayback", contentWorld: .defaultClient)
@@ -350,7 +407,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
                     "held": playbackSuspended,
                 ])
         }
-        let displayedURL = (systemPage?.currentURL ?? webView.url)?.absoluteString
+        let displayedURL = (systemPage?.currentURL ?? loadedWebView?.url)?.absoluteString
         if let failure = failedPlayControl, !loading, displayedURL == address, failure.page != address {
             if model.musicErrors[id] == failure.detail { model.musicErrors[id] = nil }
             failedPlayControl = nil
@@ -367,7 +424,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
                 model.resolveTaskIssue(id, source: .playback, messageID: failure.messageID)
             }
             model.playbackSources.recovered(page)
-            if let replacement = restoredPlaybackReplacement, MusicTrack.videoID(page) == replacement.selected.id {
+            if let replacement = restoredPlaybackReplacement, MusicTrack.sourceID(page) == replacement.selected.id {
                 model.playbackSources.verified(replacement.selected, for: replacement.original)
                 restoredPlaybackReplacement = nil
             }
@@ -417,8 +474,8 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
             model.remember(
                 title: model.webTitle, url: model.webURL, kind: model.mediaType == "video" ? "video" : "audio")
         }
-        model.canGoBack = webView.canGoBack
-        model.canGoForward = webView.canGoForward
+        model.canGoBack = loadedWebView?.canGoBack ?? false
+        model.canGoForward = loadedWebView?.canGoForward ?? false
         model.saveSession()
         model.upsertWebTask()
         model.updateLiveReadings(id, data: data)
@@ -427,6 +484,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         guard !disposed else { return }
+        musicStartup = nil
         activeNavigation = navigation
         sourceAccessIssue = nil
         if failedPlayControl == nil { model.musicErrors[id] = nil }
@@ -602,7 +660,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         """, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .defaultClient)
     }
     private func installUserScripts() {
-        guard systemPage == nil else { return }
+        guard systemPage == nil, let webView = loadedWebView else { return }
         let controller = webView.configuration.userContentController
         controller.removeAllUserScripts()
         WindowPlayer.install(in: controller)
@@ -681,7 +739,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     }
 
     func navigateReading<Value>(
-        to url: String, script: String, timeout: TimeInterval = 10,
+        to url: String, script: String, requiresBridge: Bool = true, timeout: TimeInterval = 10,
         accept: (Any?) throws -> Value?
     ) async throws -> Value {
         let start = Date()
@@ -697,16 +755,20 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
             throw PageReadUnavailable()
         }
         let navigation = try await beginNavigation(url)
+        // A self-contained projection can read data in the committed document
+        // before the page finishes parsing and the document-end bridge loads.
+        let probe = requiresBridge ? "window.__orvlet ? (" + script + ") : null" : script
         var probes = 0
         while Date().timeIntervalSince(start) < timeout {
             try Task.checkCancellation()
-            guard !disposed else { throw CancellationError() }
+            guard !disposed, activeNavigation === navigation else { throw CancellationError() }
             if committedNavigation === navigation {
+                guard sourceAccessIssue == nil else { throw PageReadUnavailable() }
                 probes += 1
-                let value = try await webView.evaluateJavaScript(
-                    "(() => { if (!window.__orvlet) return null; return (" + script + "); })()")
+                let value = try await webView.evaluateJavaScript(probe)
                 try Task.checkCancellation()
-                guard !disposed else { throw CancellationError() }
+                guard !disposed, activeNavigation === navigation else { throw CancellationError() }
+                guard Date().timeIntervalSince(start) < timeout else { throw PageReadUnavailable() }
                 if committedNavigation === navigation, let accepted = try accept(value) {
                     Diagnostics.record("browser_read", ["seconds": Date().timeIntervalSince(start), "probes": probes])
                     return accepted
@@ -717,11 +779,67 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         throw PageReadUnavailable()
     }
 
-    private func beginNavigation(_ raw: String) async throws -> WKNavigation {
+    func navigatePlayback(_ raw: String, music: Bool = true) async throws -> [String: Any] {
+        #if FERRILA_JAMENDO
+        if music, systemPage == nil, let number = JamendoTrack.pageNumber(raw) {
+            return try await navigateJamendo(raw, number: number)
+        }
+        #endif
+        if music, systemPage == nil, let recording = MusicTrack.sourceID(raw) {
+            return try await navigateWebPage(raw, recording: recording)
+        }
+        return try await action(["action": "navigate", "url": raw])
+    }
+
+    private func navigateWebPage(_ raw: String, recording: String? = nil) async throws -> [String: Any] {
+        try Task.checkCancellation()
+        let previous = loadedWebView?.backForwardList.currentItem
+        let started = try await beginNavigation(raw)
+        return try await settledObservation(navigation: true, expectedNavigation: started,
+                                            previousItem: previous, recording: recording)
+    }
+
+    #if FERRILA_JAMENDO
+    private func navigateJamendo(_ raw: String, number: String) async throws -> [String: Any] {
+        let generation = navigationGeneration
+        let revision = playbackGeneration
+        let document = try await Jamendo.document(for: number)
+        try Task.checkCancellation()
+        guard !disposed, navigationGeneration == generation, playbackGeneration == revision else { throw CancellationError() }
+        let navigation = try await beginNavigation(raw, playerDocument: document)
+        // A local audio document has no dynamic page layout to wait for.
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        repeat {
+            try await Task.sleep(for: .milliseconds(40))
+            guard !disposed, activeNavigation === navigation else { throw CancellationError() }
+            guard committedNavigation === navigation, let data = try? await playbackState(),
+                  data["url"] as? String == raw, MusicPlayback(data).trackID == "jamendo:" + number
+            else { continue }
+            guard activeNavigation === navigation, !disposed else { throw CancellationError() }
+            if data["playbackFailed"] as? Bool == true { throw PlaybackSourceUnavailable() }
+            if data["hasMedia"] as? Bool == true {
+                updateState(data)
+                return data
+            }
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        throw PageReadUnavailable()
+    }
+    #endif
+
+    #if DEBUG
+    // Use the same navigation ownership as real loads. Waiting for WebKit's
+    // didStart callback to establish ownership races the first observation.
+    func loadFixtureDocument(_ html: String, baseURL: String) async throws -> WKNavigation {
+        try await beginNavigation(baseURL, playerDocument:html)
+    }
+    #endif
+
+    private func beginNavigation(_ raw: String, playerDocument: String? = nil) async throws -> WKNavigation {
         guard !disposed else { throw CancellationError() }
         guard let url = URL(string: raw), ["http", "https"].contains(url.scheme ?? "") else {
             throw AppError.message("Invalid web address.")
         }
+        try await preparePage()
         if model.browser === self {
             model.saveSession(force: true)
             if !restoringPlayback { model.cancelRestoration() }
@@ -735,7 +853,13 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         navigationCommitted = false
         committedNavigation = nil
         if model.browser === self { ToolExecutionScope.current?.effectStarted = true }
-        guard let navigation = webView.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy)) else {
+        let started: WKNavigation?
+        if let playerDocument {
+            started = webView.loadHTMLString(playerDocument, baseURL: url)
+        } else {
+            started = webView.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy))
+        }
+        guard let navigation = started else {
             throw AppError.message("The page could not start loading.")
         }
         activeNavigation = navigation
@@ -769,9 +893,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
                 } catch is CancellationError { throw CancellationError() }
                 catch { if generation == navigationGeneration { systemBrowserFailed(error.localizedDescription) }; throw error }
             }
-            let previous = webView.backForwardList.currentItem
-            let started = try await beginNavigation(raw)
-            return try await settledObservation(navigation: true, expectedNavigation: started, previousItem: previous)
+            return try await navigateWebPage(raw)
         }
         if let operation = input["action"] as? String, ["back", "forward", "reload"].contains(operation) {
             if model.browser === self { model.cancelRestoration() }
@@ -793,6 +915,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
                 loading = false
                 return try await settledObservation(navigation: true)
             }
+            try await preparePage()
             let previous = webView.backForwardList.currentItem
             let started: WKNavigation?
             switch operation {
@@ -851,8 +974,14 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
         }
         return ["ok": true]
     }
+    static func recordingReady(_ page: [String: Any], expected: String) -> Bool {
+        let media = MusicPlayback(page)
+        return media.trackID == expected && media.ready && !media.ad && !media.ended
+            && (page["readyState"] as? Int ?? 0) >= 2 && page["playbackFailed"] as? Bool != true
+    }
+
     func settledObservation(navigation: Bool = false, expectedNavigation: WKNavigation? = nil,
-                            previousItem: WKBackForwardListItem? = nil) async throws -> [String: Any] {
+                            previousItem: WKBackForwardListItem? = nil, recording: String? = nil) async throws -> [String: Any] {
         let generation = navigationGeneration
         func arrived() throws -> Bool {
             guard let expectedNavigation else { return true }
@@ -876,6 +1005,13 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
             if let current = try? await observe() {
                 guard try arrived() else { continue }
                 latest = current
+                // A playhead or a live counter may change every label between probes.
+                // Only finish navigation here. Playback still needs verified progress.
+                if let recording, let expectedNavigation, committedNavigation === expectedNavigation,
+                   Self.recordingReady(current, expected: recording) {
+                    ready = true
+                    break
+                }
                 let items = current["elements"] as? [[String: Any]] ?? []
                 let fingerprint =
                     (current["url"] as? String ?? "")
@@ -895,11 +1031,12 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKS
     }
     func clearResourceCache() async {
         if let systemPage { _ = try? await systemPage.client?.call("Network.clearBrowserCache"); return }
-        await webView.configuration.websiteDataStore.removeData(
+        await siteData.removeData(
             ofTypes: [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache], modifiedSince: .distantPast)
     }
     func screenshot() async throws -> String {
         if let systemPage { return try await systemPage.screenshot() }
+        try await preparePage()
         let config = WKSnapshotConfiguration()
         config.snapshotWidth = 1000
         let image = try await webView.takeSnapshot(configuration: config)

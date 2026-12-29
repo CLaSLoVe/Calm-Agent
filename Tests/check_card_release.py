@@ -10,6 +10,8 @@ import sys
 from xml.etree import ElementTree
 
 root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root / 'scripts'))
+from webkit_editions import check_bundle, EXPERIMENT
 fixture = '--fixture-app' in sys.argv
 candidate = '--candidate-app' in sys.argv
 if candidate and (fixture or '--allow-live-services' in sys.argv):
@@ -28,6 +30,7 @@ live = '--allow-live-services' in sys.argv
 if live:
     cmd.append('--allow-live-services')
 if candidate:
+    check_bundle(bundle)
     cmd.append('--check-composition')
 env = dict(os.environ, ORVLET_CHECK_STATE=os.environ['ORVLET_RUN_DIR'],
            ORVLET_NATIVE_CHECK_PROFILE=os.environ['ORVLET_RUN_DIR'], PATH='/usr/bin:/bin')
@@ -39,6 +42,33 @@ saved = subprocess.run(['defaults', 'export', result['suite'], '-'], capture_out
 assert saved.returncode or not plistlib.loads(saved.stdout)
 print('Temporary directory and defaults removed')
 if candidate:
+    if result.get('commandIntake') is not True or not result.get('cardGestures'):
+        sys.exit('Missing command recovery or card interaction evidence from the signed app')
+    print('Verified command intake and pre-execution recovery inside the signed app')
+    print('Verified first press, editing gestures and passive exports', len(result['cardGestures']))
+    trash_preview = base64.b64decode(result['trashControl'], validate=True)
+    if not trash_preview.startswith(b'\x89PNG\r\n\x1a\n'):
+        sys.exit('Missing in-place trash confirmation evidence')
+    (Path(os.environ['ORVLET_RUN_DIR']) / 'trash-review.png').write_bytes(trash_preview)
+    print('Verified in-place trash approval, cancellation and enabled Quit menu')
+    bundled = (bundle / 'Contents/Resources/JamendoClientID.txt').is_file()
+    if info['CFBundleIdentifier'] == EXPERIMENT:
+        if result.get('includesJamendoClient') is not bundled or 'automaticUpdates' in result:
+            sys.exit('Unexpected service configuration in the experiment')
+        if os.environ.get('FERRILA_INCLUDE_JAMENDO_CLIENT') == '1' and not bundled:
+            sys.exit('The requested private Jamendo client is missing')
+        if bundled:
+            print('Verified private Jamendo default, device override, reset and opt-out')
+        if info.get('CFBundleName') != 'Ferrila 实验版' or info.get('CFBundleDisplayName') != 'Ferrila 实验版':
+            sys.exit('Missing experiment name')
+        preview = Path(os.environ['ORVLET_RUN_DIR']) / 'experiment-settings.png'
+        print('Verified experiment name, isolated storage and services, shortcut, transcript and event copy')
+    else:
+        if result.get('automaticUpdates') is not True or 'includesJamendoClient' in result:
+            sys.exit('Unexpected standard service or updater configuration')
+        preview = Path(os.environ['ORVLET_RUN_DIR']) / 'standard-settings.png'
+        print('Verified YouTube-only music, no private recorder and the automatic update setting')
+    preview.write_bytes(base64.b64decode(result['settingsPreview'], validate=True))
     if not result.get('composition') or result.get('boundState', {}).get('count') != '17':
         sys.exit('Signed app did not restore the selected calculation or complete the composition checks')
     print('Signed app restored the chosen calculation after a later run and checked edit and page boundaries')

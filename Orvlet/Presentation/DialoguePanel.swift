@@ -34,6 +34,13 @@ struct ConversationAnswerText: View {
 
     var body: some View {
         Text(Self.attributed(text,references:message?.references ?? [])).textSelection(.enabled)
+            #if FERRILA_TRACELAB
+            .background {
+                if let session = model.traceLab.session, let message, !message.isUser {
+                    TraceLabMessage(session: session, message: message.id)
+                }
+            }
+            #endif
             .environment(\.openURL,OpenURLAction { url in
                 guard let owner = message?.taskID, (try? PublicDataClient.url(url.absoluteString)) != nil else { return .discarded }
                 model.openConversationLink(url,owner:owner)
@@ -146,6 +153,7 @@ extension AppModel {
             if !op.action.requiresTakeover && !routineAccess {
                 preferences.set(false,forKey:"permissions.applicationsAndWindows")
             }
+            op.trace?.fail()
             op.cancel()
         }
         dialogueJob?.cancel()
@@ -200,7 +208,8 @@ extension AppModel {
             return
         }
         command = choice.reply
-        sendCommand(answering: dialogueTurns.last?.messageID)
+        acceptedDialogueIndex = index
+        sendCommand(answering: displayedQuestionID)
     }
 
     func requestDesktop(_ operation: DesktopOperation) async throws {
@@ -217,6 +226,7 @@ extension AppModel {
         }
         appendMessage(operation.prompt,isUser:false,taskID:owner,requestID:operation.id,excludedFromRecall:true)
         command = ""
+        operation.trace = RequestTrace.current?.handoff()
         dialogue = .approval(operation)
     }
 
@@ -230,7 +240,7 @@ extension AppModel {
             appendMessage(label,isUser:true,taskID:owner,requestID:operation.id,excludedFromRecall:true)
         }
         dialogue = .thinking
-        dialogueJob = Task {
+        dialogueJob = RequestTrace.task(operation.trace) { [self] in
             do { try await performDesktop(operation, remember: remember) }
             catch is CancellationError {} catch {
                 guard !Task.isCancelled else { return }
@@ -245,6 +255,7 @@ extension AppModel {
         commandActivity?.detail = settings.commandBarLanguage.text("正在操作应用", "Performing action")
         let receipt = try await operation.approve()
         try Task.checkCancellation()
+        RequestTrace.current?.ready(text: receipt)
         if remember { routineAccess = true }
         guard pendingCommandUnedited else { dialogue = nil; resumeParkedCommand(); return }
         command = ""

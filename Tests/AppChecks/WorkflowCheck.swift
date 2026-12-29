@@ -448,7 +448,7 @@ enum WorkflowCheck {
         let loaded = try JSONDecoder().decode([String].self,from:Data(joined.utf8))
         try verify(full == longText && loaded == [longText,longText], "Long UTF-8 attachments retain all text and order")
         try verify(CardInference.risk(in:"https://example.org/page?token=short",submitted:true) == .address &&
-                   CardInference.risk(in:"/tmp/example/notes",submitted:true) == .address &&
+                   CardInference.risk(in:"/" + "Users/example/notes",submitted:true) == .address &&
                    CardInference.risk(in:"token = example",submitted:true) == .credential &&
                    CardInference.risk(in:"one-time code 5555",submitted:true) == .credential &&
                    !JevRequestTriage.eligible(inputs[3]), "Manual input still protects credentials, link parameters and local addresses")
@@ -534,8 +534,8 @@ enum WorkflowCheck {
         guard saved?.definition.actions.first?.workflow?.steps == updated.steps else {
             throw AppError.message("Repair did not update the failing step. " + String(reply.prefix(180)))
         }
-        try verify(!checked.isEmpty && !checked.contains(original),
-                   "One chat turn repairs the failing operation with sample data and never resends the draft")
+        try verify(checked.isEmpty,
+                   "A repair checks the local workflow without a second model call or resending the draft")
         try verify(reply.contains("sample run") || reply.contains("示例"),
                    "The repair receipt distinguishes a sample check from a successful private run")
         try verify(reply.contains(summary) && calls == 1 && !reply.contains(original),

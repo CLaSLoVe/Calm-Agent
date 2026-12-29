@@ -305,6 +305,7 @@ enum CardLayoutFailure: String, LocalizedError {
 extension CardMarkup {
     @MainActor func checkWorkflowLayout(_ plan: ProjectProgram) async throws -> (layout:String, height:Double) {
         guard !hasOutput || plan.hasTextPreview else { throw CardLayoutFailure.output }
+        try await WebRenderer.shared.wait()
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 300, height: min(900, max(100, height))), configuration: config)
@@ -358,6 +359,7 @@ extension CardMarkup {
                                              after:[String:String], expected:[String:String]) async throws {
         let keys = Set(expected.keys).intersection(Self.bindingKeys(in:html))
         guard !keys.isEmpty else { return }
+        try await WebRenderer.shared.wait()
         let config=WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         let bridge=HTMLCardView.Coordinator()
@@ -449,7 +451,7 @@ struct HTMLCardView: NSViewRepresentable {
         if project != nil && !compact {
             CardVisibility.install(config,world:CardObjects.world)
             view = CardObjectView(frame:.zero,configuration:config)
-        } else { view = WKWebView(frame:.zero,configuration:config) }
+        } else { view = CardContentView(frame:.zero,configuration:config) }
         view.setValue(false, forKey: "drawsBackground")
         view.navigationDelegate = coordinator
         coordinator.view = view
@@ -647,7 +649,7 @@ struct HTMLCardView: NSViewRepresentable {
             html[data-compact=false] #surface{padding:12px 14px}
             html[data-compact=false] #surface:has(> :is(main,article,section,form,div):only-child){padding:0}
             html[data-compact=false] #surface > :is(main,article,section,form,div):only-child{
-              padding:12px 14px;min-height:100%;--ferrila-surface:1
+              padding:12px 14px;\(CalmVisualStyle.surfaceSizing);--ferrila-surface:1
             }
             \(CardSymbols.css(for: fragment))
             }

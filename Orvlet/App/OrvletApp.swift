@@ -5,6 +5,19 @@ import SwiftUI
 @main
 enum OrvletEntry {
     static func main() {
+        #if FERRILA_JAMENDO
+        if CommandLine.arguments.dropFirst().elementsEqual(["--configure-jamendo"]) {
+            guard let value = readLine(), !value.isEmpty else { exit(2) }
+            do {
+                try MainActor.assumeIsolated {
+                    guard Jamendo.source != .saved else { return }
+                    try Jamendo.configure(value)
+                    guard Jamendo.source == .saved else { throw CocoaError(.fileWriteUnknown) }
+                }
+                return
+            } catch { exit(1) }
+        }
+        #endif
         if CommandLine.arguments.dropFirst().elementsEqual(["--check-selection-read"]) { SelectionProbe.run() }
         if CommandLine.arguments.contains("--check-selection-access") {
             print(AXIsProcessTrusted() ? "accessibility: granted" : "accessibility: unavailable")
@@ -45,7 +58,7 @@ enum OrvletEntry {
                         .allSatisfy({ $0.processIdentifier == getpid() }) else {
                         throw AppError.message("Quit Ferrila before clearing agent memory.")
                     }
-                    let lock = try reset.acquire(exclusive:true, wait:false)
+                    let lock = try reset.acquire(exclusive:true)
                     defer { close(lock) }
                     if !reset.pending { try reset.request() }
                     try reset.finish()
@@ -57,10 +70,7 @@ enum OrvletEntry {
         var profileLock: Int32?
         if !MemoryDatabase.runsChecks {
             do { profileLock = try reset.enter() } catch {
-                let alert = NSAlert()
-                alert.messageText = "Ferrila could not open its local data"
-                alert.informativeText = error.localizedDescription
-                alert.runModal()
+                reportStartupFailure(error)
                 return
             }
         }
@@ -71,6 +81,30 @@ enum OrvletEntry {
             if DebugHarness.startStandalonePilot() { return }
         #endif
         OrvletApp.main()
+    }
+
+    /// No AppModel or normal status item exists when the profile fails to open.
+    private static func reportStartupFailure(_ error: Error) {
+        guard !CommandLine.arguments.contains("--background-checks") else {
+            FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
+            exit(1)
+        }
+        let app = NSApplication.shared
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.title = FerrilaEdition.name
+        let menu = NSMenu()
+        let quit = "Quit " + FerrilaEdition.name
+        menu.addItem(withTitle: quit, action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = app
+        item.menu = menu
+        Task { @MainActor in
+            let alert = NSAlert()
+            alert.messageText = "Ferrila could not open its local data"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: quit)
+            _ = try? await OperationPrompts().answer(alert, until: .now + .seconds(90))
+            app.terminate(nil)
+        }
+        withExtendedLifetime(item) { app.run() }
     }
 }
 
@@ -103,6 +137,7 @@ final class ShellPanel: NSPanel {
         movingByGesture = active
         onMoveInteraction?(active)
     }
-    override var canBecomeKey: Bool { true }
+    // A nonactivating panel can still take keyboard focus on mouse-down.
+    override var canBecomeKey: Bool { NSApp.activationPolicy() != .prohibited }
     override var canBecomeMain: Bool { false }
 }

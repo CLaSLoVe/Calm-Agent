@@ -185,8 +185,17 @@
             let drained = try await model.compactTaskMemory(owner)
             try require(!drained && requests == 2, "A retry at the committed boundary makes no additional summary request")
             let reopened = AppModel(defaults: defaults, memoryURL: db)
+            endpoint.options.authentication = .bearer
+            endpoint.model = AcceptanceModel.name
+            endpoint.options.parameters = #"{"service_tier":"default"}"#
             reopened.settings.main = endpoint
             reopened.settings.useFast = false
+            let credentials = LocalCredentials(directory: root.appendingPathComponent("credentials"))
+            reopened.testCredentials = credentials
+            try credentials.save("fixture-verified", account: reopened.settings.mainConnection.keyAccount)
+            reopened.checkModelConnections()
+            await reopened.connectionCheckTask?.value
+            try require(reopened.hasVerifiedModelKey, "The reopened memory executor verifies its local model credential")
             reopened.sideTasks = [SideTask(id: owner, kind: .result, title: "持仓")]
             let reply = try await reopened.agent.run("导出时用什么币种？只回复币种。", taskID: owner)
             try require(reply == "美元", "Reopened executor sends corrected currency and original market on the wire and delivers the USD answer")

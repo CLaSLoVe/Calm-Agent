@@ -10,6 +10,15 @@ struct RuntimeTask {
     var dataUpdatedAt: Date?
     var resumeOnHistoryRestore: Bool?
     var deliverDocument: RuntimeDocument?
+
+    func allowsControl(_ operation: String) -> Bool {
+        switch operation {
+        case "pause", "stop": return true
+        case "resume", "restart", "refresh":
+            return spec.refresh?.events?.file == nil || state.access?.selection != nil
+        default: return false
+        }
+    }
 }
 
 @MainActor

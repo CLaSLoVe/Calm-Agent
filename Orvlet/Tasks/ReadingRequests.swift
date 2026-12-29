@@ -141,8 +141,8 @@ final class ReadingRequests {
         return true
     }
 
-    func submit(_ text: String, id: UUID, messageID: UUID? = nil) {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    func submit(_ original: String, id: UUID, messageID: UUID? = nil) {
+        let text = original.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, let i = index(id), var content = model.sideTasks[i].reading else { return }
         jobs.removeValue(forKey: id)?.task.cancel()
         content.messageID = messageID ?? model.appendMessage(text, isUser: true, taskID: id)
@@ -158,7 +158,7 @@ final class ReadingRequests {
         model.recordTaskEvent(id, "follow-up")
         model.sideTasks[i].status = "Working…"
         model.commitTaskChanges()
-        run(id)
+        run(id, followUp: original)
     }
 
     func retrySource(_ id: UUID) -> ChatMessage? {
@@ -235,13 +235,14 @@ final class ReadingRequests {
         return i
     }
 
-    private func run(_ id: UUID, source: TaskSource.Page? = nil, selection: String? = nil, selectionKey: String? = nil) {
+    private func run(_ id: UUID, followUp: String? = nil, source: TaskSource.Page? = nil, selection: String? = nil, selectionKey: String? = nil) {
         guard let i = index(id), let content = model.sideTasks[i].reading else { return }
         let profile = model.settings.mainConnection
         let workload = ModelWorkload.card(content.cardModel ?? model.settings.defaultCardModel)
         let document = selectionKey ?? source.map { PredictionEngine.sourceKey($0.browser) }
         let attempt = UUID()
-        let job = Task { [weak self] in
+        let trace = RequestTrace.current ?? model.requestObserver?.send(followUp ?? content.prompt)
+        let job = RequestTrace.task(trace) { [weak self] in
             guard let self else { return }
             defer { if jobs[id]?.attempt == attempt { jobs[id] = nil } }
             guard !Task.isCancelled else { return }
@@ -279,6 +280,7 @@ final class ReadingRequests {
             let paint: (String) -> Void = { [weak self] text in
                 guard let self, let i = self.activeIndex(id, attempt: attempt, message: content.messageID) else { return }
                 guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                if let trace { trace.session?.streaming(trace.id, text: text) }
                 self.model.sideTasks[i].reading?.answer = text
                 self.reveal(id, content: content)
             }
@@ -291,8 +293,9 @@ final class ReadingRequests {
                 model.sideTasks[i].reading?.answer = answer
                 if selection != nil { model.sideTasks[i].reading?.requiresPage = false }
                 model.sideTasks[i].detail = String(answer.prefix(120))
-                model.appendMessage(answer, isUser: false, taskID: id)
+                let response = model.appendMessage(answer, isUser: false, taskID: id)
                 update(id, phase: .complete)
+                trace?.ready(reply: response, cards: [id])
                 model.recordTaskEvent(id, "reading completed")
                 if current == 0 { model.predictionEngine.recordActivity(content.intent.rawValue, source: document) }
             } catch {
@@ -312,7 +315,7 @@ final class ReadingRequests {
         #endif
         let endpoint = profile.endpoint
         guard endpoint.isConfigured else { throw AppError.message("Connect a model in Settings first.") }
-        let key = try await profile.loadKey()
+        let key = try await model.loadModelKey(for: profile)
         return try await ModelClient.$streamFullText.withValue(true) {
             let response = try await ModelClient.complete(endpoint: endpoint, key: key, messages: payload, tools: [],
                 timeout: 90, workload: workload, onStream: { text, _ in paint(text) })

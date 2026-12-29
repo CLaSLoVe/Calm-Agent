@@ -103,17 +103,30 @@ enum PublicAssetCheck {
         let wheels = try Dictionary(uniqueKeysWithValues:["tiles","measure"].map { name in
             (name,try Data(contentsOf:builder.outputs([name+".whl"])[0]))
         })
+        var versionsRead = [String]()
         let wheelFetch:PackageResolution.Fetch = { url in
             let name = url.host == "files.pythonhosted.org" ? url.deletingPathExtension().lastPathComponent : url.pathComponents[2]
             guard let bytes = wheels[name] else { throw URLError(.badURL) }
             if url.host == "files.pythonhosted.org" { return bytes }
+            if url.pathComponents.count == 5 { versionsRead.append(name) }
             let entry = ["filename":name+"-1.2.0-py3-none-any.whl","packagetype":"bdist_wheel",
                          "url":"https://files.pythonhosted.org/"+name+".whl",
                          "digests":["sha256":SHA256.hash(data:bytes).map { String(format:"%02x",$0) }.joined()]] as [String:Any]
-            return try JSONSerialization.data(withJSONObject:["info":["requires_dist":name == "tiles" ? ["measure>=1,<2"] : []],
-                                                             "releases":["1.2.0":[entry]]])
+            var releases = ["1.2.0":[entry]]
+            if name == "tiles" {
+                var preview = entry
+                preview["filename"] = "tiles-1.3.0rc1-py3-none-any.whl"
+                releases["1.3.0rc1"] = [preview]
+            }
+            return try JSONSerialization.data(withJSONObject:["info":["version":name == "tiles" ? "1.2.0":"2.0.0",
+                                                                   "requires_dist":name == "tiles" ? ["measure>=1,<2"] : []] as [String:Any],
+                                                             "releases":releases])
         }
         let wheelsLocked = try await PackageResolution.resolve(["tiles":"~=1.0"],python:true,fetch:wheelFetch)
+        try verify(versionsRead == ["measure"] && wheelsLocked.first?.version == "1.2.0",
+                   "Prefer a compatible final wheel and only reuse metadata matching the selected version")
+        let preview = try await PackageResolution.resolve(["tiles":"==1.3.0rc1"],python:true,fetch:wheelFetch)
+        try verify(preview.first?.version == "1.3.0rc1","Respect an explicit prerelease pin")
         let consumer = try LocalProgram()
         try await consumer.install(wheelsLocked)
         let receipt = try await consumer.run(code:"import tiles; print(tiles.value)",attachments:[])
@@ -134,6 +147,98 @@ enum PublicAssetCheck {
         try await ProgramDependency.restore(saved) { _ in throw URLError(.notConnectedToInternet) }
         let text = try await model.taskCode.transform(code:"return {state:{text:String(require('geometry')(Number(input.text)))}}",text:"4",dependencies:saved)
         try verify(text == "9" && saved.map(\.version) == ["1.1.0","2.1.4"],"Resolve transitive versions, restore offline and execute CommonJS modules")
+        try await namedWorkflow(fetch:fake, expected:saved, verify:verify)
+        try await parallelPackages(model,verify)
+    }
+
+    private static func namedWorkflow(fetch:@escaping PackageResolution.Fetch, expected:[ProgramDependency],
+                                      verify:(Bool,String)throws->Void) async throws {
+        let trial = FreshExperiment(), model = trial.model
+        defer { trial.finish() }
+        model.settings.useFast = false
+        model.commandUnderstandingCheck = { _ in
+            #"{"action":"task","location":"capsule","deliveries":[{"result":"Adjust a measurement","evidence":"project","target":"new"}]}"#
+        }
+        var calls = 0
+        model.agent.completionOverride = { _ in
+            calls += 1
+            guard calls == 1 else { throw PipelineFailure.execution }
+            // Simulate a calculation earlier in the same request. The form still
+            // receives a name and constraint, never a URL supplied by the model.
+            _ = try await model.agent.observations.packagePins.resolve(["geometry":"^1.0.0"],python:false,fetch:fetch)
+            let step:[String:Any] = ["op":"transform","dependencies":[["name":"geometry","constraint":"^1.0.0"]],
+                "code":"return {state:{text:String(require('geometry')(Number(input.text)))}}"]
+            let flow:[String:Any] = ["source":"field","steps":[step],"label":"Length","button":"Adjust","sample":"2","expected":"5"]
+            let args:[String:Any] = ["title":"Measurement","actions":[],"workflow":flow,"state":["input":"2"],"complete":true]
+            return ["tool_calls":[RequestStep(tool:"present_ui",arguments:JSONText.encode(args)).call]]
+        }
+        let card = try await trial.submit("Make a reusable measurement adjustment tool")
+        let plan = card.taskSurface?.actions.compactMap(\.workflow).first
+        try verify(plan?.steps.first?.dependencies == expected, "The form and saved workflow share the resolved package locks")
+        for (input,result) in [("4","9"),("7","15")] {
+            await model.performWorkAction(viewID:card.id,action:"process",fields:["input":input])?.value
+            try verify(model.workflowOutput(for:card.id)?.data == Data(result.utf8) && calls == 1,
+                       "The saved action runs on a new measurement without planning again")
+        }
+    }
+
+    private static func parallelPackages(_ model:AppModel,_ verify:(Bool,String)throws->Void) async throws {
+        var active = 0, peak = 0, requests = 0
+        let fetch:PackageResolution.Fetch = { url in
+            requests += 1
+            active += 1
+            peak = max(peak,active)
+            defer { active -= 1 }
+            try await Task.sleep(for:.milliseconds(url.path.contains("bundle") ? 20:4))
+            if url.host == "cdn.jsdelivr.net" {
+                return Data("module.exports = 1".utf8)
+            }
+            switch url.lastPathComponent {
+            case "bundle":
+                return Data(#"{"versions":{"2.0.0":{"dependencies":{"empty":"*","offline":"*"}},"1.0.0":{"dependencies":{"a":"*","b":"*","c":"*","d":"*","e":"*"}}}}"#.utf8)
+            case "empty": return Data(#"{"versions":{}}"#.utf8)
+            case "offline": throw URLError(.notConnectedToInternet)
+            default: return Data(#"{"versions":{"1.0.0":{}}}"#.utf8)
+            }
+        }
+        let pins = PackageResolution.Pins()
+        let locks = try await pins.resolve(["bundle":"*"],python:false,fetch:fetch)
+        let count = requests
+        let same = try await pins.resolve(["bundle":"*"],python:false,fetch:fetch)
+        try verify(same == locks && requests == count && peak > 1 && peak <= PublicDataClient.batchWidth &&
+                   locks.first?.package == "bundle" && locks.first?.version == "1.0.0" && locks.count == 6,
+                   "Bound parallel reads, preserve backtracking and reuse only verified pins")
+        do {
+            _ = try await pins.resolve(["bundle":"^2"],python:false,fetch:fetch)
+            throw PipelineFailure.execution
+        } catch let error as ToolArgumentError where error.reasonCode == "no_compatible_dependency" {}
+        do {
+            _ = try await pins.resolve(["offline":"*"],python:false,fetch:fetch)
+            throw PipelineFailure.execution
+        } catch let error as URLError where error.code == .notConnectedToInternet {}
+        try verify(requests > count,"A changed constraint and a required missing dependency must not reuse an earlier answer")
+        var reads = 0
+        let fresh = try await PackageResolution.Pins().resolve(["bundle":"*"],python:false) { url in
+            reads += 1
+            if url.host == "registry.npmjs.org" {
+                return Data(#"{"versions":{"1.9.8":{},"1.10.2":{},"1.11.0-beta":{}}}"#.utf8)
+            }
+            return Data("module.exports = 2".utf8)
+        }
+        let original = try await pins.resolve(["bundle":"*"],python:false,fetch:fetch)
+        try verify(reads == 2 && fresh.count == 1 && fresh.first?.version == "1.10.2" &&
+                   fresh.first?.sha256 != locks.first?.sha256 && original == locks,
+                   "New requests read current versions and code without changing the previous request's pins")
+        let module = Data("module.exports = require('./nested')".utf8)
+        let digest = SHA256.hash(data:module).map{String(format:"%02x",$0)}.joined()
+        let lock = ProgramDependency(url:"https://cdn.jsdelivr.net/npm/fixture@1.0.0/index.js",sha256:digest,package:"fixture",version:"1.0.0")
+        try lock.install(module)
+        let answer = try await model.taskCode.transform(code:"""
+            let n=0;
+            for(let i=0;i<2;i++){try{require('fixture')}catch(e){n++}}
+            return {state:{text:input.text+String(n)}}
+            """,text:"fallback-",dependencies:[lock])
+        try verify(answer == "fallback-2","An optional import may fail and recover without leaking a half-initialized module")
     }
 
     static func configuration(_ verify:(Bool,String)throws->Void) async throws {
